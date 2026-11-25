@@ -1,0 +1,837 @@
+import fcntl
+import os
+import pty
+import re
+import select
+import shutil
+import socket
+import struct
+import subprocess
+import tempfile
+import termios
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ANSI = re.compile(rb"\x1b\[[0-9;]*[A-Za-z]")
+
+
+class CompletionTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.directory = Path(self.temporary.name)
+        self.bin_directory = self.directory / "bin"
+        self.bin_directory.mkdir()
+        for name in ("demo-alpha", "demo-beta", "alone"):
+            binary = self.bin_directory / name
+            binary.symlink_to("/usr/bin/true")
+        for name in ("photo-a.png", "photo-b.png"):
+            (self.directory / name).touch()
+        for name in ("caf\u00e9", "caf\u00ea"):
+            (self.directory / name).touch()
+        (self.directory / "photos").mkdir()
+        (self.directory / ".nieves_history").write_text(
+            "icat photo-secret.png\ndemo historical command\n", encoding="utf-8"
+        )
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 200, 1600, 480))
+        environment = os.environ.copy()
+        environment.pop("XDG_CONFIG_HOME", None)
+        environment.pop("NIEVES_PROFILE", None)
+        environment.update(HOME=str(self.directory), PATH=str(self.bin_directory))
+        self.process = subprocess.Popen(
+            [str(ROOT / "build/nieves-shell")],
+            cwd=self.directory,
+            env=environment,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            close_fds=True,
+        )
+        os.close(slave)
+        self.master = master
+        self.read_output()
+
+    def tearDown(self):
+        self.process.terminate()
+        self.process.wait(timeout=3)
+        os.close(self.master)
+        self.temporary.cleanup()
+
+    def read_output(self):
+        output = bytearray()
+        while select.select([self.master], [], [], 0.3)[0]:
+            output.extend(os.read(self.master, 65536))
+        return bytes(output)
+
+    def send(self, value):
+        os.write(self.master, value)
+        return self.read_output()
+
+    @unittest.skipUnless(shutil.which("git"), "git no está instalado")
+    def test_prompt_shows_current_git_branch_in_subdirectories(self):
+        git = shutil.which("git")
+        (self.bin_directory / "git").symlink_to(git)
+        subprocess.run([git, "init", "-q", "-b", "refact/ui-admin-users", str(self.directory)], check=True)
+        config = self.directory / ".config" / "nieves-terminal"
+        config.mkdir(parents=True)
+        (config / "theme.conf").write_text("git_branch_color=#719dcd\ngit_branch_font_weight=bold\n", encoding="utf-8")
+        output = self.send(b"profile -p config\r")
+        self.assertIn(b"\x1b[38;2;113;157;205m\x1b[1m(refact/ui-admin-users)\x1b[0m", output)
+        (config / "theme.conf").write_text("git_branch_color=red\ngit_branch_font_weight=normal\n", encoding="utf-8")
+        output = self.send(b"profile -p config\r")
+        self.assertIn(b"\x1b[31m(refact/ui-admin-users)\x1b[0m", output)
+        output = ANSI.sub(b"", self.send(b"\r"))
+        self.assertIn(b" (refact/ui-admin-users) ", output)
+        output = ANSI.sub(b"", self.send(b"cd photos\r"))
+        self.assertIn(b" (refact/ui-admin-users) ", output)
+        subprocess.run([git, "-C", str(self.directory), "symbolic-ref", "HEAD", "refs/heads/another"], check=True)
+        output = ANSI.sub(b"", self.send(b"\r"))
+        self.assertIn(b" (another) ", output)
+        subprocess.run([git, "-C", str(self.directory), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                "commit", "-q", "--allow-empty", "-m", "test"], check=True)
+        subprocess.run([git, "-C", str(self.directory), "checkout", "-q", "--detach"], check=True)
+        output = ANSI.sub(b"", self.send(b"\r"))
+        self.assertNotIn(b" (another) ", output.split(b"\r\n")[-1])
+        output = ANSI.sub(b"", self.send(b"cd /\r"))
+        self.assertNotIn(b" (another) ", output.split(b"\r\n")[-1])
+
+    def test_internal_and_unique_executable(self):
+        output = self.send(b"ic\t")
+        self.assertIn(b"icat", ANSI.sub(b"", output))
+        self.send(b"\x15")
+        output = self.send(b"  ic\t")
+        self.assertIn(b"  icat", ANSI.sub(b"", output))
+        self.send(b"\x15")
+        output = self.send(b"alo\t")
+        self.assertIn(b"alone", ANSI.sub(b"", output))
+
+    def test_common_prefix_and_double_tab_preserve_ghost(self):
+        self.send(b"icat ph")
+        output = self.send(b"\t")
+        self.assertIn(b"icat photo", ANSI.sub(b"", output))
+        output = self.send(b"\t\t")
+        self.assertIn(b"  photo-a.png", output)
+        self.assertIn(b"  photo-b.png", output)
+        self.assertIn(b"  photos/", output)
+        before_menu = ANSI.sub(b"", output).split(b"\r\n  photo-a.png", 1)[0]
+        self.assertNotIn(b"secret.png", before_menu)
+        self.assertIn(b"secret.png", output)
+
+    def test_executable_candidates_and_history_right_arrow(self):
+        self.send(b"demo")
+        output = self.send(b"\t")
+        self.assertIn(b"demo-", ANSI.sub(b"", output))
+        output = self.send(b"\t\t")
+        self.assertIn(b"  demo-alpha", output)
+        self.assertIn(b"  demo-beta", output)
+        self.send(b"\x15")
+        self.send(b"demo")
+        output = self.send(b"\x1b[C")
+        self.assertIn(b"demo historical command", ANSI.sub(b"", output))
+
+    def test_enter_clears_unaccepted_history_suggestion(self):
+        output = self.send(b"ic")
+        self.assertIn(b"at photo-secret.png", output)
+        output = self.send(b"\r")
+        command_line = output.split(b"\r\n", 1)[0].rstrip(b"\r")
+        self.assertIn(b"\x1b[2K", command_line)
+        self.assertTrue(ANSI.sub(b"", command_line).endswith(b"ic"))
+        self.assertNotIn(b"photo-secret.png", command_line)
+        self.assertIn(b"ic: not found", output)
+        self.assertEqual((self.directory / ".nieves_history").read_text().splitlines()[-1], "ic")
+
+    def test_enter_keeps_accepted_history_suggestion(self):
+        self.send(b"icat ph")
+        self.send(b"\x1b[C")
+        output = self.send(b"\r")
+        command_line = output.split(b"\r\n", 1)[0].rstrip(b"\r")
+        self.assertIn(b"\x1b[2K", command_line)
+        self.assertTrue(ANSI.sub(b"", command_line).endswith(b"icat photo-secret.png"))
+        self.assertEqual((self.directory / ".nieves_history").read_text().splitlines()[-1],
+                         "icat photo-secret.png")
+
+    def test_tab_streak_resets_after_other_key(self):
+        self.send(b"demo\t")
+        self.send(b"\x1b[D\x1b[C")
+        output = self.send(b"\t")
+        self.assertNotIn(b"  demo-alpha", output)
+        output = self.send(b"\t")
+        self.assertIn(b"  demo-alpha", output)
+
+    def test_complete_directory_and_preserve_suffix(self):
+        self.send(b"icat photos")
+        output = self.send(b"\t")
+        self.assertIn(b"icat photos/", ANSI.sub(b"", output))
+        self.send(b"\x15icat ph tail\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D")
+        output = self.send(b"\t")
+        self.assertIn(b"icat photo tail", ANSI.sub(b"", output))
+
+    def test_common_prefix_does_not_split_utf8(self):
+        self.send(b"icat caf")
+        output = self.send(b"\t")
+        self.assertEqual(output, b"")
+        output = self.send(b"\t")
+        self.assertIn("caf\u00e9".encode(), output)
+        self.assertIn("caf\u00ea".encode(), output)
+        output.decode("utf-8")
+
+    def test_complete_special_characters_without_execution(self):
+        (self.directory / "report ;$(touch INJECTED).txt").touch()
+        output = self.send(b"/bin/printf '%s\\n' rep\t")
+        self.assertIn(b"report\\ \\;\\$\\(touch\\ INJECTED\\).txt", ANSI.sub(b"", output))
+        self.assertFalse((self.directory / "INJECTED").exists())
+        output = self.send(b"\r")
+        self.assertIn(b"report ;$(touch INJECTED).txt\r\n", output)
+        self.assertFalse((self.directory / "INJECTED").exists())
+
+    def test_complete_quoted_and_escaped_paths(self):
+        (self.directory / "space folder").mkdir()
+        (self.directory / "space folder" / "it's $fine.txt").touch()
+        output = self.send(b"/bin/echo space\t")
+        self.assertIn(b"space\\ folder/", ANSI.sub(b"", output))
+        output = self.send(b"it\t")
+        self.assertIn(b"it\\'s\\ \\$fine.txt", ANSI.sub(b"", output))
+        self.send(b"\x15")
+        output = self.send(b"/bin/echo 'space folder/it\t")
+        self.assertIn(b"it'\\''s $fine.txt", ANSI.sub(b"", output))
+        output = self.send(b"'\r")
+        self.assertIn(b"space folder/it's $fine.txt\r\n", output)
+
+    def test_completed_paths_work_with_internal_commands(self):
+        (self.directory / "space folder").mkdir()
+        (self.directory / "space folder" / "image name.png").touch()
+        self.send(b"cd space\t\r")
+        output = self.send(b"/bin/pwd\r")
+        self.assertIn(str(self.directory / "space folder").encode(), output)
+        self.send(b"icat image\t")
+        output = self.send(b"\r")
+        self.assertIn(b"icat: no se pudo abrir 'image name.png'", output)
+        self.assertNotIn(b"Uso:", output)
+
+    def test_double_quoted_completion_before_closing_quote(self):
+        (self.directory / 'dollar $ and "quote".txt').touch()
+        self.send(b'/bin/printf "%s\\n" "dollar"\x1b[D')
+        output = self.send(b"\t")
+        self.assertIn(b'dollar \\$ and \\"quote\\".txt"', ANSI.sub(b"", output))
+        self.send(b"\x1b[F")
+        output = self.send(b"\r")
+        self.assertIn(b'dollar $ and "quote".txt\r\n', output)
+
+    def test_relative_and_home_directories(self):
+        (self.directory / "folder with space").mkdir()
+        self.send(b"cd ./folder\t\r")
+        output = self.send(b"/bin/pwd\r")
+        self.assertIn(str(self.directory / "folder with space").encode(), output)
+        self.send(b"  cd ~/folder\t\r")
+        output = self.send(b"/bin/pwd\r")
+        self.assertIn(str(self.directory / "folder with space").encode(), output)
+        (self.directory / "picture name.png").touch()
+        self.send(b"icat ~/picture\t")
+        output = self.send(b"\r")
+        self.assertIn(str(self.directory / "picture name.png").encode(), output)
+        self.assertIn(b"icat: no se pudo abrir", output)
+
+    def test_multiple_candidates_with_spaces_and_controls(self):
+        (self.directory / "report alpha").touch()
+        (self.directory / "report beta").touch()
+        (self.directory / "report\ncontrol").touch()
+        (self.directory / "report\u009bcontrol").touch()
+        output = self.send(b"/bin/echo rep\t")
+        self.assertIn(b"report\\ ", ANSI.sub(b"", output))
+        output = self.send(b"\t\t")
+        self.assertIn(b"report alpha", output)
+        self.assertIn(b"report beta", output)
+        self.assertNotIn(b"report\ncontrol", output)
+        self.assertNotIn("report\u009bcontrol".encode(), output)
+
+    def test_paste_with_trailing_newline_waits_for_enter(self):
+        output = self.send(b"\x1b[200~/bin/echo PASTE_EXECUTED\n\x1b[201~")
+        self.assertIn(b"/bin/echo PASTE_EXECUTED", ANSI.sub(b"", output))
+        self.assertNotIn(b"\x1b[?2004l", output)
+        output = self.send(b"\r")
+        self.assertIn(b"\x1b[?2004lPASTE_EXECUTED\r\n", output)
+
+    def test_multiline_paste_becomes_one_editable_line(self):
+        self.send(b"/bin/echo tail\x1b[D\x1b[D\x1b[D\x1b[D")
+        output = self.send(b"\x1b[200~hello\r\nworld\tagain\n\x1b[201~")
+        self.assertIn(b"/bin/echo hello world againtail", ANSI.sub(b"", output))
+        self.assertNotIn(b"\x1b[?2004l", output)
+        output = self.send(b"\r")
+        self.assertIn(b"\x1b[?2004lhello world againtail\r\n", output)
+
+    def test_pasted_control_characters_do_not_interrupt(self):
+        output = self.send(b"\x1b[200~/bin/echo safe\x03text\n\x1b[201~")
+        self.assertNotIn(b"^C", output)
+        self.assertIn(b"/bin/echo safetext", ANSI.sub(b"", output))
+        output = self.send(b"\r")
+        self.assertIn(b"\x1b[?2004lsafetext\r\n", output)
+
+    def test_clear_notifies_graphical_image_layer_only_on_success(self):
+        (self.bin_directory / "clear").symlink_to("/usr/bin/true")
+        environment = os.environ.copy()
+        environment.pop("XDG_CONFIG_HOME", None)
+        environment.update(HOME=str(self.directory), PATH=str(self.bin_directory),
+                           NIEVES_IMAGE_SOCKET="/tmp/nieves-test.sock")
+        master, slave = pty.openpty()
+        try:
+            process = subprocess.Popen(
+                [str(ROOT / "build/nieves-shell")], cwd=self.directory,
+                env=environment, stdin=subprocess.PIPE, stdout=slave, stderr=slave,
+            )
+            process.communicate(b"clear\n")
+            self.assertEqual(process.returncode, 0)
+            self.assertIn(b"\x1b]2;NIEVES_CLEAR_", os.read(master, 65536))
+            (self.bin_directory / "clear").unlink()
+            (self.bin_directory / "clear").symlink_to("/usr/bin/false")
+            process = subprocess.Popen(
+                [str(ROOT / "build/nieves-shell")], cwd=self.directory,
+                env=environment, stdin=subprocess.PIPE, stdout=slave,
+                stderr=subprocess.DEVNULL,
+            )
+            process.communicate(b"clear\n")
+            self.assertEqual(process.returncode, 0)
+            self.assertFalse(select.select([master], [], [], 0.1)[0])
+            (self.bin_directory / "clear").unlink()
+            (self.bin_directory / "clear").symlink_to("/usr/bin/true")
+            environment.pop("NIEVES_IMAGE_SOCKET")
+            process = subprocess.Popen(
+                [str(ROOT / "build/nieves-shell")], cwd=self.directory,
+                env=environment, stdin=subprocess.PIPE, stdout=slave,
+                stderr=subprocess.DEVNULL,
+            )
+            process.communicate(b"clear\n")
+            self.assertEqual(process.returncode, 0)
+            self.assertFalse(select.select([master], [], [], 0.1)[0])
+        finally:
+            os.close(slave)
+            os.close(master)
+
+    def test_clear_does_not_wait_seconds_for_unresponsive_image_layer(self):
+        (self.bin_directory / "clear").symlink_to("/usr/bin/true")
+        socket_path = str(self.directory / "image.sock")
+        environment = os.environ.copy()
+        environment.pop("XDG_CONFIG_HOME", None)
+        environment.update(HOME=str(self.directory), PATH=str(self.bin_directory),
+                           NIEVES_IMAGE_SOCKET=socket_path)
+        master, slave = pty.openpty()
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+                receiver.bind(socket_path)
+                try:
+                    result = subprocess.run([str(ROOT / "build/nieves-shell")], cwd=self.directory,
+                                            env=environment, input="clear\n" * 30, stdin=None,
+                                            stdout=slave, stderr=slave, text=True, timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    self.fail("clear se bloqueó esperando la capa gráfica")
+                self.assertEqual(result.returncode, 0)
+        finally:
+            os.close(slave)
+            os.close(master)
+
+
+class LsColorTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.directory = Path(self.temporary.name)
+        self.environment = os.environ.copy()
+        self.environment.pop("XDG_CONFIG_HOME", None)
+        self.environment.pop("NIEVES_PROFILE", None)
+        self.environment.update(
+            HOME=str(self.directory), PATH="/usr/bin:/bin", TERM="xterm", LC_ALL="C",
+            LS_COLORS="di=01;34:ln=01;36:or=40;31;01:*.gz=01;31:*.old=00;90",
+        )
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def run_shell(self, command):
+        return subprocess.run(
+            [str(ROOT / "build/nieves-shell")], cwd=self.directory,
+            env=self.environment, input=command + "\n", text=True,
+            capture_output=True, check=True,
+        )
+
+    def test_project_theme_is_used_outside_project(self):
+        shell = str(ROOT / "build/nieves-shell")
+        for directory, name in ((self.directory, "outside"), (ROOT, "inside")):
+            subprocess.run([shell, "--save-profile", name], cwd=directory,
+                           env=self.environment, capture_output=True, text=True, check=True)
+        profiles = self.directory / ".config" / "nieves-terminal" / "profiles"
+        self.assertEqual((profiles / "outside.conf").read_text(),
+                         (profiles / "inside.conf").read_text())
+
+    def test_profile_command_persists_and_updates_shell(self):
+        config = self.directory / ".config" / "nieves-terminal"
+        profiles = config / "profiles"
+        profiles.mkdir(parents=True)
+        (profiles / "work.conf").write_text("ls_directory_color=cyan\n", encoding="utf-8")
+        (config / "theme.conf").write_text("ls_directory_color=red\n", encoding="utf-8")
+        result = self.run_shell("profile -l\nprofile -p work\n/usr/bin/printenv LS_COLORS")
+        self.assertIn("default\nconfig\nwork\n", result.stdout)
+        self.assertTrue(result.stdout.strip().endswith("di=00;36"))
+        self.assertEqual((config / "selected-profile").read_text(), "work")
+        self.assertTrue(self.run_shell("/usr/bin/printenv LS_COLORS").stdout.strip().endswith("di=00;36"))
+        self.run_shell("profile -p config")
+        self.assertTrue(self.run_shell("/usr/bin/printenv LS_COLORS").stdout.strip().endswith("di=00;31"))
+        result = self.run_shell("profile -p missing")
+        self.assertIn("no se pudo abrir el perfil", result.stderr)
+        self.assertEqual((config / "selected-profile").read_text(), "config")
+        self.run_shell("profile -p default")
+        self.assertEqual((config / "selected-profile").read_text(), "default")
+
+    def test_profile_startup_override_and_missing_saved_profile(self):
+        config = self.directory / ".config" / "nieves-terminal"
+        profiles = config / "profiles"
+        profiles.mkdir(parents=True)
+        (self.directory / "theme.conf").write_text("ls_directory_color=green\n", encoding="utf-8")
+        (profiles / "work.conf").write_text("ls_directory_color=cyan\n", encoding="utf-8")
+        (config / "selected-profile").write_text("work", encoding="utf-8")
+        shell = str(ROOT / "build/nieves-shell")
+        result = subprocess.run([shell, "-p", "default"], cwd=self.directory, env=self.environment,
+                                input="/usr/bin/printenv NIEVES_PROFILE\n", text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "default")
+        self.assertEqual((config / "selected-profile").read_text(), "work")
+        (profiles / "work.conf").unlink()
+        result = self.run_shell("/usr/bin/printenv LS_COLORS")
+        self.assertTrue(result.stdout.strip().endswith("di=00;32"))
+        self.assertIn("se ignoró la selección", result.stderr)
+
+    def test_alias_lifecycle_and_execution(self):
+        result = self.run_shell('alias -c "saludo" "/bin/echo hola" "Un saludo"')
+        self.assertEqual(result.stderr, "")
+        result = self.run_shell('saludo "mundo entero"')
+        self.assertEqual(result.stdout, "hola mundo entero\n")
+        result = self.run_shell("alias -l")
+        self.assertIn("saludo", result.stdout)
+        self.assertIn("Un saludo", result.stdout)
+        self.assertIn("/bin/echo hola", result.stdout)
+        result = self.run_shell('alias -ev saludo "/bin/echo adios"\nalias -ed saludo "Otra descripción"\nalias -i saludo')
+        self.assertIn("/bin/echo adios", result.stdout)
+        self.assertIn("Otra descripción", result.stdout)
+        self.assertEqual(self.run_shell("saludo").stdout, "adios\n")
+        self.run_shell("alias -rm saludo")
+        result = self.run_shell("alias -l")
+        self.assertNotIn("saludo", result.stdout)
+
+    def test_alias_validation_internal_commands_and_cycles(self):
+        (self.directory / "folder with spaces").mkdir()
+        result = self.run_shell('alias -c entrar "cd"\nentrar "folder with spaces"\n/bin/pwd')
+        self.assertIn(str(self.directory / "folder with spaces"), result.stdout)
+        self.assertEqual(result.stderr, "")
+        result = self.run_shell('alias -i entrar')
+        self.assertIn("sin descripción", result.stdout)
+        self.run_shell('alias -c entrar "/bin/echo cambiado" "Nueva"')
+        result = self.run_shell('alias -ed entrar ""\nalias -i entrar')
+        self.assertIn("sin descripción", result.stdout)
+        self.assertIn("/bin/echo cambiado", result.stdout)
+        for operation in ('alias -c "../outside" "echo bad"', 'alias -c cd "echo bad"',
+                          'alias -c bad ""', 'alias -ev missing "echo bad"',
+                          'alias -ed missing bad', 'alias -rm missing', 'alias -c short'):
+            self.assertNotEqual(self.run_shell(operation).stderr, "", operation)
+        result = self.run_shell('alias -c uno dos\nalias -c dos uno\nuno\n/bin/echo siguiente')
+        self.assertIn("expansión recursiva", result.stderr)
+        self.assertIn("siguiente", result.stdout)
+        self.assertNotIn("outside", self.run_shell("alias -l").stdout)
+
+    def test_alias_config_paths_and_corruption(self):
+        config = self.directory / "xdg"
+        self.environment["XDG_CONFIG_HOME"] = str(config)
+        self.run_shell('alias -c trabajo "/bin/echo ok"')
+        path = config / "nieves-terminal" / "aliases.conf"
+        self.assertTrue(path.is_file())
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.environment["XDG_CONFIG_HOME"] = "relative"
+        self.assertNotIn("trabajo", self.run_shell("alias -l").stdout)
+        self.environment["XDG_CONFIG_HOME"] = str(config)
+        path.write_text("[broken\n", encoding="utf-8")
+        result = self.run_shell('alias -c nuevo "/bin/echo no"\nhelp\n/bin/echo funcionando\nexit')
+        self.assertIn("no se pudo leer", result.stderr)
+        self.assertIn("funcionando", result.stdout)
+        self.assertEqual(path.read_text(encoding="utf-8"), "[broken\n")
+
+    def test_alias_rejects_symlink_and_preserves_bash_aliases(self):
+        config = self.directory / ".config" / "nieves-terminal"
+        config.mkdir(parents=True)
+        target = self.directory / "other.conf"
+        target.write_text("sin cambios", encoding="utf-8")
+        (config / "aliases.conf").symlink_to(target)
+        result = self.run_shell('alias -c prueba "/bin/echo no"')
+        self.assertIn("no es un archivo regular", result.stderr)
+        self.assertEqual(target.read_text(encoding="utf-8"), "sin cambios")
+        (config / "aliases.conf").unlink()
+        (self.directory / ".bashrc_nt").write_text("alias habitual='echo desde-bash'\n", encoding="utf-8")
+        result = self.run_shell('alias -c propio "/bin/echo propio"\npropio\nhabitual')
+        self.assertIn("propio\n", result.stdout)
+        self.assertIn("desde-bash\n", result.stdout)
+
+    def test_alias_concurrent_creations(self):
+        processes = [subprocess.Popen([str(ROOT / "build/nieves-shell")], cwd=self.directory,
+                                      env=self.environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True) for _ in range(12)]
+        for index, process in enumerate(processes):
+            process.stdin.write(f'alias -c name{index} "/bin/echo {index}"\n')
+            process.stdin.close()
+            process.stdin = None
+        for process in processes:
+            stdout, stderr = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 0, stderr)
+            self.assertEqual(stderr, "")
+            self.assertIn("guardado", stdout)
+        listed = self.run_shell("alias -l")
+        for index in range(12):
+            self.assertIn(f"| name{index} |", listed.stdout)
+
+    def test_alias_quoted_values_do_not_execute_during_creation(self):
+        marker = self.directory / "marker"
+        result = self.run_shell('alias -c prueba "/bin/echo \\\"hola mundo\\\" $(touch marker)" "Ver fotos de Nieves"')
+        self.assertEqual(result.stderr, "")
+        self.assertFalse(marker.exists())
+        result = self.run_shell("alias -i prueba")
+        self.assertIn('"hola mundo" $(touch marker)', result.stdout)
+        self.assertIn("Ver fotos de Nieves", result.stdout)
+        self.assertFalse(marker.exists())
+        result = self.run_shell("prueba")
+        self.assertEqual(result.stdout.strip(), "hola mundo")
+        self.assertTrue(marker.exists())
+        result = self.run_shell('alias -c tuberia "/bin/echo uno | /bin/cat" "uno | dos"\nalias -l')
+        self.assertIn('uno \\| dos', result.stdout)
+        self.assertIn('echo uno \\| /bin/cat', result.stdout)
+        self.assertEqual(self.run_shell('tuberia').stdout.strip(), 'uno')
+
+    def test_colors_apply_to_gnu_ls_after_bashrc(self):
+        (self.directory / "theme.conf").write_text(
+            "ls_color=white\nls_directory_color=#123456\nls_symlink_color=cyan\n"
+            "ls_broken_symlink_color=yellow\nls_executable_color=green\n"
+            "ls_archive_color=magenta\nls_old_color=red\nls_font_weight=bold\n",
+            encoding="utf-8",
+        )
+        (self.directory / ".bashrc_nt").write_text(
+            "export LS_COLORS='di=31:ln=31:or=31:ex=31:*.gz=31:*.old=31'\n",
+            encoding="utf-8",
+        )
+        (self.directory / "directory").mkdir()
+        (self.directory / "file").touch()
+        (self.directory / "program").touch(mode=0o755)
+        (self.directory / "archive.tar.gz").touch()
+        (self.directory / "backup.old").touch()
+        (self.directory / "link").symlink_to("file")
+        (self.directory / "broken").symlink_to("missing")
+        result = self.run_shell("/bin/ls --color=always -d directory file program archive.tar.gz backup.old link broken")
+        for color, name in (
+            ("01;38;2;18;52;86", "directory"), ("01;37", "file"),
+            ("01;32", "program"), ("01;35", "archive.tar.gz"),
+            ("01;31", "backup.old"), ("01;36", "link"), ("01;33", "broken"),
+        ):
+            self.assertIn(f"\x1b[{color}m{name}", result.stdout)
+
+    def test_fallback_shell_preserves_unconfigured_rules(self):
+        (self.directory / "theme.conf").write_text("ls_directory_color=green\n", encoding="utf-8")
+        (self.directory / "directory").mkdir()
+        (self.directory / "backup.old").touch()
+        result = self.run_shell("/bin/ls --color=always -d directory backup.old")
+        self.assertIn("\x1b[00;32mdirectory", result.stdout)
+        self.assertIn("\x1b[00;90mbackup.old", result.stdout)
+
+    def test_invalid_and_empty_values_leave_ls_colors_unchanged(self):
+        (self.directory / "theme.conf").write_text(
+            "ls_directory_color=not-a-color\nls_symlink_color=\n", encoding="utf-8"
+        )
+        result = self.run_shell("/usr/bin/printenv LS_COLORS")
+        self.assertEqual(result.stdout.strip(), self.environment["LS_COLORS"])
+
+    def test_user_theme_is_selectable_and_local_is_default(self):
+        config = self.directory / "config" / "nieves-terminal"
+        config.mkdir(parents=True)
+        (config / "theme.conf").write_text("ls_directory_color=red\n", encoding="utf-8")
+        (self.directory / "theme.conf").write_text("ls_directory_color=green\n", encoding="utf-8")
+        self.environment["XDG_CONFIG_HOME"] = str(config.parent)
+        result = self.run_shell("/usr/bin/printenv LS_COLORS")
+        self.assertTrue(result.stdout.strip().endswith("di=00;32"))
+        self.environment["NIEVES_PROFILE"] = "config"
+        result = self.run_shell("/usr/bin/printenv LS_COLORS")
+        self.assertTrue(result.stdout.strip().endswith("di=00;31"))
+
+    def test_selected_profile_overrides_user_and_local_themes(self):
+        config = self.directory / "config" / "nieves-terminal"
+        profiles = config / "profiles"
+        profiles.mkdir(parents=True)
+        (profiles / "work.conf").write_text("ls_directory_color=cyan\n", encoding="utf-8")
+        (config / "theme.conf").write_text("ls_directory_color=red\n", encoding="utf-8")
+        (self.directory / "theme.conf").write_text("ls_directory_color=green\n", encoding="utf-8")
+        self.environment.update(XDG_CONFIG_HOME=str(config.parent), NIEVES_PROFILE="work")
+        result = self.run_shell("/usr/bin/printenv LS_COLORS")
+        self.assertTrue(result.stdout.strip().endswith("di=00;36"))
+        self.assertEqual(result.stderr, "")
+
+    def test_invalid_profile_name_is_rejected(self):
+        self.environment["NIEVES_PROFILE"] = "../outside"
+        result = subprocess.run(
+            [str(ROOT / "build/nieves-shell")], cwd=self.directory,
+            env=self.environment, input="", text=True, capture_output=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("nombre de perfil inválido", result.stderr)
+
+    def test_profile_save_list_select_and_no_overwrite(self):
+        self.environment["XDG_CONFIG_HOME"] = str(self.directory / "config")
+        (self.directory / "theme.conf").write_text(
+            "ls_directory_color=cyan\nnormal_text_font_family=DejaVu Sans Mono\n"
+            "normal_text_font_size=15\nwindow_width=1234\nwindow_height=700\n"
+            "git_branch_color=#719dcd\ngit_branch_font_weight=bold\n", encoding="utf-8"
+        )
+        shell = str(ROOT / "build/nieves-shell")
+        saved = subprocess.run([shell, "--save-profile", "work"], cwd=self.directory,
+                               env=self.environment, text=True, capture_output=True)
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        profile = self.directory / "config" / "nieves-terminal" / "profiles" / "work.conf"
+        contents = profile.read_text(encoding="utf-8")
+        self.assertIn("normal_text_font_family=DejaVu Sans Mono\n", contents)
+        self.assertIn("normal_text_font_size=15\n", contents)
+        self.assertIn("window_width=1234\nwindow_height=700\n", contents)
+        self.assertIn("git_branch_color=#719dcd\ngit_branch_font_weight=bold\n", contents)
+        self.assertEqual(profile.stat().st_mode & 0o777, 0o600)
+        listed = subprocess.run([shell, "--list-profiles"], cwd=self.directory,
+                                env=self.environment, text=True, capture_output=True)
+        self.assertEqual(listed.stdout, "work\n")
+        selected = subprocess.run([shell, "--profile", "work"], cwd=self.directory,
+                                  env=self.environment, input="/usr/bin/printenv LS_COLORS\n",
+                                  text=True, capture_output=True)
+        self.assertEqual(selected.returncode, 0, selected.stderr)
+        self.assertTrue(selected.stdout.strip().endswith("di=00;36"))
+        repeated = subprocess.run([shell, "--save-profile", "work"], cwd=self.directory,
+                                  env=self.environment, text=True, capture_output=True)
+        self.assertNotEqual(repeated.returncode, 0)
+        self.assertEqual(profile.read_text(encoding="utf-8"), contents)
+        self.environment["NIEVES_PROFILE"] = "work"
+        duplicate = subprocess.run([shell, "--save-profile", "copy"], cwd=self.directory,
+                       env=self.environment, text=True, capture_output=True)
+        self.assertEqual(duplicate.returncode, 0, duplicate.stderr)
+        self.assertEqual((profile.parent / "copy.conf").read_text(encoding="utf-8"), contents)
+        listed = subprocess.run([shell, "--list-profiles"], cwd=self.directory,
+                    env=self.environment, text=True, capture_output=True)
+        self.assertEqual(listed.stdout, "copy\nwork\n")
+
+    def test_missing_profile_fails_without_fallback(self):
+        shell = str(ROOT / "build/nieves-shell")
+        result = subprocess.run([shell, "--profile", "missing"], cwd=self.directory,
+                                env=self.environment, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no se pudo abrir el perfil", result.stderr)
+
+    def test_profile_aliases_and_deletion(self):
+        self.environment["XDG_CONFIG_HOME"] = str(self.directory / "config")
+        shell = str(ROOT / "build/nieves-shell")
+        profiles = self.directory / "config" / "nieves-terminal" / "profiles"
+        for name in ("work", "other"):
+            result = subprocess.run([shell, "--sp", name], cwd=self.directory,
+                                    env=self.environment, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        result = subprocess.run([shell, "--lp"], cwd=self.directory,
+                                env=self.environment, text=True, capture_output=True)
+        self.assertEqual(result.stdout, "other\nwork\n")
+        result = subprocess.run([shell, "--p", "work"], cwd=self.directory,
+                                env=self.environment, input="/usr/bin/printenv NIEVES_PROFILE\n",
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "work\n")
+        result = subprocess.run([shell, "--dp", "work"], cwd=self.directory,
+                                env=self.environment, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((profiles / "work.conf").exists())
+        self.assertTrue((profiles / "other.conf").exists())
+        result = subprocess.run([shell, "--delete-profile", "other"], cwd=self.directory,
+                                env=self.environment, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((profiles / "other.conf").exists())
+        result = subprocess.run([shell, "--dp", "missing"], cwd=self.directory,
+                                env=self.environment, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no se pudo eliminar", result.stderr)
+        sentinel = self.directory / "sentinel.conf"
+        sentinel.write_text("keep", encoding="utf-8")
+        result = subprocess.run([shell, "--delete-profile", "../../../sentinel"], cwd=self.directory,
+                                env=self.environment, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+
+    def test_graphical_executable_exposes_profile_management_without_display(self):
+        gui = str(ROOT / "build/nieves-terminal")
+        if not Path(gui).exists():
+            self.skipTest("El ejecutable gráfico no está compilado")
+        self.environment["XDG_CONFIG_HOME"] = str(self.directory / "config")
+        self.environment.pop("DISPLAY", None)
+        self.environment.pop("WAYLAND_DISPLAY", None)
+        saved = subprocess.run([gui, "--save-profile", "visual"], cwd=self.directory,
+                               env=self.environment, text=True, capture_output=True)
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        listed = subprocess.run([gui, "--list-profiles"], cwd=self.directory,
+                                env=self.environment, text=True, capture_output=True)
+        self.assertEqual(listed.stdout, "visual\n")
+        missing = subprocess.run([gui, "--profile", "missing"], cwd=self.directory,
+                                 env=self.environment, text=True, capture_output=True)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("no se pudo abrir el perfil", missing.stderr)
+        saved = subprocess.run([gui, "--sp", "extra"], cwd=self.directory,
+                       env=self.environment, text=True, capture_output=True)
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        listed = subprocess.run([gui, "--lp"], cwd=self.directory,
+                    env=self.environment, text=True, capture_output=True)
+        self.assertEqual(listed.stdout, "extra\nvisual\n")
+        removed = subprocess.run([gui, "--dp", "extra"], cwd=self.directory,
+                     env=self.environment, text=True, capture_output=True)
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        missing = subprocess.run([gui, "--p", "extra"], cwd=self.directory,
+                     env=self.environment, text=True, capture_output=True)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("no se pudo abrir el perfil", missing.stderr)
+        removed = subprocess.run([gui, "--delete-profile", "visual"], cwd=self.directory,
+                     env=self.environment, text=True, capture_output=True)
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+
+    def test_default_user_path_and_relative_xdg_are_predictable(self):
+        config = self.directory / ".config" / "nieves-terminal"
+        config.mkdir(parents=True)
+        (config / "theme.conf").write_text("ls_directory_color=blue\n", encoding="utf-8")
+        (self.directory / "theme.conf").write_text("ls_directory_color=green\n", encoding="utf-8")
+        self.environment["NIEVES_PROFILE"] = "config"
+        for config_home in (None, "relative-config"):
+            if config_home is None:
+                self.environment.pop("XDG_CONFIG_HOME", None)
+            else:
+                self.environment["XDG_CONFIG_HOME"] = config_home
+            result = self.run_shell("/usr/bin/printenv LS_COLORS")
+            self.assertTrue(result.stdout.strip().endswith("di=00;34"))
+            self.assertEqual(result.stderr, "")
+
+    def test_unusable_user_theme_is_reported_when_selected(self):
+        config = self.directory / "config" / "nieves-terminal" / "theme.conf"
+        config.mkdir(parents=True)
+        self.environment["XDG_CONFIG_HOME"] = str(config.parent.parent)
+        (self.directory / "theme.conf").write_text("ls_directory_color=green\n", encoding="utf-8")
+        result = self.run_shell("profile -p config\n/usr/bin/printenv LS_COLORS")
+        self.assertTrue(result.stdout.strip().endswith("di=00;32"))
+        self.assertIn(str(config), result.stderr)
+        self.assertIn("no se pudo abrir", result.stderr)
+
+    def test_invalid_options_report_path_line_and_preserve_valid_values(self):
+        theme = self.directory / "theme.conf"
+        theme.write_text(
+            "ls_directory_color=green\nls_directory_color=invalid\n"
+            "window_width=10\nfont_weight=heavy\nwindow_height=500\n"
+            "ls_symlink_color=\nunknown_option=value\ninvalid line\n",
+            encoding="utf-8",
+        )
+        result = self.run_shell("/usr/bin/printenv LS_COLORS")
+        self.assertTrue(result.stdout.strip().endswith("di=00;32"))
+        for line, detail in ((2, "ls_directory_color"), (3, "window_width"),
+                             (4, "font_weight"), (7, "unknown_option"),
+                             (8, "clave=valor")):
+            self.assertIn(f"theme.conf:{line}:", result.stderr)
+            self.assertIn(detail, result.stderr)
+        self.assertNotIn("theme.conf:5:", result.stderr)
+        self.assertNotIn("theme.conf:6:", result.stderr)
+
+    def test_long_lines_are_skipped_without_affecting_following_options(self):
+        (self.directory / "theme.conf").write_text(
+            "#" + "x" * 600 + "\nls_directory_color=green\n", encoding="utf-8"
+        )
+        result = self.run_shell("/usr/bin/printenv LS_COLORS")
+        self.assertIn("theme.conf:1: línea demasiado larga", result.stderr)
+        self.assertTrue(result.stdout.strip().endswith("di=00;32"))
+        (self.directory / "theme.conf").write_text(
+            "#" + "x" * 510 + "\nls_directory_color=green\n", encoding="utf-8"
+        )
+        result = self.run_shell("/usr/bin/printenv LS_COLORS")
+        self.assertEqual(result.stderr, "")
+        self.assertTrue(result.stdout.strip().endswith("di=00;32"))
+
+
+@unittest.skipUnless(shutil.which("make") and shutil.which("cc"), "Requiere make y un compilador C")
+class DependencyScriptTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.directory = Path(self.temporary.name)
+        (self.directory / "scripts").mkdir()
+        (self.directory / "src").mkdir()
+        (self.directory / "include").mkdir()
+        shutil.copy2(ROOT / "scripts" / "check-dependencies.sh", self.directory / "scripts")
+        self.environment = os.environ.copy()
+        self.environment.pop("CC", None)
+        self.environment.pop("PKG_CONFIG", None)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def run_checker(self):
+        return subprocess.run(
+            ["bash", str(self.directory / "scripts" / "check-dependencies.sh")],
+            cwd="/", env=self.environment, text=True, capture_output=True,
+        )
+
+    def test_detects_missing_modules_and_headers(self):
+        (self.directory / "Makefile").write_text(
+            "GUI_PACKAGES := gtk4 vte-2.91-gtk4 libpcre2-8 custom-module\nSHELL_PACKAGES :=\n",
+            encoding="utf-8",
+        )
+        fake_pkg = self.directory / "pkg-config"
+        fake_pkg.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        fake_pkg.chmod(0o755)
+        self.environment["PKG_CONFIG"] = str(fake_pkg)
+        (self.directory / "src" / "example.c").write_text(
+            "#include <unknown-library.h>\n", encoding="utf-8"
+        )
+        (self.directory / "include" / "example.h").write_text(
+            "#include <unknown-library.h>\n", encoding="utf-8"
+        )
+        (self.directory / "extra").mkdir()
+        (self.directory / "extra" / "other.c").write_text(
+            "#include <another-library.h>\n", encoding="utf-8"
+        )
+        result = self.run_checker()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("módulo pkg-config ausente: gtk4", result.stdout)
+        self.assertIn("libgtk-4-dev", result.stdout)
+        self.assertIn("libvte-2.91-gtk4-dev", result.stdout)
+        self.assertIn("libpcre2-dev", result.stdout)
+        self.assertIn("identificar el paquete de desarrollo para custom-module", result.stdout)
+        self.assertEqual(result.stdout.count("cabecera ausente: unknown-library.h"), 1)
+        self.assertIn("identificar el origen de la cabecera unknown-library.h", result.stdout)
+        self.assertIn("cabecera ausente: another-library.h", result.stdout)
+
+    def test_reports_unavailable_tools_without_claiming_success(self):
+        (self.directory / "Makefile").write_text("GUI_PACKAGES := gtk4\nSHELL_PACKAGES :=\n", encoding="utf-8")
+        self.environment.update(CC="/no-such-compiler", PKG_CONFIG="/no-such-pkg-config")
+        result = self.run_checker()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("compilador C no disponible", result.stdout)
+        self.assertIn("pkg-config no está disponible", result.stdout)
+        self.assertIn("no se pudieron analizar las cabeceras", result.stdout)
+        self.assertIn("pkg-config", result.stdout)
+
+    def test_detects_broken_library_link_and_known_missing_header(self):
+        (self.directory / "Makefile").write_text("GUI_PACKAGES := gtk4\nSHELL_PACKAGES :=\n", encoding="utf-8")
+        fake_pkg = self.directory / "pkg-config"
+        fake_pkg.write_text(
+            "#!/bin/sh\ncase $1 in\n"
+            "  --exists) [ \"$2\" = gtk4 ] ;;\n"
+            "  --cflags) exit 0 ;;\n"
+            "  --libs) printf '%s\\n' -lnieves_missing_library ;;\n"
+            "esac\n", encoding="utf-8",
+        )
+        fake_pkg.chmod(0o755)
+        self.environment["PKG_CONFIG"] = str(fake_pkg)
+        (self.directory / "src" / "example.c").write_text(
+            "#include <gtk/nieves_missing_header.h>\n", encoding="utf-8"
+        )
+        result = self.run_checker()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no se pudo enlazar el módulo gtk4", result.stdout)
+        self.assertIn("cabecera ausente: gtk/nieves_missing_header.h", result.stdout)
+        self.assertIn("libgtk-4-dev", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

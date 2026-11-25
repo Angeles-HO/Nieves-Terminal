@@ -1,0 +1,8 @@
+#ifndef NIEVES_SHELL_COMMANDS_H
+#define NIEVES_SHELL_COMMANDS_H
+
+#include "theme.h"
+
+int shell_command_execute(char *line, Theme *theme);
+
+#endif

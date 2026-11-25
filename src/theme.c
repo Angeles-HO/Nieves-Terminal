@@ -1,0 +1,776 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "theme.h"
+
+#include <glib.h>
+#include <ctype.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+typedef struct {
+    const char *name;
+    const char *code;
+} Color;
+
+static const Color colors[] = {
+    {"black", "30"}, {"red", "31"}, {"green", "32"}, {"yellow", "33"},
+    {"blue", "34"}, {"magenta", "35"}, {"cyan", "36"}, {"white", "37"}
+};
+
+static void trim(char *text)
+{
+    char *start = text;
+    size_t length;
+
+    while (isspace((unsigned char)*start)) {
+        start++;
+    }
+    if (start != text) {
+        memmove(text, start, strlen(start) + 1);
+    }
+
+    length = strlen(text);
+    while (length > 0 && isspace((unsigned char)text[length - 1])) {
+        text[--length] = '\0';
+    }
+}
+
+static int set_color(char *destination, const char *value)
+{
+    size_t index;
+
+    if (strlen(value) == 7 && value[0] == '#') {
+        for (index = 1; index < 7; index++) {
+            if (!isxdigit((unsigned char)value[index])) {
+                return 0;
+            }
+        }
+        snprintf(destination, THEME_COLOR_LENGTH, "%s", value);
+        return 1;
+    }
+
+    for (index = 0; index < sizeof(colors) / sizeof(colors[0]); index++) {
+        if (strcmp(value, colors[index].name) == 0) {
+            snprintf(destination, THEME_COLOR_LENGTH, "%s", value);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int set_font_weight(int *is_bold, const char *value)
+{
+    if (strcmp(value, "bold") == 0) {
+        *is_bold = 1;
+        return 1;
+    } else if (strcmp(value, "normal") == 0) {
+        *is_bold = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int set_text(char *destination, size_t capacity, const char *value)
+{
+    if (value[0] != '\0' && strlen(value) < capacity) {
+        snprintf(destination, capacity, "%s", value);
+        return 1;
+    }
+    return 0;
+}
+
+static int set_integer(int *destination, const char *value, int minimum, int maximum)
+{
+    char *end;
+    long parsed_value = strtol(value, &end, 10);
+
+    if (end == value || *end != '\0' || parsed_value < minimum || parsed_value > maximum) {
+        return 0;
+    }
+    *destination = (int)parsed_value;
+    return 1;
+}
+
+static void set_prompt_color_defaults(Theme *theme)
+{
+    if (theme->user_section_color[0] == '\0') {
+        snprintf(theme->user_section_color, sizeof(theme->user_section_color), "%s", theme->prompt_color);
+    }
+    if (theme->host_section_color[0] == '\0') {
+        snprintf(theme->host_section_color, sizeof(theme->host_section_color), "%s", theme->prompt_color);
+    }
+    if (theme->directory_section_color[0] == '\0') {
+        snprintf(theme->directory_section_color, sizeof(theme->directory_section_color), "%s", theme->prompt_color);
+    }
+    if (theme->symbol_section_color[0] == '\0') {
+        snprintf(theme->symbol_section_color, sizeof(theme->symbol_section_color), "%s", theme->prompt_color);
+    }
+    if (theme->git_branch_color[0] == '\0') {
+        snprintf(theme->git_branch_color, sizeof(theme->git_branch_color), "%s", theme->prompt_color);
+    }
+}
+
+static FILE *open_theme_file(const char *path)
+{
+    struct stat status;
+
+    if (stat(path, &status) != 0) {
+        return NULL;
+    }
+    if (!S_ISREG(status.st_mode)) {
+        errno = EINVAL;
+        return NULL;
+    }
+    return fopen(path, "r");
+}
+
+static int valid_profile_name(const char *name)
+{
+    const unsigned char *character = (const unsigned char *)name;
+
+    if (*character == '\0' || strlen(name) > 64) return 0;
+    for (; *character != '\0'; character++) {
+        if (!((*character >= 'a' && *character <= 'z') ||
+              (*character >= 'A' && *character <= 'Z') ||
+              (*character >= '0' && *character <= '9') ||
+              *character == '-' || *character == '_')) return 0;
+    }
+    return 1;
+}
+
+static char *user_config_path(const char *suffix)
+{
+    const char *config_home = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    const char *base_suffix = "/nieves-terminal/";
+    size_t length;
+    char *result;
+
+    if (config_home == NULL || config_home[0] != '/') {
+        if (home == NULL || home[0] != '/') return NULL;
+        config_home = home;
+        base_suffix = "/.config/nieves-terminal/";
+    }
+    length = strlen(config_home) + strlen(base_suffix) + strlen(suffix) + 1;
+    result = malloc(length);
+    if (result != NULL) snprintf(result, length, "%s%s%s", config_home, base_suffix, suffix);
+    return result;
+}
+
+static char *project_theme_path(void)
+{
+    char *executable = g_file_read_link("/proc/self/exe", NULL);
+    char *build_directory;
+    char *project_directory;
+    char *path;
+
+    if (executable == NULL) return NULL;
+    build_directory = g_path_get_dirname(executable);
+    project_directory = g_path_get_dirname(build_directory);
+    path = g_build_filename(project_directory, "theme.conf", NULL);
+    g_free(project_directory);
+    g_free(build_directory);
+    g_free(executable);
+    return path;
+}
+
+static FILE *open_theme(const char *local_path, char **user_path, const char **selected_path)
+{
+    const char *profile = getenv("NIEVES_PROFILE");
+    FILE *file;
+
+    *user_path = NULL;
+    *selected_path = local_path;
+    if (profile != NULL && profile[0] != '\0') {
+        char suffix[80];
+
+        if (!valid_profile_name(profile)) {
+            fprintf(stderr, "Nieves: nombre de perfil inválido: %s\n", profile);
+            return NULL;
+        }
+        if (strcmp(profile, "default") == 0) {
+            *user_path = project_theme_path();
+        } else if (strcmp(profile, "config") == 0) {
+            *user_path = user_config_path("theme.conf");
+        } else {
+            snprintf(suffix, sizeof(suffix), "profiles/%s.conf", profile);
+            *user_path = user_config_path(suffix);
+        }
+        if (*user_path == NULL) {
+            fprintf(stderr, "Nieves: no se pudo preparar la ruta del perfil.\n");
+            return NULL;
+        }
+        file = open_theme_file(*user_path);
+        if (file == NULL) {
+            fprintf(stderr, "Nieves: no se pudo abrir el perfil %s: %s\n", *user_path, strerror(errno));
+            return NULL;
+        }
+        *selected_path = *user_path;
+        return file;
+    }
+    file = open_theme_file(local_path);
+    if (file == NULL && errno != ENOENT) {
+        fprintf(stderr, "Nieves: no se pudo abrir el tema %s: %s\n", local_path, strerror(errno));
+    }
+    if (file == NULL && strcmp(local_path, "theme.conf") == 0) {
+        free(*user_path);
+        *user_path = project_theme_path();
+        if (*user_path != NULL) {
+            file = open_theme_file(*user_path);
+            if (file != NULL) *selected_path = *user_path;
+        }
+    }
+    return file;
+}
+
+void theme_load(Theme *theme, const char *path)
+{
+    char line[512];
+    char *user_path;
+    const char *selected_path;
+    size_t line_number = 0;
+    FILE *file;
+
+    snprintf(theme->prompt_color, sizeof(theme->prompt_color), "%s", "green");
+    theme->user_section_color[0] = '\0';
+    theme->host_section_color[0] = '\0';
+    theme->arroba_section_color[0] = '\0';
+    theme->directory_section_color[0] = '\0';
+    theme->symbol_section_color[0] = '\0';
+    theme->git_branch_color[0] = '\0';
+    theme->user_section_bold = 0;
+    theme->host_section_bold = 0;
+    theme->directory_section_bold = 0;
+    theme->symbol_section_bold = 0;
+    theme->git_branch_bold = 0;
+    snprintf(theme->autocomplete_color, sizeof(theme->autocomplete_color), "%s", "#888888");
+    theme->autocomplete_bold = 0;
+    theme->ls_file_color[0] = '\0';
+    theme->ls_directory_color[0] = '\0';
+    theme->ls_symlink_color[0] = '\0';
+    theme->ls_broken_symlink_color[0] = '\0';
+    theme->ls_executable_color[0] = '\0';
+    theme->ls_archive_color[0] = '\0';
+    theme->ls_old_color[0] = '\0';
+    theme->ls_bold = 0;
+    snprintf(theme->module_color, sizeof(theme->module_color), "%s", "cyan");
+    snprintf(theme->terminal_foreground, sizeof(theme->terminal_foreground), "%s", "#e8e8e8");
+    snprintf(theme->terminal_background, sizeof(theme->terminal_background), "%s", "#101010");
+    snprintf(theme->font_family, sizeof(theme->font_family), "%s", "Monospace");
+    theme->font_bold = 0;
+    theme->font_size = 11;
+    theme->section_font_height = 11;
+    theme->window_width = 1000;
+    theme->window_height = 650;
+    theme->window_opacity = 100;
+
+    file = open_theme(path, &user_path, &selected_path);
+    if (file == NULL) {
+        free(user_path);
+        set_prompt_color_defaults(theme);
+        return;
+    }
+
+    while (fgets(line, sizeof(line), file) != NULL) {
+        char *separator;
+        char *key;
+        char *value;
+        int valid = 1;
+        const char *expected = "";
+
+        line_number++;
+        if (strchr(line, '\n') == NULL && !feof(file)) {
+            int character = fgetc(file);
+
+            if (character != EOF && character != '\n') {
+                while (character != '\n' && character != EOF) character = fgetc(file);
+                fprintf(stderr, "Nieves: %s:%zu: línea demasiado larga.\n", selected_path, line_number);
+                continue;
+            }
+        }
+        trim(line);
+        if (line[0] == '\0' || line[0] == '#') {
+            continue;
+        }
+
+        separator = strchr(line, '=');
+        if (separator == NULL) {
+            fprintf(stderr, "Nieves: %s:%zu: se esperaba clave=valor.\n", selected_path, line_number);
+            continue;
+        }
+        *separator = '\0';
+        key = line;
+        value = separator + 1;
+        trim(key);
+        trim(value);
+
+        if (strcmp(key, "terminal_foreground") != 0 && strcmp(key, "normal_text_color") != 0 &&
+            strcmp(key, "terminal_background") != 0 &&
+            strlen(key) >= 6 && strcmp(key + strlen(key) - 6, "_color") == 0) {
+            char ignored[THEME_COLOR_LENGTH];
+
+            if (strncmp(key, "ls_", 3) != 0 || value[0] != '\0') {
+                valid = set_color(ignored, value);
+                expected = "un color admitido o #RRGGBB";
+            }
+        } else if (strlen(key) >= 7 && strcmp(key + strlen(key) - 7, "_weight") == 0) {
+            int ignored;
+
+            valid = set_font_weight(&ignored, value);
+            expected = "normal o bold";
+        } else if (strcmp(key, "font_size") == 0 || strcmp(key, "normal_text_font_size") == 0 ||
+                   strcmp(key, "section_font_height") == 0) {
+            int ignored;
+
+            valid = set_integer(&ignored, value, 5, 96);
+            expected = "un entero entre 5 y 96";
+        } else if (strcmp(key, "window_opacity") == 0) {
+            int ignored;
+
+            valid = set_integer(&ignored, value, 0, 100);
+            expected = "un entero entre 0 y 100";
+        } else if (strcmp(key, "window_width") == 0 || strcmp(key, "window_height") == 0) {
+            int ignored;
+
+            valid = set_integer(&ignored, value, strcmp(key, "window_width") == 0 ? 320 : 240, 16384);
+            expected = strcmp(key, "window_width") == 0
+                ? "un entero entre 320 y 16384" : "un entero entre 240 y 16384";
+        } else if (strcmp(key, "terminal_foreground") == 0 || strcmp(key, "normal_text_color") == 0 ||
+                   strcmp(key, "terminal_background") == 0 || strcmp(key, "font_family") == 0 ||
+                   strcmp(key, "normal_text_font_family") == 0) {
+            valid = value[0] != '\0' && strlen(value) < THEME_TEXT_LENGTH;
+            expected = "texto no vacío de menos de 128 bytes";
+        }
+        if (!valid) {
+            fprintf(stderr, "Nieves: %s:%zu: valor inválido para %s: '%s' (se esperaba %s).\n",
+                    selected_path, line_number, key, value, expected);
+            continue;
+        }
+        if (strcmp(key, "prompt_color") == 0) {
+            set_color(theme->prompt_color, value);
+        } else if (strcmp(key, "user_section_color") == 0) {
+            set_color(theme->user_section_color, value);
+        } else if (strcmp(key, "host_section_color") == 0) {
+            set_color(theme->host_section_color, value);
+        } else if (strcmp(key, "arroba_section_color") == 0) {
+            set_color(theme->arroba_section_color, value);
+        } else if (strcmp(key, "directory_section_color") == 0) {
+            set_color(theme->directory_section_color, value);
+        } else if (strcmp(key, "dir_section_color") == 0) {
+            set_color(theme->directory_section_color, value);
+        } else if (strcmp(key, "symbol_section_color") == 0) {
+            set_color(theme->symbol_section_color, value);
+        } else if (strcmp(key, "git_branch_color") == 0) {
+            set_color(theme->git_branch_color, value);
+        } else if (strcmp(key, "user_section_font_weight") == 0) {
+            set_font_weight(&theme->user_section_bold, value);
+        } else if (strcmp(key, "host_section_font_weight") == 0) {
+            set_font_weight(&theme->host_section_bold, value);
+        } else if (strcmp(key, "directory_section_font_weight") == 0) {
+            set_font_weight(&theme->directory_section_bold, value);
+        } else if (strcmp(key, "symbol_section_font_weight") == 0) {
+            set_font_weight(&theme->symbol_section_bold, value);
+        } else if (strcmp(key, "git_branch_font_weight") == 0) {
+            set_font_weight(&theme->git_branch_bold, value);
+        } else if (strcmp(key, "autocomplete_color") == 0 ||
+                   strcmp(key, "autosuggestion_color") == 0) {
+            set_color(theme->autocomplete_color, value);
+        } else if (strcmp(key, "autocomplete_font_weight") == 0 ||
+                   strcmp(key, "autosuggestion_font_weight") == 0) {
+            set_font_weight(&theme->autocomplete_bold, value);
+        } else if (strcmp(key, "ls_color") == 0 || strcmp(key, "ls_file_color") == 0) {
+            set_color(theme->ls_file_color, value);
+        } else if (strcmp(key, "ls_directory_color") == 0) {
+            set_color(theme->ls_directory_color, value);
+        } else if (strcmp(key, "ls_symlink_color") == 0) {
+            set_color(theme->ls_symlink_color, value);
+        } else if (strcmp(key, "ls_broken_symlink_color") == 0) {
+            set_color(theme->ls_broken_symlink_color, value);
+        } else if (strcmp(key, "ls_executable_color") == 0) {
+            set_color(theme->ls_executable_color, value);
+        } else if (strcmp(key, "ls_archive_color") == 0) {
+            set_color(theme->ls_archive_color, value);
+        } else if (strcmp(key, "ls_old_color") == 0) {
+            set_color(theme->ls_old_color, value);
+        } else if (strcmp(key, "ls_font_weight") == 0) {
+            set_font_weight(&theme->ls_bold, value);
+        } else if (strcmp(key, "module_color") == 0) {
+            set_color(theme->module_color, value);
+        } else if (strcmp(key, "terminal_foreground") == 0) {
+            set_text(theme->terminal_foreground, sizeof(theme->terminal_foreground), value);
+        } else if (strcmp(key, "normal_text_color") == 0) {
+            set_text(theme->terminal_foreground, sizeof(theme->terminal_foreground), value);
+        } else if (strcmp(key, "terminal_background") == 0) {
+            set_text(theme->terminal_background, sizeof(theme->terminal_background), value);
+        } else if (strcmp(key, "font_family") == 0) {
+            set_text(theme->font_family, sizeof(theme->font_family), value);
+        } else if (strcmp(key, "normal_text_font_family") == 0) {
+            set_text(theme->font_family, sizeof(theme->font_family), value);
+        } else if (strcmp(key, "font_weight") == 0) {
+            set_font_weight(&theme->font_bold, value);
+        } else if (strcmp(key, "normal_text_font_weight") == 0) {
+            set_font_weight(&theme->font_bold, value);
+        } else if (strcmp(key, "font_size") == 0) {
+            set_integer(&theme->font_size, value, 5, 96);
+        } else if (strcmp(key, "normal_text_font_size") == 0) {
+            set_integer(&theme->font_size, value, 5, 96);
+        } else if (strcmp(key, "section_font_height") == 0) {
+            set_integer(&theme->section_font_height, value, 5, 96);
+        } else if (strcmp(key, "window_width") == 0) {
+            set_integer(&theme->window_width, value, 320, 16384);
+        } else if (strcmp(key, "window_height") == 0) {
+            set_integer(&theme->window_height, value, 240, 16384);
+        } else if (strcmp(key, "window_opacity") == 0) {
+            set_integer(&theme->window_opacity, value, 0, 100);
+        } else {
+            fprintf(stderr, "Nieves: %s:%zu: opción desconocida: %s.\n", selected_path, line_number, key);
+        }
+    }
+
+    if (ferror(file)) {
+        fprintf(stderr, "Nieves: no se pudo leer el tema %s: %s\n", selected_path, strerror(errno));
+    }
+    fclose(file);
+    free(user_path);
+    set_prompt_color_defaults(theme);
+}
+
+static int write_profile(const Theme *theme, const char *name, int replace)
+{
+    char suffix[80];
+    char *directory;
+    char *path;
+    char *temporary;
+    FILE *file;
+    int descriptor;
+    int success = 0;
+
+    if (!valid_profile_name(name) || strcmp(name, "default") == 0 || strcmp(name, "config") == 0) {
+        fprintf(stderr, "Nieves: nombre de perfil inválido: %s\n", name);
+        return 0;
+    }
+    directory = user_config_path("profiles");
+    snprintf(suffix, sizeof(suffix), "profiles/%s.conf", name);
+    path = user_config_path(suffix);
+    if (directory == NULL || path == NULL) {
+        fprintf(stderr, "Nieves: no se pudo preparar la ruta del perfil.\n");
+        free(directory);
+        free(path);
+        return 0;
+    }
+    if (g_mkdir_with_parents(directory, 0700) != 0) {
+        fprintf(stderr, "Nieves: no se pudo crear %s: %s\n", directory, strerror(errno));
+        goto done;
+    }
+    temporary = g_strdup_printf("%s/.profile-XXXXXX", directory);
+    descriptor = mkstemp(temporary);
+    if (descriptor < 0) {
+        fprintf(stderr, "Nieves: no se pudo guardar el perfil: %s\n", strerror(errno));
+        g_free(temporary);
+        goto done;
+    }
+    file = fdopen(descriptor, "w");
+    if (file == NULL) {
+        fprintf(stderr, "Nieves: no se pudo guardar el perfil: %s\n", strerror(errno));
+        close(descriptor);
+    } else {
+        fprintf(file,
+                "prompt_color=%s\nuser_section_color=%s\nhost_section_color=%s\n"
+                "directory_section_color=%s\nsymbol_section_color=%s\n"
+                "user_section_font_weight=%s\nhost_section_font_weight=%s\n"
+                "directory_section_font_weight=%s\nsymbol_section_font_weight=%s\n"
+                "git_branch_color=%s\ngit_branch_font_weight=%s\n"
+                "autocomplete_color=%s\nautocomplete_font_weight=%s\n"
+                "ls_color=%s\nls_directory_color=%s\nls_symlink_color=%s\n"
+                "ls_broken_symlink_color=%s\nls_executable_color=%s\n"
+                "ls_archive_color=%s\nls_old_color=%s\nls_font_weight=%s\n"
+                "module_color=%s\nnormal_text_color=%s\nterminal_background=%s\n"
+                "normal_text_font_family=%s\nnormal_text_font_weight=%s\n"
+                "normal_text_font_size=%d\nsection_font_height=%d\nwindow_width=%d\nwindow_height=%d\n"
+                "window_opacity=%d\n",
+                theme->prompt_color, theme->user_section_color, theme->host_section_color,
+                theme->directory_section_color, theme->symbol_section_color,
+                theme->user_section_bold ? "bold" : "normal", theme->host_section_bold ? "bold" : "normal",
+                theme->directory_section_bold ? "bold" : "normal", theme->symbol_section_bold ? "bold" : "normal",
+                theme->git_branch_color, theme->git_branch_bold ? "bold" : "normal",
+                theme->autocomplete_color, theme->autocomplete_bold ? "bold" : "normal",
+                theme->ls_file_color, theme->ls_directory_color, theme->ls_symlink_color,
+                theme->ls_broken_symlink_color, theme->ls_executable_color,
+                theme->ls_archive_color, theme->ls_old_color, theme->ls_bold ? "bold" : "normal",
+                theme->module_color, theme->terminal_foreground, theme->terminal_background,
+                theme->font_family, theme->font_bold ? "bold" : "normal",
+                theme->font_size, theme->section_font_height, theme->window_width, theme->window_height,
+                theme->window_opacity);
+        if (theme->arroba_section_color[0] != '\0') {
+            fprintf(file, "arroba_section_color=%s\n", theme->arroba_section_color);
+        }
+        if (ferror(file)) {
+            fprintf(stderr, "Nieves: no se pudo escribir el perfil %s.\n", path);
+            fclose(file);
+        } else if (fclose(file) != 0) {
+            fprintf(stderr, "Nieves: no se pudo guardar el perfil %s: %s\n", path, strerror(errno));
+        } else if (replace) {
+            struct stat status;
+
+            if (lstat(path, &status) != 0) {
+                fprintf(stderr, "Nieves: no se pudo actualizar el perfil %s: %s\n", path, strerror(errno));
+            } else if (!S_ISREG(status.st_mode)) {
+                fprintf(stderr, "Nieves: el perfil %s no es un archivo regular.\n", path);
+            } else if (rename(temporary, path) != 0) {
+                fprintf(stderr, "Nieves: no se pudo actualizar el perfil %s: %s\n", path, strerror(errno));
+            } else {
+                success = 1;
+            }
+        } else if (link(temporary, path) != 0) {
+            fprintf(stderr, "Nieves: no se pudo guardar el perfil %s: %s\n", path, strerror(errno));
+        } else {
+            success = 1;
+        }
+    }
+    unlink(temporary);
+    g_free(temporary);
+done:
+    free(directory);
+    free(path);
+    return success;
+}
+
+int theme_save_profile(const Theme *theme, const char *name)
+{
+    return write_profile(theme, name, 0);
+}
+
+int theme_update_profile(const Theme *theme, const char *name)
+{
+    return write_profile(theme, name, 1);
+}
+
+static int selected_profile_available(void)
+{
+    const char *profile = getenv("NIEVES_PROFILE");
+    const char *selected_path;
+    char *user_path;
+    FILE *file;
+
+    if (profile == NULL || profile[0] == '\0') return 1;
+    file = open_theme("theme.conf", &user_path, &selected_path);
+    free(user_path);
+    if (file == NULL) return 0;
+    fclose(file);
+    return 1;
+}
+
+int theme_activate_profile(const char *name)
+{
+    char *previous = g_strdup(getenv("NIEVES_PROFILE"));
+    int success = 0;
+
+    if (!valid_profile_name(name)) {
+        fprintf(stderr, "Nieves: nombre de perfil inválido: %s\n", name);
+    } else if (g_setenv("NIEVES_PROFILE", name, TRUE) && selected_profile_available()) {
+        success = 1;
+    }
+    if (!success) {
+        if (previous != NULL) g_setenv("NIEVES_PROFILE", previous, TRUE);
+        else g_unsetenv("NIEVES_PROFILE");
+    }
+    g_free(previous);
+    return success;
+}
+
+int theme_select_profile(const char *name)
+{
+    char *previous = g_strdup(getenv("NIEVES_PROFILE"));
+    char *directory = NULL;
+    char *path = NULL;
+    GError *error = NULL;
+    int success = 0;
+
+    if (!theme_activate_profile(name)) goto done;
+    directory = user_config_path("");
+    path = user_config_path("selected-profile");
+    if (directory == NULL || path == NULL || g_mkdir_with_parents(directory, 0700) != 0) {
+        fprintf(stderr, "Nieves: no se pudo preparar la selección del perfil.\n");
+        goto done;
+    }
+    if (!g_file_set_contents_full(path, name, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600, &error)) {
+        fprintf(stderr, "Nieves: no se pudo guardar la selección: %s\n", error->message);
+        g_clear_error(&error);
+        goto done;
+    }
+    success = 1;
+done:
+    if (!success) {
+        if (previous != NULL) g_setenv("NIEVES_PROFILE", previous, TRUE);
+        else g_unsetenv("NIEVES_PROFILE");
+    }
+    g_free(previous);
+    free(directory);
+    free(path);
+    return success;
+}
+
+static void restore_selected_profile(void)
+{
+    char *path;
+    char *name = NULL;
+
+    if (getenv("NIEVES_PROFILE") != NULL && getenv("NIEVES_PROFILE")[0] != '\0') return;
+    path = user_config_path("selected-profile");
+    if (path != NULL && g_file_get_contents(path, &name, NULL, NULL)) {
+        g_strstrip(name);
+        if (!valid_profile_name(name) || !g_setenv("NIEVES_PROFILE", name, TRUE) ||
+            !selected_profile_available()) {
+            fprintf(stderr, "Nieves: se ignoró la selección de perfil guardada.\n");
+            g_unsetenv("NIEVES_PROFILE");
+        }
+    }
+    g_free(name);
+    free(path);
+}
+
+static gint compare_profile_names(gconstpointer left, gconstpointer right)
+{
+    return strcmp(*(const char *const *)left, *(const char *const *)right);
+}
+
+int theme_list_profiles(void)
+{
+    char *directory = user_config_path("profiles");
+    GError *error = NULL;
+    GDir *dir;
+    const char *entry;
+    GPtrArray *names;
+    size_t index;
+
+    if (directory == NULL) {
+        fprintf(stderr, "Nieves: no se pudo preparar la ruta de perfiles.\n");
+        return 0;
+    }
+    dir = g_dir_open(directory, 0, &error);
+    if (dir == NULL) {
+        if (error->code != G_FILE_ERROR_NOENT) {
+            fprintf(stderr, "Nieves: no se pudo listar %s: %s\n", directory, error->message);
+            g_error_free(error);
+            free(directory);
+            return 0;
+        }
+        g_error_free(error);
+        free(directory);
+        return 1;
+    }
+    names = g_ptr_array_new_with_free_func(g_free);
+    while ((entry = g_dir_read_name(dir)) != NULL) {
+        size_t length = strlen(entry);
+        char *name;
+        char *path;
+
+        if (length <= 5 || strcmp(entry + length - 5, ".conf") != 0) continue;
+        name = g_strndup(entry, length - 5);
+        path = g_build_filename(directory, entry, NULL);
+        if (valid_profile_name(name) && g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+            g_ptr_array_add(names, name);
+        } else {
+            g_free(name);
+        }
+        g_free(path);
+    }
+    g_dir_close(dir);
+    g_ptr_array_sort(names, compare_profile_names);
+    for (index = 0; index < names->len; index++) puts(g_ptr_array_index(names, index));
+    g_ptr_array_free(names, TRUE);
+    free(directory);
+    return 1;
+}
+
+static int delete_profile(const char *name)
+{
+    char suffix[80];
+    char *path;
+    int result;
+
+    if (!valid_profile_name(name)) {
+        fprintf(stderr, "Nieves: nombre de perfil inválido: %s\n", name);
+        return 0;
+    }
+    snprintf(suffix, sizeof(suffix), "profiles/%s.conf", name);
+    path = user_config_path(suffix);
+    if (path == NULL) {
+        fprintf(stderr, "Nieves: no se pudo preparar la ruta del perfil.\n");
+        return 0;
+    }
+    result = unlink(path);
+    if (result != 0) {
+        fprintf(stderr, "Nieves: no se pudo eliminar el perfil %s: %s\n", path, strerror(errno));
+    } else {
+        printf("Perfil eliminado: %s\n", name);
+    }
+    free(path);
+    return result == 0;
+}
+
+int theme_profile_options(int argc, char **argv)
+{
+    if (argc == 2 && (strcmp(argv[1], "--list-profiles") == 0 || strcmp(argv[1], "--lp") == 0)) {
+        return theme_list_profiles() ? 1 : -1;
+    }
+    if (argc == 3 && (strcmp(argv[1], "--delete-profile") == 0 || strcmp(argv[1], "--dp") == 0)) {
+        return delete_profile(argv[2]) ? 1 : -1;
+    }
+    if (argc == 3 && (strcmp(argv[1], "--profile") == 0 || strcmp(argv[1], "--p") == 0 ||
+                      strcmp(argv[1], "-p") == 0)) {
+        if (!valid_profile_name(argv[2])) {
+            fprintf(stderr, "Nieves: nombre de perfil inválido: %s\n", argv[2]);
+            return -1;
+        }
+        if (!g_setenv("NIEVES_PROFILE", argv[2], TRUE)) {
+            fprintf(stderr, "Nieves: no se pudo seleccionar el perfil.\n");
+            return -1;
+        }
+        return selected_profile_available() ? 0 : -1;
+    }
+    if (argc == 3 && (strcmp(argv[1], "--save-profile") == 0 || strcmp(argv[1], "--sp") == 0)) {
+        Theme theme;
+
+        restore_selected_profile();
+        if (!selected_profile_available()) return -1;
+        theme_load(&theme, "theme.conf");
+        if (!theme_save_profile(&theme, argv[2])) return -1;
+        printf("Perfil guardado: %s\n", argv[2]);
+        return 1;
+    }
+    if (argc == 1) {
+        restore_selected_profile();
+        return selected_profile_available() ? 0 : -1;
+    }
+    return 2;
+}
+
+const char *theme_ansi_code(const char *color)
+{
+    size_t index;
+    static char true_color_code[32];
+
+    for (index = 0; index < sizeof(colors) / sizeof(colors[0]); index++) {
+        if (strcmp(color, colors[index].name) == 0) {
+            return colors[index].code;
+        }
+    }
+
+    if (strlen(color) == 7 && color[0] == '#') {
+        unsigned int red;
+        unsigned int green;
+        unsigned int blue;
+
+        if (sscanf(color + 1, "%2x%2x%2x", &red, &green, &blue) == 3) {
+            snprintf(true_color_code, sizeof(true_color_code), "38;2;%u;%u;%u",
+                     red, green, blue);
+            return true_color_code;
+        }
+    }
+    return "0";
+}

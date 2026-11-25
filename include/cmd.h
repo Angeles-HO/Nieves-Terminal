@@ -1,0 +1,24 @@
+#ifndef NIEVES_CMD_H
+#define NIEVES_CMD_H
+
+#include <stddef.h>
+
+#include "theme.h"
+
+typedef int (*CommandHandler)(int argc, char **argv, const Theme *theme);
+
+typedef struct {
+    const char *name;
+    const char *description;
+    CommandHandler handler;
+} InternalCommand;
+
+int registry_run(int argc, char **argv, const Theme *theme);
+void registry_print_help(void);
+size_t registry_completion_count(void);
+const char *registry_completion_name(size_t index);
+int icat_run(int argc, char **argv, const Theme *theme);
+int alias_run(int argc, char **argv, const Theme *theme);
+int icat_clear_images(const char *socket_path);
+
+#endif

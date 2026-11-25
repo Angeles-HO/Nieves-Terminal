@@ -1,0 +1,99 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "cmd.h"
+#include "shell/commands.h"
+#include "shell/history.h"
+#include "shell/input.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define VERSION "0.1.0"
+#define INPUT_BUFFER_SIZE 4096
+
+static int print_help(const char *program_name)
+{
+    printf("Nieves Terminal %s\nUso: %s [--help|--version|--profile NOMBRE|--save-profile NOMBRE|--list-profiles|--delete-profile NOMBRE]\n", VERSION, program_name);
+    puts("Alias de perfiles: -p, --p, --sp, --lp, --dp");
+    registry_print_help();
+    return EXIT_SUCCESS;
+}
+
+static int parse_options(int argc, char **argv)
+{
+    if (argc == 1) {
+        return 0;
+    }
+    if (argc == 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
+        return 1;
+    }
+    if (argc == 2 && strcmp(argv[1], "--version") == 0) {
+        printf("Nieves Terminal %s\n", VERSION);
+        return 2;
+    }
+    fprintf(stderr, "Opción desconocida: %s\nUse --help para ver las opciones.\n", argv[1]);
+    return -1;
+}
+
+int main(int argc, char **argv)
+{
+    Theme theme;
+    char *pipe_line = NULL;
+    size_t pipe_capacity = 0;
+    int interactive = isatty(STDIN_FILENO);
+    int running = 1;
+    int option_status = theme_profile_options(argc, argv);
+
+    if (option_status < 0) return EXIT_FAILURE;
+    if (option_status == 1) return EXIT_SUCCESS;
+    if (option_status == 2) option_status = parse_options(argc, argv);
+    if (option_status == 1) {
+        return print_help(argv[0]);
+    }
+    if (option_status == 2) {
+        return EXIT_SUCCESS;
+    }
+    if (option_status < 0) {
+        return EXIT_FAILURE;
+    }
+
+    theme_load(&theme, "theme.conf");
+    if (interactive) {
+        shell_history_load();
+    }
+
+    while (running) {
+        if (interactive) {
+            char input[INPUT_BUFFER_SIZE];
+            int input_status = shell_input_read_line(&theme, input, sizeof(input));
+
+            if (input_status == 0) {
+                break;
+            }
+            if (input_status == 2) {
+                continue;
+            }
+            if (input_status < 0) {
+                perror("lectura de terminal");
+                break;
+            }
+            shell_history_add(input);
+            shell_history_save();
+            running = shell_command_execute(input, &theme);
+        } else {
+            if (getline(&pipe_line, &pipe_capacity, stdin) < 0) {
+                break;
+            }
+            running = shell_command_execute(pipe_line, &theme);
+        }
+    }
+
+    if (interactive) {
+        shell_history_save();
+        shell_history_free();
+    }
+    free(pipe_line);
+    return EXIT_SUCCESS;
+}
