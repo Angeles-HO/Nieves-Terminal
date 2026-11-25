@@ -92,10 +92,86 @@ class CompletionTests(unittest.TestCase):
         subprocess.run([git, "-C", str(self.directory), "-c", "user.name=Test", "-c", "user.email=test@example.com",
                 "commit", "-q", "--allow-empty", "-m", "test"], check=True)
         subprocess.run([git, "-C", str(self.directory), "checkout", "-q", "--detach"], check=True)
+        commit = subprocess.check_output([git, "-C", str(self.directory), "rev-parse", "HEAD"]).strip()[:7]
         output = ANSI.sub(b"", self.send(b"\r"))
-        self.assertNotIn(b" (another) ", output.split(b"\r\n")[-1])
+        self.assertIn(b" (" + commit + b") ", output.split(b"\r\n")[-1])
         output = ANSI.sub(b"", self.send(b"cd /\r"))
         self.assertNotIn(b" (another) ", output.split(b"\r\n")[-1])
+
+    @unittest.skipUnless(shutil.which("git"), "git no está instalado")
+    def test_prompt_git_worktree_submodule_and_dirty(self):
+        git = shutil.which("git")
+        (self.bin_directory / "git").symlink_to(git)
+        repository = self.directory / "photos"
+        source = self.directory / "source"
+        source.mkdir()
+        for path, branch in ((repository, "main"), (source, "subbranch")):
+            subprocess.run([git, "init", "-q", "-b", branch, str(path)], check=True)
+            (path / "tracked").write_text("initial\n", encoding="utf-8")
+            subprocess.run([git, "-C", str(path), "add", "tracked"], check=True)
+            subprocess.run([git, "-C", str(path), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                            "commit", "-q", "-m", "test"], check=True)
+        subprocess.run([git, "-C", str(repository), "worktree", "add", "-q", "-b", "workbranch",
+                        str(self.directory / "worktree")], check=True)
+        subprocess.run([git, "-C", str(repository), "-c", "protocol.file.allow=always", "submodule", "add", "-q",
+                        str(source), "module"], check=True)
+        self.assertTrue((self.directory / "worktree" / ".git").is_file())
+        self.assertTrue((repository / "module" / ".git").is_file())
+        output = ANSI.sub(b"", self.send(b"cd worktree\r"))
+        self.assertIn(b" (workbranch) ", output)
+        (self.directory / "worktree" / "newfile").touch()
+        self.assertNotIn(b"(workbranch*)", ANSI.sub(b"", self.send(b"\r")))
+        config = self.directory / ".config" / "nieves-terminal"
+        config.mkdir(parents=True)
+        (config / "theme.conf").write_text("git_section_color=red\ngit_show_dirty=true\n", encoding="utf-8")
+        output = self.send(b"profile -p config\r")
+        self.assertIn(b"\x1b[31m(workbranch*)\x1b[0m", output)
+        (self.directory / "worktree" / "newfile").unlink()
+        self.assertIn(b"(workbranch)", ANSI.sub(b"", self.send(b"\r")))
+        output = ANSI.sub(b"", self.send(b"cd ../photos/module\r"))
+        self.assertIn(b"(subbranch)", output)
+        (repository / "module" / "tracked").write_text("changed\n", encoding="utf-8")
+        self.assertIn(b"(subbranch*)", ANSI.sub(b"", self.send(b"\r")))
+        subprocess.run([git, "-C", str(repository / "module"), "add", "tracked"], check=True)
+        self.assertIn(b"(subbranch*)", ANSI.sub(b"", self.send(b"\r")))
+
+    def test_prompt_exit_status_and_duration(self):
+        output = ANSI.sub(b"", self.send(b"/bin/sh -c 'exit 37'\r"))
+        self.assertRegex(output, rb"\[\xe2\x9c\x97 37 \xc2\xb7 [0-9]+\.[0-9]s\]")
+        output = ANSI.sub(b"", self.send(b"cd /does-not-exist-nieves\r"))
+        self.assertRegex(output, rb"\[\xe2\x9c\x97 1 \xc2\xb7 [0-9]+\.[0-9]s\]")
+        output = ANSI.sub(b"", self.send(b"icat nonexistent.png\r"))
+        self.assertRegex(output, rb"\[\xe2\x9c\x97 1 \xc2\xb7 [0-9]+\.[0-9]s\]")
+        output = ANSI.sub(b"", self.send(b"/bin/sh -c 'kill -TERM $$'\r"))
+        self.assertRegex(output, rb"\[\xe2\x9c\x97 143 \xc2\xb7 [0-9]+\.[0-9]s\]")
+        output = ANSI.sub(b"", self.send(b"/bin/sleep 0.2\r"))
+        self.assertRegex(output, rb"\[\xe2\x9c\x93 0 \xc2\xb7 0\.[2-9]s\]")
+        output = ANSI.sub(b"", self.send(b"\r"))
+        self.assertRegex(output, rb"\[\xe2\x9c\x93 0 \xc2\xb7 0\.[2-9]s\]")
+
+    @unittest.skipUnless(shutil.which("git"), "git no está instalado")
+    def test_prompt_git_rebase_conflict(self):
+        git = shutil.which("git")
+        (self.bin_directory / "git").symlink_to(git)
+        repository = self.directory / "photos"
+        subprocess.run([git, "init", "-q", "-b", "main", str(repository)], check=True)
+        def run_git(*args, check=True):
+            return subprocess.run([git, "-C", str(repository), "-c", "user.name=Test", "-c",
+                                   "user.email=test@example.com", *args], check=check, capture_output=True)
+        (repository / "tracked").write_text("base\n", encoding="utf-8")
+        run_git("add", "tracked")
+        run_git("commit", "-q", "-m", "base")
+        run_git("checkout", "-q", "-b", "feature")
+        (repository / "tracked").write_text("feature\n", encoding="utf-8")
+        run_git("commit", "-q", "-am", "feature")
+        run_git("checkout", "-q", "main")
+        (repository / "tracked").write_text("main\n", encoding="utf-8")
+        run_git("commit", "-q", "-am", "main")
+        run_git("checkout", "-q", "feature")
+        self.assertNotEqual(run_git("rebase", "main", check=False).returncode, 0)
+        commit = run_git("rev-parse", "HEAD").stdout.strip()[:7]
+        output = ANSI.sub(b"", self.send(b"cd photos\r"))
+        self.assertIn(b" (" + commit + b") ", output)
 
     def test_internal_and_unique_executable(self):
         output = self.send(b"ic\t")
@@ -580,7 +656,7 @@ class LsColorTests(unittest.TestCase):
         (self.directory / "theme.conf").write_text(
             "ls_directory_color=cyan\nnormal_text_font_family=DejaVu Sans Mono\n"
             "normal_text_font_size=15\nwindow_width=1234\nwindow_height=700\n"
-            "git_branch_color=#719dcd\ngit_branch_font_weight=bold\n", encoding="utf-8"
+            "git_branch_color=#719dcd\ngit_branch_font_weight=bold\ngit_show_dirty=true\n", encoding="utf-8"
         )
         shell = str(ROOT / "build/nieves-shell")
         saved = subprocess.run([shell, "--save-profile", "work"], cwd=self.directory,
@@ -592,6 +668,7 @@ class LsColorTests(unittest.TestCase):
         self.assertIn("normal_text_font_size=15\n", contents)
         self.assertIn("window_width=1234\nwindow_height=700\n", contents)
         self.assertIn("git_branch_color=#719dcd\ngit_branch_font_weight=bold\n", contents)
+        self.assertIn("git_show_dirty=true\n", contents)
         self.assertEqual(profile.stat().st_mode & 0o777, 0o600)
         listed = subprocess.run([shell, "--list-profiles"], cwd=self.directory,
                                 env=self.environment, text=True, capture_output=True)

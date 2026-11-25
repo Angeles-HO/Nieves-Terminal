@@ -247,6 +247,7 @@ void theme_load(Theme *theme, const char *path)
     theme->directory_section_bold = 0;
     theme->symbol_section_bold = 0;
     theme->git_branch_bold = 0;
+    theme->git_show_dirty = 0;
     snprintf(theme->autocomplete_color, sizeof(theme->autocomplete_color), "%s", "#888888");
     theme->autocomplete_bold = 0;
     theme->ls_file_color[0] = '\0';
@@ -328,6 +329,9 @@ void theme_load(Theme *theme, const char *path)
 
             valid = set_integer(&ignored, value, 5, 96);
             expected = "un entero entre 5 y 96";
+        } else if (strcmp(key, "git_show_dirty") == 0) {
+            valid = strcmp(value, "true") == 0 || strcmp(value, "false") == 0;
+            expected = "true o false";
         } else if (strcmp(key, "window_opacity") == 0) {
             int ignored;
 
@@ -364,8 +368,10 @@ void theme_load(Theme *theme, const char *path)
             set_color(theme->directory_section_color, value);
         } else if (strcmp(key, "symbol_section_color") == 0) {
             set_color(theme->symbol_section_color, value);
-        } else if (strcmp(key, "git_branch_color") == 0) {
+        } else if (strcmp(key, "git_branch_color") == 0 || strcmp(key, "git_section_color") == 0) {
             set_color(theme->git_branch_color, value);
+        } else if (strcmp(key, "git_show_dirty") == 0) {
+            theme->git_show_dirty = strcmp(value, "true") == 0;
         } else if (strcmp(key, "user_section_font_weight") == 0) {
             set_font_weight(&theme->user_section_bold, value);
         } else if (strcmp(key, "host_section_font_weight") == 0) {
@@ -483,7 +489,7 @@ static int write_profile(const Theme *theme, const char *name, int replace)
                 "directory_section_color=%s\nsymbol_section_color=%s\n"
                 "user_section_font_weight=%s\nhost_section_font_weight=%s\n"
                 "directory_section_font_weight=%s\nsymbol_section_font_weight=%s\n"
-                "git_branch_color=%s\ngit_branch_font_weight=%s\n"
+                "git_branch_color=%s\ngit_branch_font_weight=%s\ngit_show_dirty=%s\n"
                 "autocomplete_color=%s\nautocomplete_font_weight=%s\n"
                 "ls_color=%s\nls_directory_color=%s\nls_symlink_color=%s\n"
                 "ls_broken_symlink_color=%s\nls_executable_color=%s\n"
@@ -497,6 +503,7 @@ static int write_profile(const Theme *theme, const char *name, int replace)
                 theme->user_section_bold ? "bold" : "normal", theme->host_section_bold ? "bold" : "normal",
                 theme->directory_section_bold ? "bold" : "normal", theme->symbol_section_bold ? "bold" : "normal",
                 theme->git_branch_color, theme->git_branch_bold ? "bold" : "normal",
+                theme->git_show_dirty ? "true" : "false",
                 theme->autocomplete_color, theme->autocomplete_bold ? "bold" : "normal",
                 theme->ls_file_color, theme->ls_directory_color, theme->ls_symlink_color,
                 theme->ls_broken_symlink_color, theme->ls_executable_color,

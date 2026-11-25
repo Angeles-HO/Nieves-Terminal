@@ -17,6 +17,7 @@ typedef struct {
     int directory_section_bold;
     int symbol_section_bold;
     int git_branch_bold;
+    int git_show_dirty;
     char autocomplete_color[THEME_COLOR_LENGTH];
     int autocomplete_bold;
     char ls_file_color[THEME_COLOR_LENGTH];

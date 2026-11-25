@@ -47,14 +47,13 @@ int registry_run(int argc, char **argv, const Theme *theme)
     }
     if (strcmp(argv[0], "help") == 0) {
         registry_print_help();
-        return 1;
+        return 0;
     }
 
     for (index = 0; index < sizeof(commands) / sizeof(commands[0]); index++) {
         if (strcmp(argv[0], commands[index].name) == 0) {
-            commands[index].handler(argc, argv, theme);
-            return 1;
+            return commands[index].handler(argc, argv, theme);
         }
     }
-    return 0;
+    return 127;
 }

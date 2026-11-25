@@ -87,17 +87,19 @@ static void apply_ls_colors(const char *overrides)
     free(combined);
 }
 
-static void change_directory(int argc, char **argv)
+static int change_directory(int argc, char **argv)
 {
     const char *path = argc < 2 ? getenv("HOME") : argv[1];
 
     if (path == NULL || path[0] == '\0') {
         fprintf(stderr, "cd: no se encontró el directorio HOME\n");
-        return;
+        return 1;
     }
     if (chdir(path) != 0) {
         perror("cd");
+        return 1;
     }
+    return 0;
 }
 
 static int notify_image_visibility(const char *socket_path, pid_t process, int visible);
@@ -221,7 +223,7 @@ static int notify_image_visibility(const char *socket_path, pid_t process, int v
     return sent;
 }
 
-int shell_command_execute(char *line, Theme *theme)
+int shell_command_execute(char *line, Theme *theme, int *exit_status)
 {
     char **arguments = NULL;
     char *command = NULL;
@@ -231,7 +233,9 @@ int shell_command_execute(char *line, Theme *theme)
     int internal = 0;
     size_t index;
 
+    *exit_status = -1;
     if (!shell_alias_expand(line, &command)) {
+        *exit_status = 1;
         g_free(command);
         return 1;
     }
@@ -272,6 +276,7 @@ int shell_command_execute(char *line, Theme *theme)
             }
         }
         if (hidden_child != 0) notify_image_visibility(image_socket, hidden_child, 1);
+        *exit_status = status;
         free(command);
         g_free(line);
         return 1;
@@ -280,6 +285,7 @@ int shell_command_execute(char *line, Theme *theme)
         GError *error = NULL;
 
         if (!g_shell_parse_argv(command, &argument_count, &arguments, &error)) {
+            *exit_status = 2;
             fprintf(stderr, "Nieves: argumentos no válidos: %s\n", error->message);
             g_error_free(error);
             free(command);
@@ -294,17 +300,19 @@ int shell_command_execute(char *line, Theme *theme)
         return 0;
     }
     if (strcmp(arguments[0], "profile") == 0) {
+        *exit_status = 0;
         if (argument_count == 2 && strcmp(arguments[1], "-l") == 0) {
             puts("default\nconfig");
-            theme_list_profiles();
+            if (!theme_list_profiles()) *exit_status = 1;
         } else if (argument_count == 3 && strcmp(arguments[1], "-p") == 0) {
             if (theme_select_profile(arguments[2])) {
                 theme_load(theme, "theme.conf");
                 notify_profile_changed(arguments[2]);
                 printf("Perfil seleccionado: %s\n", arguments[2]);
-            }
+            } else *exit_status = 1;
         } else {
             fprintf(stderr, "Uso: profile -l | profile -p NOMBRE\n");
+            *exit_status = 2;
         }
         fflush(stdout);
         g_strfreev(arguments);
@@ -331,9 +339,9 @@ int shell_command_execute(char *line, Theme *theme)
         }
     }
     if (strcmp(arguments[0], "cd") == 0) {
-        change_directory(argument_count, arguments);
+        *exit_status = change_directory(argument_count, arguments);
     } else {
-        registry_run(argument_count, arguments, theme);
+        *exit_status = registry_run(argument_count, arguments, theme);
     }
     g_strfreev(arguments);
     free(command);

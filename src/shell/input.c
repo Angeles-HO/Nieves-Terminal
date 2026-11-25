@@ -412,7 +412,7 @@ int shell_input_read_line(const Theme *theme, char *buffer, size_t capacity)
     }
 
     buffer[0] = '\0';
-    shell_prompt_refresh();
+    shell_prompt_refresh(theme);
     printf("\033[?2004h");
     shell_prompt_print(theme);
 
