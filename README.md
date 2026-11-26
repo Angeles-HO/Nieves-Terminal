@@ -91,3 +91,5 @@ Queremos agradecer a todos los desarrolladores y colaboradores que han contribui
 Además, agradecemos a las comunidades de código abierto y a los creadores de herramientas que han inspirado y facilitado el desarrollo de Nieves Terminal. Su trabajo ha sido invaluable para la creación de esta terminal personalizada.
 Finalmente, agradecemos a todos los usuarios que han probado Nieves Terminal y han proporcionado comentarios valiosos. Su apoyo y sugerencias son esenciales para seguir mejorando y ofreciendo una experiencia de terminal de alta calidad.
 Esperamos seguir contando con su apoyo y colaboración en futuras versiones de Nieves Terminal. ¡Gracias por ser parte de esta comunidad!
+
+Tests
