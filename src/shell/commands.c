@@ -104,7 +104,7 @@ static int change_directory(int argc, char **argv)
 
 static int notify_image_visibility(const char *socket_path, pid_t process, int visible);
 
-static int run_external_command(const char *command, const Theme *theme, pid_t *hidden_child)
+static int run_external_command(const char *command, const Theme *theme, pid_t *hidden_child, int *term_signal)
 {
     static const char bash_wrapper[] =
         "shopt -s expand_aliases; "
@@ -175,7 +175,8 @@ static int run_external_command(const char *command, const Theme *theme, pid_t *
         return WEXITSTATUS(status);
     }
     if (WIFSIGNALED(status)) {
-        return 128 + WTERMSIG(status);
+        *term_signal = WTERMSIG(status);
+        return 128 + *term_signal;
     }
     return 1;
 }
@@ -223,7 +224,7 @@ static int notify_image_visibility(const char *socket_path, pid_t process, int v
     return sent;
 }
 
-int shell_command_execute(char *line, Theme *theme, int *exit_status)
+int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_signal)
 {
     char **arguments = NULL;
     char *command = NULL;
@@ -234,6 +235,7 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status)
     size_t index;
 
     *exit_status = -1;
+    *term_signal = 0;
     if (!shell_alias_expand(line, &command)) {
         *exit_status = 1;
         g_free(command);
@@ -264,7 +266,7 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status)
         if (is_clear && graphical && isatty(STDIN_FILENO)) {
             status = fputs("\033[H\033[2J\033[3J", stdout) == EOF || fflush(stdout) == EOF;
         } else {
-            status = run_external_command(command, theme, &hidden_child);
+            status = run_external_command(command, theme, &hidden_child, term_signal);
         }
 
         if (is_clear && status == 0 && graphical) {
@@ -302,7 +304,8 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status)
     if (strcmp(arguments[0], "profile") == 0) {
         *exit_status = 0;
         if (argument_count == 2 && strcmp(arguments[1], "-l") == 0) {
-            puts("default\nconfig");
+            puts("default");
+            if (theme_config_profile_available()) puts("config");
             if (!theme_list_profiles()) *exit_status = 1;
         } else if (argument_count == 3 && strcmp(arguments[1], "-p") == 0) {
             if (theme_select_profile(arguments[2])) {
@@ -341,7 +344,11 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status)
     if (strcmp(arguments[0], "cd") == 0) {
         *exit_status = change_directory(argument_count, arguments);
     } else {
+        const char *image_socket = getenv("NIEVES_IMAGE_SOCKET");
+        int image_hidden = strcmp(arguments[0], "mon") == 0 && isatty(STDOUT_FILENO) &&
+            notify_image_visibility(image_socket, getpid(), 0);
         *exit_status = registry_run(argument_count, arguments, theme);
+        if (image_hidden) notify_image_visibility(image_socket, getpid(), 1);
     }
     g_strfreev(arguments);
     free(command);

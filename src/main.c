@@ -68,6 +68,7 @@ int main(int argc, char **argv)
 
     while (running) {
         int command_status;
+        int term_signal;
         if (interactive) {
             char input[INPUT_BUFFER_SIZE];
             int input_status = shell_input_read_line(&theme, input, sizeof(input));
@@ -85,14 +86,13 @@ int main(int argc, char **argv)
             shell_history_add(input);
             shell_history_save();
             gint64 started = g_get_monotonic_time();
-            running = shell_command_execute(input, &theme, &command_status);
-            if (command_status >= 0)
-                shell_prompt_set_result(command_status, (g_get_monotonic_time() - started) / 1000000.0);
+            running = shell_command_execute(input, &theme, &command_status, &term_signal);
+            shell_prompt_set_result(command_status, term_signal, (g_get_monotonic_time() - started) / 1000000.0);
         } else {
             if (getline(&pipe_line, &pipe_capacity, stdin) < 0) {
                 break;
             }
-            running = shell_command_execute(pipe_line, &theme, &command_status);
+            running = shell_command_execute(pipe_line, &theme, &command_status, &term_signal);
         }
     }
 

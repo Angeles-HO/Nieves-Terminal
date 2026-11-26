@@ -5,6 +5,7 @@
 #include <glib.h>
 #include <ctype.h>
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -95,6 +96,17 @@ static int set_integer(int *destination, const char *value, int minimum, int max
     return 1;
 }
 
+static int set_duration(double *destination, const char *value)
+{
+    char *end;
+    double parsed_value = g_ascii_strtod(value, &end);
+
+    if (end == value || *end != '\0' || !isfinite(parsed_value) || parsed_value < 0 || parsed_value > 1000000000)
+        return 0;
+    *destination = parsed_value;
+    return 1;
+}
+
 static void set_prompt_color_defaults(Theme *theme)
 {
     if (theme->user_section_color[0] == '\0') {
@@ -112,6 +124,10 @@ static void set_prompt_color_defaults(Theme *theme)
     if (theme->git_branch_color[0] == '\0') {
         snprintf(theme->git_branch_color, sizeof(theme->git_branch_color), "%s", theme->prompt_color);
     }
+    if (theme->git_ahead_color[0] == '\0')
+        snprintf(theme->git_ahead_color, sizeof(theme->git_ahead_color), "%s", theme->git_branch_color);
+    if (theme->git_behind_color[0] == '\0')
+        snprintf(theme->git_behind_color, sizeof(theme->git_behind_color), "%s", theme->git_branch_color);
 }
 
 static FILE *open_theme_file(const char *path)
@@ -242,12 +258,19 @@ void theme_load(Theme *theme, const char *path)
     theme->directory_section_color[0] = '\0';
     theme->symbol_section_color[0] = '\0';
     theme->git_branch_color[0] = '\0';
+    theme->git_ahead_color[0] = '\0';
+    theme->git_behind_color[0] = '\0';
     theme->user_section_bold = 0;
     theme->host_section_bold = 0;
     theme->directory_section_bold = 0;
     theme->symbol_section_bold = 0;
     theme->git_branch_bold = 0;
     theme->git_show_dirty = 0;
+    theme->git_show_ahead_behind = 1;
+    snprintf(theme->status_ok_color, sizeof(theme->status_ok_color), "%s", "green");
+    snprintf(theme->status_error_color, sizeof(theme->status_error_color), "%s", "red");
+    theme->status_min_duration = 1.0;
+    theme->status_show = 1;
     snprintf(theme->autocomplete_color, sizeof(theme->autocomplete_color), "%s", "#888888");
     theme->autocomplete_bold = 0;
     theme->ls_file_color[0] = '\0';
@@ -259,6 +282,10 @@ void theme_load(Theme *theme, const char *path)
     theme->ls_old_color[0] = '\0';
     theme->ls_bold = 0;
     snprintf(theme->module_color, sizeof(theme->module_color), "%s", "cyan");
+    snprintf(theme->mon_label_color, sizeof(theme->mon_label_color), "%s", "cyan");
+    snprintf(theme->mon_ok_color, sizeof(theme->mon_ok_color), "%s", "green");
+    snprintf(theme->mon_warn_color, sizeof(theme->mon_warn_color), "%s", "yellow");
+    snprintf(theme->mon_crit_color, sizeof(theme->mon_crit_color), "%s", "red");
     snprintf(theme->terminal_foreground, sizeof(theme->terminal_foreground), "%s", "#e8e8e8");
     snprintf(theme->terminal_background, sizeof(theme->terminal_background), "%s", "#101010");
     snprintf(theme->font_family, sizeof(theme->font_family), "%s", "Monospace");
@@ -329,9 +356,14 @@ void theme_load(Theme *theme, const char *path)
 
             valid = set_integer(&ignored, value, 5, 96);
             expected = "un entero entre 5 y 96";
-        } else if (strcmp(key, "git_show_dirty") == 0) {
+        } else if (strcmp(key, "git_show_dirty") == 0 || strcmp(key, "git_show_ahead_behind") == 0 || strcmp(key, "status_show") == 0) {
             valid = strcmp(value, "true") == 0 || strcmp(value, "false") == 0;
             expected = "true o false";
+        } else if (strcmp(key, "status_min_duration") == 0) {
+            double ignored;
+
+            valid = set_duration(&ignored, value);
+            expected = "un número entre 0 y 1000000000";
         } else if (strcmp(key, "window_opacity") == 0) {
             int ignored;
 
@@ -370,8 +402,22 @@ void theme_load(Theme *theme, const char *path)
             set_color(theme->symbol_section_color, value);
         } else if (strcmp(key, "git_branch_color") == 0 || strcmp(key, "git_section_color") == 0) {
             set_color(theme->git_branch_color, value);
+        } else if (strcmp(key, "git_ahead_color") == 0) {
+            set_color(theme->git_ahead_color, value);
+        } else if (strcmp(key, "git_behind_color") == 0) {
+            set_color(theme->git_behind_color, value);
         } else if (strcmp(key, "git_show_dirty") == 0) {
             theme->git_show_dirty = strcmp(value, "true") == 0;
+        } else if (strcmp(key, "git_show_ahead_behind") == 0) {
+            theme->git_show_ahead_behind = strcmp(value, "true") == 0;
+        } else if (strcmp(key, "status_ok_color") == 0) {
+            set_color(theme->status_ok_color, value);
+        } else if (strcmp(key, "status_error_color") == 0) {
+            set_color(theme->status_error_color, value);
+        } else if (strcmp(key, "status_show") == 0) {
+            theme->status_show = strcmp(value, "true") == 0;
+        } else if (strcmp(key, "status_min_duration") == 0) {
+            set_duration(&theme->status_min_duration, value);
         } else if (strcmp(key, "user_section_font_weight") == 0) {
             set_font_weight(&theme->user_section_bold, value);
         } else if (strcmp(key, "host_section_font_weight") == 0) {
@@ -406,6 +452,14 @@ void theme_load(Theme *theme, const char *path)
             set_font_weight(&theme->ls_bold, value);
         } else if (strcmp(key, "module_color") == 0) {
             set_color(theme->module_color, value);
+        } else if (strcmp(key, "mon_label_color") == 0) {
+            set_color(theme->mon_label_color, value);
+        } else if (strcmp(key, "mon_ok_color") == 0) {
+            set_color(theme->mon_ok_color, value);
+        } else if (strcmp(key, "mon_warn_color") == 0) {
+            set_color(theme->mon_warn_color, value);
+        } else if (strcmp(key, "mon_crit_color") == 0) {
+            set_color(theme->mon_crit_color, value);
         } else if (strcmp(key, "terminal_foreground") == 0) {
             set_text(theme->terminal_foreground, sizeof(theme->terminal_foreground), value);
         } else if (strcmp(key, "normal_text_color") == 0) {
@@ -484,17 +538,23 @@ static int write_profile(const Theme *theme, const char *name, int replace)
         fprintf(stderr, "Nieves: no se pudo guardar el perfil: %s\n", strerror(errno));
         close(descriptor);
     } else {
+        char duration[G_ASCII_DTOSTR_BUF_SIZE];
+
+        g_ascii_dtostr(duration, sizeof(duration), theme->status_min_duration);
         fprintf(file,
                 "prompt_color=%s\nuser_section_color=%s\nhost_section_color=%s\n"
                 "directory_section_color=%s\nsymbol_section_color=%s\n"
                 "user_section_font_weight=%s\nhost_section_font_weight=%s\n"
                 "directory_section_font_weight=%s\nsymbol_section_font_weight=%s\n"
                 "git_branch_color=%s\ngit_branch_font_weight=%s\ngit_show_dirty=%s\n"
+                "git_show_ahead_behind=%s\ngit_ahead_color=%s\ngit_behind_color=%s\n"
+                "status_ok_color=%s\nstatus_error_color=%s\nstatus_min_duration=%s\nstatus_show=%s\n"
                 "autocomplete_color=%s\nautocomplete_font_weight=%s\n"
                 "ls_color=%s\nls_directory_color=%s\nls_symlink_color=%s\n"
                 "ls_broken_symlink_color=%s\nls_executable_color=%s\n"
                 "ls_archive_color=%s\nls_old_color=%s\nls_font_weight=%s\n"
-                "module_color=%s\nnormal_text_color=%s\nterminal_background=%s\n"
+                "module_color=%s\nmon_label_color=%s\nmon_ok_color=%s\nmon_warn_color=%s\nmon_crit_color=%s\n"
+                "normal_text_color=%s\nterminal_background=%s\n"
                 "normal_text_font_family=%s\nnormal_text_font_weight=%s\n"
                 "normal_text_font_size=%d\nsection_font_height=%d\nwindow_width=%d\nwindow_height=%d\n"
                 "window_opacity=%d\n",
@@ -504,11 +564,15 @@ static int write_profile(const Theme *theme, const char *name, int replace)
                 theme->directory_section_bold ? "bold" : "normal", theme->symbol_section_bold ? "bold" : "normal",
                 theme->git_branch_color, theme->git_branch_bold ? "bold" : "normal",
                 theme->git_show_dirty ? "true" : "false",
+                theme->git_show_ahead_behind ? "true" : "false", theme->git_ahead_color, theme->git_behind_color,
+                theme->status_ok_color, theme->status_error_color, duration,
+                theme->status_show ? "true" : "false",
                 theme->autocomplete_color, theme->autocomplete_bold ? "bold" : "normal",
                 theme->ls_file_color, theme->ls_directory_color, theme->ls_symlink_color,
                 theme->ls_broken_symlink_color, theme->ls_executable_color,
                 theme->ls_archive_color, theme->ls_old_color, theme->ls_bold ? "bold" : "normal",
-                theme->module_color, theme->terminal_foreground, theme->terminal_background,
+                theme->module_color, theme->mon_label_color, theme->mon_ok_color,
+                theme->mon_warn_color, theme->mon_crit_color, theme->terminal_foreground, theme->terminal_background,
                 theme->font_family, theme->font_bold ? "bold" : "normal",
                 theme->font_size, theme->section_font_height, theme->window_width, theme->window_height,
                 theme->window_opacity);
@@ -643,6 +707,17 @@ static void restore_selected_profile(void)
 static gint compare_profile_names(gconstpointer left, gconstpointer right)
 {
     return strcmp(*(const char *const *)left, *(const char *const *)right);
+}
+
+int theme_config_profile_available(void)
+{
+    char *path = user_config_path("theme.conf");
+    FILE *file = path != NULL ? open_theme_file(path) : NULL;
+
+    free(path);
+    if (file == NULL) return 0;
+    fclose(file);
+    return 1;
 }
 
 int theme_list_profiles(void)

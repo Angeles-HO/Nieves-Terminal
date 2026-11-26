@@ -1,48 +1,45 @@
 # Nieves Terminal
 
-Nieves Terminal es una terminal personalizada para desarrolladores que buscan una experiencia de línea de comandos más eficiente y agradable.
+Nieves Terminal es una terminal para Linux con interfaz GTK 4 y VTE, una shell propia y módulos internos. El proyecto está en desarrollo activo.
 
-Al ser un proyecto reciente primero se encuentra en una fase de desarrollo activa, por lo que se recomienda a los usuarios estar atentos a las actualizaciones y posibles cambios en la funcionalidad. Usar los releases más recientes garantizará que se cuente con las últimas mejoras y correcciones.
+## Funcionalidades
 
-## Estructura del Proyecto
+- Pestañas y ventanas independientes, con directorio, búsqueda e imágenes por sesión, y hasta dos grupos de pestañas visibles.
+- Cierre directo de sesiones inactivas y confirmación cuando hay procesos activos o no se puede comprobar su estado.
+- Perfiles visuales, preferencias con vista previa y configuración de opacidad.
+- Zoom de fuente por pestaña, pegado con `Ctrl+Shift+V` y rutas y enlaces accesibles con `Ctrl+clic`.
+- Historial, autocompletado, alias, búsqueda en el contenido de la terminal y prompt con información de Git.
+- `icat` para imágenes y `mon` para métricas y procesos. Desde `mon` puedes abrir la carpeta del ejecutable o el directorio de trabajo de un proceso.
 
+Consulta la [guía de funcionalidades](Docs/features.md) para detalles, límites y atajos.
+
+## Estructura del proyecto
+
+```text
 nieves-terminal/
+├── Docs/            Guía de funcionalidades
+├── include/         Interfaces de la aplicación y la shell
+├── modules/         Registro y módulos icat y mon
+├── scripts/         Comprobación de dependencias
+├── src/             Ventana, preferencias, shell y temas
+├── tests/           Pruebas
 ├── Makefile
-├── .gitignore
-├── theme.conf # Colores y estilo visual editable
-├── include/
-│ ├── app_init.h # Inicialización de ventana y terminal
-│ ├── cmd.h # Interfaz de comandos internos
-│ ├── theme.h # Estructura de configuración visual
-│ └── shell/ # Interfaces de prompt, entrada, historial y comandos
-├── src/
-│ ├── main.c # Orquestación de la shell y argumentos
-│ ├── gui.c # Composición de la ventana GTK/VTE
-│ ├── theme.c # Carga de theme.conf
-│ ├── shell/ # Prompt, editor, historial y ejecución
-│ └── submodules/
-│ └── init.c # Inicialización de la GUI y sus recursos
-└── modules/
-├── registry.c # Registro de módulos internos
-└── icat/
-└── icat.c # Renderizado de imágenes en terminal
+└── theme.conf       Configuración visual
+```
 
 La compilación genera el ejecutable y los objetos dentro de `build/`.
 
-## Tecnologías Utilizadas
+## Tecnologías utilizadas
 
-- C
-- Makefile
-- Linux/Unix (para la compilación y ejecución del proyecto)
-- Terminal de línea de comandos (para la interacción con Nieves Terminal)
-- Configuración de temas y estilos visuales (theme.conf)
+- C, Make y pkg-config.
+- Linux, GTK 4, VTE, GLib/GIO, GdkPixbuf y PCRE2.
 
 ## Instalación
 
 Se necesita un compilador de C (por ejemplo, GCC o Clang), Make, GTK 4, VTE y PCRE2. En Linux Mint/Ubuntu, instala las dependencias de desarrollo con:
 
 ```sh
-sudo apt install build-essential pkg-config libgtk-4-dev libvte-2.91-gtk4-dev libgdk-pixbuf-2.0-dev libpcre2-dev
+sudo apt install build-essential pkg-config libgtk-4-dev libvte-2.91-gtk4-dev libgdk-pixbuf-2.0-dev libglib2.0-dev libpcre2-dev
 ```
 
 Para revisar las dependencias antes de compilar, ejecuta `./scripts/check-dependencies.sh`. El script consulta los módulos del Makefile, comprueba herramientas y enlace, y analiza los archivos C y sus cabeceras fuera de directorios generados. Resume los faltantes y sugiere paquetes para Debian, Ubuntu y Mint, sin instalar nada. Las cabeceras o módulos que no puede relacionar con un paquete se indican para revisión manual; el preprocesador informa la primera cabecera ausente de cada archivo. Devuelve código 0 si todas las comprobaciones pasan y 1 si hay faltantes o verificaciones pendientes.
@@ -58,7 +55,23 @@ make run
 
 ## Uso y configuración
 
-Consulta la [guía de funcionalidades](Docs/features.md) para el uso de la terminal, perfiles visuales, opacidad, alias y configuración.
+Con una sola pestaña, usa `Ctrl+Shift+T` o el menú contextual para abrir otra. `Ctrl+Shift+N` abre una ventana y `Ctrl+W` cierra la pestaña activa. La [guía de funcionalidades](Docs/features.md) describe los demás atajos, perfiles, alias y configuración.
+
+## Pruebas
+
+Desde la raíz del proyecto:
+
+```sh
+make test-prompt
+make test-mon
+make test-image-overlay
+```
+
+La prueba gráfica requiere una pantalla disponible; sin ella puede omitirse. Para ejecutar específicamente el ciclo de vida de pestañas con Xvfb instalado:
+
+```sh
+G_DEBUG=fatal-criticals NIEVES_TEST_TABS_ONLY=1 xvfb-run -a make test-image-overlay
+```
 
 ## Contribución
 
@@ -66,7 +79,7 @@ Si deseas contribuir al desarrollo de Nieves Terminal, puedes hacerlo a través 
 
 ## Licencia
 
-Nieves Terminal se distribuye bajo la licencia MIT. Consulta el archivo LICENSE para más detalles sobre los términos y condiciones de uso.
+El proyecto indica que usa la licencia MIT, pero actualmente no incluye un archivo LICENSE en la raíz del repositorio.
 
 ## Contacto
 

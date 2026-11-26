@@ -3,6 +3,7 @@
 #include "shell/input.h"
 
 #include "cmd.h"
+#include "shell/aliases.h"
 #include "shell/history.h"
 #include "shell/prompt.h"
 
@@ -13,8 +14,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
+
+static size_t rendered_cells;
+static size_t rendered_cursor;
+static int input_rendered;
+
+static size_t input_columns(void)
+{
+    struct winsize size = {0};
+
+    return ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_col > 0 ? size.ws_col : 80;
+}
+
+static size_t cursor_row(size_t cursor, size_t total, size_t columns)
+{
+    if (cursor == total && cursor > 0 && cursor % columns == 0) return (cursor - 1) / columns;
+    return cursor / columns;
+}
 
 static int accept_history_suggestion(char *buffer, size_t capacity,
                                      size_t *length, size_t *cursor)
@@ -47,8 +66,15 @@ static void redraw_input(const Theme *theme, const char *buffer, size_t length, 
         ? shell_history_find_prefix(buffer, length)
         : NULL;
     size_t suggestion_length = suggestion != NULL ? strlen(suggestion) - length : 0;
+    size_t columns = input_columns();
+    size_t old_row = input_rendered ? cursor_row(rendered_cursor, rendered_cells, columns) : 0;
+    size_t end_row;
+    size_t target_row;
+    size_t target_column;
 
-    printf("\r\033[2K");
+    printf("\r");
+    if (old_row > 0) printf("\033[%zuA", old_row);
+    printf("\033[2K\033[J");
     shell_prompt_print(theme);
     fwrite(buffer, 1, length, stdout);
     if (suggestion_length > 0) {
@@ -56,11 +82,20 @@ static void redraw_input(const Theme *theme, const char *buffer, size_t length, 
                theme->autocomplete_bold ? "1" : "2",
                theme_ansi_code(theme->autocomplete_color), suggestion + length);
     }
-    if (cursor < length) {
-        printf("\033[%zuD", length - cursor);
-    } else if (suggestion_length > 0) {
-        printf("\033[%zuD", suggestion_length);
+    rendered_cells = shell_prompt_columns() + shell_text_columns(buffer, length) +
+        (suggestion_length > 0 ? shell_text_columns(suggestion + length, suggestion_length) : 0);
+    rendered_cursor = shell_prompt_columns() + shell_text_columns(buffer, cursor);
+    end_row = cursor_row(rendered_cells, rendered_cells, columns);
+    target_row = cursor_row(rendered_cursor, rendered_cells, columns);
+    target_column = rendered_cursor % columns;
+    if (rendered_cursor == rendered_cells && rendered_cursor > 0 && target_column == 0)
+        target_column = columns - 1;
+    if (rendered_cursor != rendered_cells) {
+        printf("\r");
+        if (end_row > target_row) printf("\033[%zuA", end_row - target_row);
+        if (target_column > 0) printf("\033[%zuC", target_column);
     }
+    input_rendered = 1;
     fflush(stdout);
 }
 
@@ -136,8 +171,15 @@ static GPtrArray *collect_completions(const char *word, int command_word, int ex
     if (command_word && slash == NULL) {
         const char *path = g_getenv("PATH");
         char **directories = g_strsplit(path != NULL ? path : "", ":", -1);
+        char **aliases = shell_alias_names();
         size_t index;
 
+        for (index = 0; aliases[index] != NULL; index++) {
+            if (g_str_has_prefix(aliases[index], word)) {
+                add_completion(matches, seen, aliases[index]);
+            }
+        }
+        g_strfreev(aliases);
         for (index = 0; index < registry_completion_count(); index++) {
             const char *name = registry_completion_name(index);
 
@@ -315,6 +357,7 @@ static void complete_input(const Theme *theme, char *buffer, size_t capacity,
             printf("  %s\r\n", (const char *)g_ptr_array_index(matches, index));
         }
         *tab_streak = 0;
+        input_rendered = 0;
         redraw_input(theme, buffer, *length, *cursor, 1);
     } else if (matches->len <= 1) {
         *tab_streak = 0;
@@ -415,6 +458,8 @@ int shell_input_read_line(const Theme *theme, char *buffer, size_t capacity)
     shell_prompt_refresh(theme);
     printf("\033[?2004h");
     shell_prompt_print(theme);
+    rendered_cells = rendered_cursor = shell_prompt_columns();
+    input_rendered = 1;
 
     for (;;) {
         char input;
@@ -524,16 +569,30 @@ int shell_input_read_line(const Theme *theme, char *buffer, size_t capacity)
                 cursor = length;
             } else if (key == '3') {
                 char terminator;
-                if (read_escape_byte(&terminator) && terminator == '~' && cursor < length) {
-                    memmove(buffer + cursor, buffer + cursor + 1, length - cursor - 1);
-                    length--;
-                    buffer[length] = '\0';
+                if (read_escape_byte(&terminator)) {
+                    if (terminator == '~' && cursor < length) {
+                        memmove(buffer + cursor, buffer + cursor + 1, length - cursor);
+                        length--;
+                    } else if (terminator == ';') {
+                        char modifier;
+                        char end;
+
+                        if (read_escape_byte(&modifier) && read_escape_byte(&end) &&
+                            modifier == '5' && end == '~') {
+                            size_t next = cursor;
+
+                            while (next < length && isspace((unsigned char)buffer[next])) next++;
+                            while (next < length && !isspace((unsigned char)buffer[next])) next++;
+                            memmove(buffer + cursor, buffer + next, length - next + 1);
+                            length -= next - cursor;
+                        }
+                    }
                 }
             }
             redraw_input(theme, buffer, length, cursor, 1);
             continue;
         }
-        if (input == 127 || input == 8) {
+        if (input == (original.c_cc[VERASE] == 8 ? 8 : 127)) {
             if (cursor > 0) {
                 memmove(buffer + cursor - 1, buffer + cursor, length - cursor);
                 length--;
@@ -559,21 +618,20 @@ int shell_input_read_line(const Theme *theme, char *buffer, size_t capacity)
             redraw_input(theme, buffer, length, cursor, 1);
             continue;
         }
-        if (input == 23) {
-            while (cursor > 0 && isspace((unsigned char)buffer[cursor - 1])) {
-                cursor--;
-                length--;
-            }
-            while (cursor > 0 && !isspace((unsigned char)buffer[cursor - 1])) {
-                cursor--;
-                length--;
-            }
-            buffer[length] = '\0';
+        if (input == 23 || input == (original.c_cc[VERASE] == 8 ? 127 : 8)) {
+            size_t start = cursor;
+
+            while (start > 0 && isspace((unsigned char)buffer[start - 1])) start--;
+            while (start > 0 && !isspace((unsigned char)buffer[start - 1])) start--;
+            memmove(buffer + start, buffer + cursor, length - cursor + 1);
+            length -= cursor - start;
+            cursor = start;
             redraw_input(theme, buffer, length, cursor, 1);
             continue;
         }
         if (input == 12) {
             printf("\033[2J\033[H");
+            input_rendered = 0;
             redraw_input(theme, buffer, length, cursor, 1);
             continue;
         }

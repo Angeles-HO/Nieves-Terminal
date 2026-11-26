@@ -1,1 +1,6 @@
-/build/
+*
+!modules/
+!modules/mon/
+!modules/mon/mon.c
+!tests/
+!tests/test_mon.c

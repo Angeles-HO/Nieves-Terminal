@@ -9,6 +9,7 @@ import struct
 import subprocess
 import tempfile
 import termios
+import time
 import unittest
 from pathlib import Path
 
@@ -135,19 +136,160 @@ class CompletionTests(unittest.TestCase):
         subprocess.run([git, "-C", str(repository / "module"), "add", "tracked"], check=True)
         self.assertIn(b"(subbranch*)", ANSI.sub(b"", self.send(b"\r")))
 
-    def test_prompt_exit_status_and_duration(self):
-        output = ANSI.sub(b"", self.send(b"/bin/sh -c 'exit 37'\r"))
-        self.assertRegex(output, rb"\[\xe2\x9c\x97 37 \xc2\xb7 [0-9]+\.[0-9]s\]")
-        output = ANSI.sub(b"", self.send(b"cd /does-not-exist-nieves\r"))
-        self.assertRegex(output, rb"\[\xe2\x9c\x97 1 \xc2\xb7 [0-9]+\.[0-9]s\]")
-        output = ANSI.sub(b"", self.send(b"icat nonexistent.png\r"))
-        self.assertRegex(output, rb"\[\xe2\x9c\x97 1 \xc2\xb7 [0-9]+\.[0-9]s\]")
-        output = ANSI.sub(b"", self.send(b"/bin/sh -c 'kill -TERM $$'\r"))
-        self.assertRegex(output, rb"\[\xe2\x9c\x97 143 \xc2\xb7 [0-9]+\.[0-9]s\]")
-        output = ANSI.sub(b"", self.send(b"/bin/sleep 0.2\r"))
-        self.assertRegex(output, rb"\[\xe2\x9c\x93 0 \xc2\xb7 0\.[2-9]s\]")
+    @unittest.skipUnless(shutil.which("git"), "git no está instalado")
+    def test_prompt_git_ahead_behind(self):
+        git = shutil.which("git")
+        (self.bin_directory / "git").symlink_to(git)
+
+        def run_git(*arguments):
+            subprocess.run([git, "-C", str(self.directory), *arguments], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def commit(message):
+            run_git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                    "commit", "-q", "--allow-empty", "-m", message)
+
+        def prompt():
+            return ANSI.sub(b"", self.send(b"\r")).split(b"\r\n")[-1]
+
+        run_git("init", "-q", "-b", "main")
+        commit("initial")
+        self.assertIn(b"(main)", prompt())
+        run_git("branch", "upstream")
+        run_git("branch", "--set-upstream-to=upstream", "main")
+        self.assertIn(b"(main)", prompt())
+        commit("ahead")
+        self.assertIn("(main ↑1)".encode(), prompt())
+        run_git("checkout", "-q", "upstream")
+        run_git("branch", "--set-upstream-to=main", "upstream")
+        self.assertIn("(upstream ↓1)".encode(), prompt())
+        commit("behind")
+        run_git("checkout", "-q", "main")
+        self.assertIn("(main ↑1 ↓1)".encode(), prompt())
+        config = self.directory / ".config" / "nieves-terminal"
+        config.mkdir(parents=True)
+        (config / "theme.conf").write_text(
+            "git_show_dirty=true\ngit_branch_color=blue\ngit_ahead_color=red\ngit_behind_color=cyan\n",
+            encoding="utf-8",
+        )
+        output = self.send(b"profile -p config\r")
+        self.assertIn("(main* ↑1 ↓1)".encode(), ANSI.sub(b"", output))
+        self.assertIn(b"\x1b[31m" + " ↑1".encode(), output)
+        self.assertIn(b"\x1b[36m" + " ↓1".encode(), output)
+        (config / "theme.conf").write_text("git_show_ahead_behind=false\n", encoding="utf-8")
+        self.assertIn(b"(main)", ANSI.sub(b"", self.send(b"profile -p config\r")))
+        (config / "theme.conf").write_text("git_show_ahead_behind=true\n", encoding="utf-8")
+        self.send(b"profile -p config\r")
+        run_git("checkout", "-q", "upstream")
+        run_git("branch", "--set-upstream-to=main", "upstream")
+        self.assertIn("(upstream ↑1 ↓1)".encode(), prompt())
+        run_git("checkout", "-q", "--detach")
+        detached = prompt()
+        self.assertNotIn("↑".encode(), detached)
+        self.assertNotIn("↓".encode(), detached)
+
+    def test_prompt_git_queries_share_deadline(self):
+        git = self.bin_directory / "git"
+        def fake_git(count_delay):
+            git.write_text(
+                "#!/bin/sh\ncase \"$1\" in\n"
+                "symbolic-ref) printf 'main\\n';;\n"
+                "--no-optional-locks) /bin/sleep 0.12;;\n"
+                f"rev-list) /bin/sleep {count_delay}; printf '1\\t1\\n';;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+
+        fake_git("0.16")
+        git.chmod(0o755)
+        config = self.directory / ".config" / "nieves-terminal"
+        config.mkdir(parents=True)
+        (config / "theme.conf").write_text("git_show_dirty=true\n", encoding="utf-8")
+        started = time.monotonic()
+        output = ANSI.sub(b"", self.send(b"profile -p config\r"))
+        self.assertLess(time.monotonic() - started, 1.2)
+        self.assertIn(b"(main)", output)
+        self.assertNotIn("↑".encode(), output)
+        git.write_text("#!/bin/sh\n/bin/sleep 5\n", encoding="utf-8")
+        started = time.monotonic()
+        output = ANSI.sub(b"", self.send(b"\r").split(b"\x1b[?2004h")[-1])
+        self.assertLess(time.monotonic() - started, 1.2)
+        self.assertNotIn(b"(main)", output)
+        self.assertNotIn("↓".encode(), output)
+        fake_git("5")
+        started = time.monotonic()
         output = ANSI.sub(b"", self.send(b"\r"))
-        self.assertRegex(output, rb"\[\xe2\x9c\x93 0 \xc2\xb7 0\.[2-9]s\]")
+        self.assertLess(time.monotonic() - started, 1.2)
+        self.assertIn(b"(main)", output)
+        self.assertNotIn("↑".encode(), output)
+
+    def test_prompt_exit_status_and_duration(self):
+        def prompt(command):
+            return self.send(command + b"\r").split(b"\x1b[?2004h")[-1]
+
+        self.assertIn("[✗ 37]".encode(), ANSI.sub(b"", prompt(b"/bin/sh -c 'exit 37'")))
+        self.assertIn("[✗ 1]".encode(), ANSI.sub(b"", prompt(b"cd /does-not-exist-nieves")))
+        self.assertIn("[✗ 1]".encode(), ANSI.sub(b"", prompt(b"alias -i noexiste")))
+        prompt(b'alias -c fallo "/bin/sh -c \'exit 23\'"')
+        self.assertIn("[✗ 23]".encode(), ANSI.sub(b"", prompt(b"fallo")))
+        self.assertIn("[✗ 130]".encode(), ANSI.sub(b"", prompt(b"/bin/sh -c 'exit 130'")))
+        for signal_name in ("INT", "TERM", "SEGV", "KILL"):
+            command = f"kill -{signal_name} $$".encode()
+            self.assertIn(f"[✗ {signal_name}]".encode(), ANSI.sub(b"", prompt(command)))
+        self.assertNotIn("[✗".encode(), ANSI.sub(b"", prompt(b"")))
+        self.assertNotIn("[✓".encode(), ANSI.sub(b"", prompt(b"/bin/true")))
+
+        config = self.directory / ".config" / "nieves-terminal"
+        config.mkdir(parents=True, exist_ok=True)
+        (config / "theme.conf").write_text(
+            "status_min_duration=0.1\nstatus_ok_color=cyan\nstatus_error_color=#123456\n", encoding="utf-8"
+        )
+        prompt(b"profile -p config")
+        output = prompt(b"/bin/sleep 0.2")
+        self.assertRegex(output, rb"\x1b\[36m ?\[\xe2\x9c\x93 0\.[2-9]s\]")
+        output = prompt(b"/bin/sh -c '/bin/sleep 0.2; exit 7'")
+        self.assertRegex(output, rb"\x1b\[38;2;18;52;86m ?\[\xe2\x9c\x97 7 \xc2\xb7 0\.[2-9]s\]")
+        (config / "theme.conf").write_text("status_show=false\n", encoding="utf-8")
+        prompt(b"profile -p config")
+        self.assertNotIn("[✗".encode(), ANSI.sub(b"", prompt(b"/bin/false")))
+
+    def test_prompt_interrupts_foreground_process(self):
+        child, master = pty.fork()
+        if child == 0:
+            os.chdir(self.directory)
+            environment = os.environ.copy()
+            environment.update(HOME=str(self.directory), PATH=str(self.bin_directory))
+            environment.pop("NIEVES_PROFILE", None)
+            environment.pop("XDG_CONFIG_HOME", None)
+            os.execve(str(ROOT / "build/nieves-shell"), ["nieves-shell"], environment)
+
+        def read_until(marker):
+            output = bytearray()
+            deadline = time.monotonic() + 5
+            while marker not in output and time.monotonic() < deadline:
+                if select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+                    output.extend(os.read(master, 65536))
+            self.assertIn(marker, output)
+            return bytes(output)
+
+        try:
+            read_until(b"\x1b[?2004h")
+            os.write(master, b"/bin/sh -c 'printf READY; exec /bin/sleep 10'\r")
+            read_until(b"\x1b[?2004lREADY")
+            os.write(master, b"\x03")
+            output = read_until(b"\x1b[?2004h")
+            output += self.read_pty_prompt(master)
+            self.assertIn("[✗ INT]".encode(), ANSI.sub(b"", output))
+        finally:
+            os.kill(child, 9)
+            os.waitpid(child, 0)
+            os.close(master)
+
+    def read_pty_prompt(self, master):
+        output = bytearray()
+        while select.select([master], [], [], 0.3)[0]:
+            output.extend(os.read(master, 65536))
+        return bytes(output)
 
     @unittest.skipUnless(shutil.which("git"), "git no está instalado")
     def test_prompt_git_rebase_conflict(self):
@@ -172,6 +314,65 @@ class CompletionTests(unittest.TestCase):
         commit = run_git("rev-parse", "HEAD").stdout.strip()[:7]
         output = ANSI.sub(b"", self.send(b"cd photos\r"))
         self.assertIn(b" (" + commit + b") ", output)
+
+    def test_control_delete_removes_next_word_and_preserves_suffix(self):
+        self.send(b"/bin/echo uno   dos tres")
+        self.send(b"\x01" + b"\x1b[C" * 10)
+        output = ANSI.sub(b"", self.send(b"\x1b[3;5~"))
+        self.assertIn(b"/bin/echo    dos tres", output)
+        output = ANSI.sub(b"", self.send(b"\x1b[3;5~"))
+        self.assertIn(b"/bin/echo  tres", output)
+        self.send(b"\x05")
+        output = ANSI.sub(b"", self.send(b"\x1b[3;5~!\r"))
+        self.assertIn(b"\x1b[?2004ltres!\r\n", output)
+        self.send(b"/bin/echo abc")
+        self.send(b"\x01" + b"\x1b[C" * 10)
+        output = ANSI.sub(b"", self.send(b"\x1b[3~\r"))
+        self.assertIn(b"\x1b[?2004lbc\r\n", output)
+        self.send("/bin/echo café fin".encode("utf-8"))
+        self.send(b"\x01" + b"\x1b[C" * 10)
+        output = ANSI.sub(b"", self.send(b"\x1b[3;2~\x1b[3;5~\r"))
+        self.assertIn(b"\x1b[?2004lfin\r\n", output)
+
+    def test_control_backspace_removes_previous_word_and_preserves_suffix(self):
+        self.send(b"/bin/echo uno   dos tres")
+        self.send(b"\x01" + b"\x1b[C" * 19)
+        output = ANSI.sub(b"", self.send(b"\x08"))
+        self.assertIn(b"/bin/echo uno    tres", output)
+        output = ANSI.sub(b"", self.send(b"\x17"))
+        self.assertIn(b"/bin/echo  tres", output)
+        output = ANSI.sub(b"", self.send(b"\r"))
+        self.assertIn(b"\x1b[?2004ltres\r\n", output)
+        self.send(b"/bin/echo abc")
+        output = ANSI.sub(b"", self.send(b"\x7f\r"))
+        self.assertIn(b"\x1b[?2004lab\r\n", output)
+        self.send(b"/bin/stty erase '^H'\r")
+        self.send(b"/bin/echo uno dos")
+        output = ANSI.sub(b"", self.send(b"\x08"))
+        self.assertIn(b"/bin/echo uno do", output)
+        output = ANSI.sub(b"", self.send(b"\x7f\r"))
+        self.assertIn(b"\x1b[?2004luno\r\n", output)
+
+    def test_alias_completion_updates_and_deduplicates(self):
+        self.send(b'alias -c conectar_vpn "/bin/true"\r')
+        output = ANSI.sub(b"", self.send(b"conec\t"))
+        self.assertIn(b"conectar_vpn", output)
+        self.send(b"\x15/bin/echo conec")
+        self.assertNotIn(b"conectar_vpn", ANSI.sub(b"", self.send(b"\t")))
+        self.send(b"\x15./conec")
+        self.assertNotIn(b"conectar_vpn", ANSI.sub(b"", self.send(b"\t")))
+        self.send(b"\x15/bin/true; conec")
+        self.assertIn(b"conectar_vpn", ANSI.sub(b"", self.send(b"\t")))
+        self.send(b"\x15")
+        self.send(b'alias -c demo-alpha "/bin/true"\r')
+        self.send(b'alias -c demo-extra "/bin/true"\r')
+        self.send(b"demo\t")
+        output = self.send(b"\t\t")
+        self.assertEqual(output.count(b"  demo-alpha"), 1)
+        self.assertIn(b"  demo-extra", output)
+        self.send(b"\x15alias -rm conectar_vpn\r")
+        output = ANSI.sub(b"", self.send(b"conec\t"))
+        self.assertNotIn(b"conectar_vpn", output)
 
     def test_internal_and_unique_executable(self):
         output = self.send(b"ic\t")
@@ -438,6 +639,29 @@ class LsColorTests(unittest.TestCase):
         self.assertEqual((profiles / "outside.conf").read_text(),
                          (profiles / "inside.conf").read_text())
 
+    def test_status_settings_survive_profile_save(self):
+        (self.directory / "theme.conf").write_text(
+            "status_ok_color=cyan\nstatus_error_color=#123456\n"
+            "status_min_duration=0.25\nstatus_show=false\n", encoding="utf-8"
+        )
+        subprocess.run([str(ROOT / "build/nieves-shell"), "--save-profile", "status"],
+                       cwd=self.directory, env=self.environment, check=True, capture_output=True)
+        profile = (self.directory / ".config/nieves-terminal/profiles/status.conf").read_text()
+        for setting in ("status_ok_color=cyan", "status_error_color=#123456",
+                        "status_min_duration=0.25", "status_show=false"):
+            self.assertIn(setting + "\n", profile)
+
+    def test_profile_list_only_shows_available_config(self):
+        self.assertEqual(self.run_shell("profile -l").stdout.splitlines(), ["default"])
+        config = self.directory / "custom-config" / "nieves-terminal"
+        config.mkdir(parents=True)
+        self.environment["XDG_CONFIG_HOME"] = str(config.parent)
+        (config / "theme.conf").mkdir()
+        self.assertEqual(self.run_shell("profile -l").stdout.splitlines(), ["default"])
+        (config / "theme.conf").rmdir()
+        (config / "theme.conf").write_text("ls_directory_color=red\n", encoding="utf-8")
+        self.assertEqual(self.run_shell("profile -l").stdout.splitlines(), ["default", "config"])
+
     def test_profile_command_persists_and_updates_shell(self):
         config = self.directory / ".config" / "nieves-terminal"
         profiles = config / "profiles"
@@ -656,7 +880,8 @@ class LsColorTests(unittest.TestCase):
         (self.directory / "theme.conf").write_text(
             "ls_directory_color=cyan\nnormal_text_font_family=DejaVu Sans Mono\n"
             "normal_text_font_size=15\nwindow_width=1234\nwindow_height=700\n"
-            "git_branch_color=#719dcd\ngit_branch_font_weight=bold\ngit_show_dirty=true\n", encoding="utf-8"
+            "git_branch_color=#719dcd\ngit_branch_font_weight=bold\ngit_show_dirty=true\n"
+            "git_show_ahead_behind=false\ngit_ahead_color=red\ngit_behind_color=cyan\n", encoding="utf-8"
         )
         shell = str(ROOT / "build/nieves-shell")
         saved = subprocess.run([shell, "--save-profile", "work"], cwd=self.directory,
@@ -669,6 +894,7 @@ class LsColorTests(unittest.TestCase):
         self.assertIn("window_width=1234\nwindow_height=700\n", contents)
         self.assertIn("git_branch_color=#719dcd\ngit_branch_font_weight=bold\n", contents)
         self.assertIn("git_show_dirty=true\n", contents)
+        self.assertIn("git_show_ahead_behind=false\ngit_ahead_color=red\ngit_behind_color=cyan\n", contents)
         self.assertEqual(profile.stat().st_mode & 0o777, 0o600)
         listed = subprocess.run([shell, "--list-profiles"], cwd=self.directory,
                                 env=self.environment, text=True, capture_output=True)

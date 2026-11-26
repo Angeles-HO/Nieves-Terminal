@@ -260,6 +260,39 @@ done:
     return success ? 0 : 1;
 }
 
+char **shell_alias_names(void)
+{
+    GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
+    char *directory = alias_directory();
+    char *path;
+    GKeyFile *aliases;
+    char **groups;
+    size_t index;
+
+    if (directory == NULL) goto done;
+    path = g_build_filename(directory, "aliases.conf", NULL);
+    aliases = load_aliases(path);
+    g_free(path);
+    g_free(directory);
+    if (aliases == NULL) goto done;
+    groups = g_key_file_get_groups(aliases, NULL);
+    for (index = 0; groups[index] != NULL; index++) {
+        char *value = g_key_file_get_string(aliases, groups[index], "command", NULL);
+        char *description = g_key_file_get_string(aliases, groups[index], "description", NULL);
+
+        if (valid_name(groups[index]) && value != NULL && description != NULL &&
+            valid_text(value, 0) && valid_text(description, 1))
+            g_ptr_array_add(names, g_strdup(groups[index]));
+        g_free(value);
+        g_free(description);
+    }
+    g_strfreev(groups);
+    g_key_file_unref(aliases);
+done:
+    g_ptr_array_add(names, NULL);
+    return (char **)g_ptr_array_free(names, FALSE);
+}
+
 int shell_alias_expand(const char *command, char **expanded)
 {
     const char *start = command + strspn(command, " \t\r\n");

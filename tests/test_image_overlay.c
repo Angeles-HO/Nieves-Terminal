@@ -16,6 +16,538 @@ static gboolean stop_loop(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
+typedef struct {
+    GMainLoop *loop;
+    char *text;
+} ClipboardTest;
+
+static void clipboard_read_finished(GObject *source, GAsyncResult *result, gpointer data)
+{
+    ClipboardTest *test = data;
+    test->text = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(source), result, NULL);
+    g_main_loop_quit(test->loop);
+}
+
+static guint count_descriptors(void)
+{
+    GDir *directory = g_dir_open("/proc/self/fd", 0, NULL);
+    guint count = 0;
+    if (directory == NULL) return 0;
+    while (g_dir_read_name(directory) != NULL) count++;
+    g_dir_close(directory);
+    return count;
+}
+
+static int test_native_clipboard(void)
+{
+    const char expected[] = "'program' 'argument with spaces'\nsegunda línea";
+    GtkWidget *terminal = vte_terminal_new();
+    FILE *source = tmpfile();
+    struct sockaddr_un destination = {0};
+    struct iovec payload = {(void *)"CLIPBOARD", sizeof("CLIPBOARD")};
+    union { struct cmsghdr alignment; char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
+    struct msghdr message = {0};
+    struct cmsghdr *header;
+    int sender = -1, descriptor, result = 1;
+    ClipboardTest test = {0};
+    guint timeout;
+    g_object_ref_sink(terminal);
+    if (source == NULL || fwrite(expected, 1, sizeof(expected) - 1, source) != sizeof(expected) - 1 ||
+        fflush(source) != 0 || !setup_image_socket(session)) goto done;
+    image_terminal = VTE_TERMINAL(terminal);
+    sender = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (sender < 0) goto done;
+    destination.sun_family = AF_UNIX;
+    g_strlcpy(destination.sun_path, image_socket_path, sizeof(destination.sun_path));
+    message.msg_name = &destination;
+    message.msg_namelen = sizeof(destination);
+    message.msg_iov = &payload;
+    message.msg_iovlen = 1;
+    message.msg_control = control.bytes;
+    message.msg_controllen = sizeof(control.bytes);
+    header = CMSG_FIRSTHDR(&message);
+    header->cmsg_level = SOL_SOCKET;
+    header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(sizeof(descriptor));
+    descriptor = fileno(source);
+    memcpy(CMSG_DATA(header), &descriptor, sizeof(descriptor));
+    if (sendmsg(sender, &message, 0) < 0 || !receive_image(image_socket_fd, G_IO_IN, NULL)) goto done;
+    test.loop = g_main_loop_new(NULL, FALSE);
+    gdk_clipboard_read_text_async(gdk_display_get_clipboard(gtk_widget_get_display(terminal)),
+                                  NULL, clipboard_read_finished, &test);
+    timeout = g_timeout_add(2000, stop_loop, test.loop);
+    g_main_loop_run(test.loop);
+    if (test.text != NULL) g_source_remove(timeout);
+    if (g_strcmp0(test.text, expected) == 0) result = 0;
+    g_main_loop_unref(test.loop);
+    g_free(test.text);
+    if (result == 0) {
+        guint before = count_descriptors();
+        payload.iov_len = 0;
+        if (before == 0 || sendmsg(sender, &message, 0) < 0 ||
+            !receive_image(image_socket_fd, G_IO_IN, NULL) || count_descriptors() != before) result = 1;
+    }
+done:
+    if (result != 0) g_printerr("La copia nativa al portapapeles falló\n");
+    image_terminal = NULL;
+    if (sender >= 0) close(sender);
+    if (source != NULL) fclose(source);
+    if (image_socket_source != 0) g_source_remove(image_socket_source);
+    image_socket_source = 0;
+    if (image_socket_fd >= 0) close(image_socket_fd);
+    image_socket_fd = -1;
+    if (image_socket_path[0] != '\0') unlink(image_socket_path);
+    image_socket_path[0] = '\0';
+    g_object_unref(terminal);
+    return result;
+}
+
+static int test_session_image_isolation(void)
+{
+    ImageSession first = {.socket_fd = -1}, second = {.socket_fd = -1};
+    ImageSession *sessions[] = {&first, &second};
+    int sender = socket(AF_UNIX, SOCK_DGRAM, 0), result = 1;
+    struct sockaddr_un destination = {0};
+    if (sender < 0) return 1;
+    for (guint index = 0; index < G_N_ELEMENTS(sessions); index++) {
+        ImageSession *current = sessions[index];
+        TerminalImage *image = g_new0(TerminalImage, 1);
+        current->layer = GTK_FIXED(gtk_fixed_new());
+        g_object_ref_sink(current->layer);
+        image->picture = gtk_picture_new();
+        gtk_fixed_put(current->layer, image->picture, 0, 0);
+        current->images = g_list_append(NULL, image);
+        if (!setup_image_socket(current)) goto done;
+    }
+    if (strcmp(first.socket_path, second.socket_path) == 0) goto done;
+    destination.sun_family = AF_UNIX;
+    g_strlcpy(destination.sun_path, first.socket_path, sizeof(destination.sun_path));
+    if (sendto(sender, "CLEAR", 6, 0, (struct sockaddr *)&destination, sizeof(destination)) != 6 ||
+        !receive_image(first.socket_fd, G_IO_IN, &first)) goto done;
+    if (first.images != NULL || second.images == NULL) goto done;
+    result = 0;
+done:
+    for (guint index = 0; index < G_N_ELEMENTS(sessions); index++) {
+        ImageSession *current = sessions[index];
+        if (current->layer != NULL) {
+            clear_terminal_images(current);
+            g_object_unref(current->layer);
+        }
+        if (current->socket_source != 0) g_source_remove(current->socket_source);
+        if (current->socket_fd >= 0) close(current->socket_fd);
+        if (current->socket_path[0] != '\0') unlink(current->socket_path);
+    }
+    close(sender);
+    if (result != 0) g_printerr("Las imágenes de las sesiones no están aisladas\n");
+    return result;
+}
+
+static gboolean session_has_own_socket(ImageSession *session)
+{
+    char *path = g_strdup_printf("/proc/%ld/environ", (long)session->child_pid);
+    char *contents = NULL;
+    char *expected = g_strdup_printf("NIEVES_IMAGE_SOCKET=%s", session->socket_path);
+    gsize length = 0;
+    gboolean found = FALSE;
+    if (g_file_get_contents(path, &contents, &length, NULL)) {
+        for (gsize offset = 0; offset < length;) {
+            gsize remaining = length - offset;
+            char *end = memchr(contents + offset, '\0', remaining);
+            if (end == NULL) break;
+            if (strcmp(contents + offset, expected) == 0) found = TRUE;
+            offset = (gsize)(end - contents) + 1;
+        }
+    }
+    g_free(path);
+    g_free(contents);
+    g_free(expected);
+    return found;
+}
+
+static int send_test_tab_request(ImageSession *session, const char *request, size_t length)
+{
+    struct sockaddr_un destination = {0}, local = {0};
+    int sender = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0), acknowledged = -1;
+    if (sender < 0) return -1;
+    local.sun_family = AF_UNIX;
+    destination.sun_family = AF_UNIX;
+    g_strlcpy(destination.sun_path, session->socket_path, sizeof(destination.sun_path));
+    if (bind(sender, (struct sockaddr *)&local, offsetof(struct sockaddr_un, sun_path)) == 0 &&
+        sendto(sender, request, length, 0, (struct sockaddr *)&destination, sizeof(destination)) == (ssize_t)length &&
+        receive_image(session->socket_fd, G_IO_IN, session))
+        recv(sender, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT);
+    close(sender);
+    return acknowledged;
+}
+
+static gboolean test_process_running(GPid pid)
+{
+    char *path = g_strdup_printf("/proc/%ld/stat", (long)pid);
+    char *contents = NULL;
+    char *end;
+    gboolean running = FALSE;
+    if (g_file_get_contents(path, &contents, NULL, NULL)) {
+        end = strrchr(contents, ')');
+        running = end == NULL || end[1] != ' ' || (end[2] != 'Z' && end[2] != 'X');
+    }
+    g_free(contents);
+    g_free(path);
+    return running;
+}
+
+static int test_tab_sessions(void)
+{
+    GtkApplication *application = gtk_application_new("dev.nieves.terminal.test", G_APPLICATION_NON_UNIQUE);
+    GtkWindow *window;
+    GtkNotebook *notebook;
+    GtkWidget *first_page, *second_page;
+    ImageSession *first, *second;
+    char *directory = g_dir_make_tmp("nieves tab-XXXXXX", NULL);
+    char *first_socket, *second_socket, *actual;
+    GtkWidget *dialog;
+    GPid first_pid, second_pid, command_pid;
+    gint64 deadline;
+    int result = 1;
+    int stage = 0;
+    if (directory == NULL || !g_application_register(G_APPLICATION(application), NULL, NULL)) goto done;
+    activate(application, NULL);
+    window = gtk_application_get_active_window(application);
+    if (window == NULL) goto done;
+    g_object_ref(window);
+    notebook = GTK_NOTEBOOK(gtk_window_get_child(window));
+    if (gtk_notebook_get_show_tabs(notebook)) goto cleanup_window;
+    first_page = gtk_notebook_get_nth_page(notebook, 0);
+    first = g_object_get_data(G_OBJECT(first_page), "nieves-session");
+    add_terminal_tab(window, directory);
+    if (!gtk_notebook_get_show_tabs(notebook)) goto cleanup_window;
+    second_page = gtk_notebook_get_nth_page(notebook, 1);
+    second = g_object_get_data(G_OBJECT(second_page), "nieves-session");
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while ((first->child_pid <= 0 || second->child_pid <= 0) && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_usleep(1000);
+    }
+    first_socket = g_strdup(first->socket_path);
+    second_socket = g_strdup(second->socket_path);
+    actual = session_directory(second);
+    if (first->child_pid <= 0 || second->child_pid <= 0 || first->child_pid == second->child_pid ||
+        strcmp(first_socket, second_socket) == 0 || strcmp(actual, directory) != 0 ||
+        !session_has_own_socket(first) || !session_has_own_socket(second)) goto cleanup;
+    stage = 1;
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (session_has_active_process(second) && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_usleep(1000);
+    }
+    if (session_has_active_process(second)) goto cleanup;
+    vte_terminal_feed_child(second->terminal, "sleep 30\n", -1);
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (!session_has_active_process(second) && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_usleep(1000);
+    }
+    if (!session_has_active_process(second)) goto cleanup;
+    {
+        GPid original_pid = second->child_pid;
+        GtkNotebook *right;
+        if (!move_session_to_other_group(second)) goto cleanup;
+        right = window_notebook(window, TRUE);
+        if (right == NULL || second->notebook != right || second->child_pid != original_pid ||
+            !session_has_active_process(second) || !gtk_notebook_get_show_tabs(notebook) ||
+            !gtk_notebook_get_show_tabs(right)) goto cleanup;
+        stage = 20;
+        if (!on_window_key_pressed(NULL, GDK_KEY_Left, 0, GDK_CONTROL_MASK | GDK_SHIFT_MASK, window) ||
+            active_notebook(window) != notebook || !gtk_widget_has_focus(GTK_WIDGET(first->terminal))) goto cleanup;
+        stage = 21;
+        if (!on_window_key_pressed(NULL, GDK_KEY_Right, 0, GDK_CONTROL_MASK | GDK_SHIFT_MASK, window) ||
+            active_notebook(window) != right || !gtk_widget_has_focus(GTK_WIDGET(second->terminal))) goto cleanup;
+        stage = 22;
+        if (!open_requested_tab(second, directory, getuid()) || gtk_notebook_get_n_pages(right) != 2 ||
+            gtk_notebook_get_n_pages(notebook) != 1) goto cleanup;
+        {
+            GtkWidget *opened_page = gtk_notebook_get_nth_page(right, 1);
+            ImageSession *opened = g_object_get_data(G_OBJECT(opened_page), "nieves-session");
+            if (opened == NULL || opened->notebook != right) goto cleanup;
+            deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+            while ((opened->child_pid <= 0 || session_has_active_process(opened)) && g_get_monotonic_time() < deadline) {
+                while (g_main_context_iteration(NULL, FALSE)) {}
+                g_usleep(1000);
+            }
+            if (opened->child_pid <= 0 || session_has_active_process(opened)) goto cleanup;
+            close_tab_page(window, opened_page);
+        }
+        gtk_window_close(window);
+        dialog = g_object_get_data(G_OBJECT(window), "nieves-confirm-close");
+        if (dialog == NULL) goto cleanup;
+        gtk_window_close(GTK_WINDOW(dialog));
+        gtk_window_present(window);
+        stage = 23;
+        if (!move_session_to_other_group(second)) goto cleanup;
+        stage = 24;
+        if (window_notebook(window, TRUE) != NULL ||
+            second->notebook != notebook || second->child_pid != original_pid ||
+            !session_has_active_process(second)) goto cleanup;
+    }
+    vte_terminal_feed_child(second->terminal, "\003", 1);
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (session_has_active_process(second) && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_usleep(1000);
+    }
+    if (session_has_active_process(second)) goto cleanup;
+    on_terminal_key_pressed(NULL, GDK_KEY_Page_Up, 0, GDK_CONTROL_MASK, second->terminal);
+    if (gtk_notebook_get_current_page(notebook) != 0 ||
+        !gtk_widget_has_focus(GTK_WIDGET(first->terminal))) goto cleanup;
+    on_terminal_key_pressed(NULL, GDK_KEY_Page_Down, 0, GDK_CONTROL_MASK, first->terminal);
+    if (gtk_notebook_get_current_page(notebook) != 1 ||
+        !gtk_widget_has_focus(GTK_WIDGET(second->terminal))) goto cleanup;
+    vte_terminal_feed_child(second->terminal, "mon\n", -1);
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (g_get_monotonic_time() < deadline) {
+        char *text;
+        gboolean ready;
+        while (g_main_context_iteration(NULL, FALSE)) {}
+    #if VTE_CHECK_VERSION(0, 76, 0)
+        text = vte_terminal_get_text_format(second->terminal, VTE_FORMAT_TEXT);
+    #else
+        text = vte_terminal_get_text(second->terminal, NULL, NULL, NULL);
+    #endif
+        ready = second->hiding_processes != NULL &&
+                g_hash_table_contains(second->hiding_processes, GINT_TO_POINTER(second->child_pid)) &&
+                text != NULL && strstr(text, "NIEVES MON") != NULL;
+        g_free(text);
+        if (ready) break;
+        g_usleep(1000);
+    }
+    if (second->hiding_processes == NULL ||
+        !g_hash_table_contains(second->hiding_processes, GINT_TO_POINTER(second->child_pid)) ||
+        !on_terminal_key_pressed(NULL, GDK_KEY_w, 0, GDK_CONTROL_MASK, second->terminal)) goto cleanup;
+    dialog = g_object_get_data(G_OBJECT(second_page), "nieves-confirm-close");
+    if (dialog == NULL) goto cleanup;
+    gtk_window_close(GTK_WINDOW(dialog));
+    vte_terminal_feed_child(second->terminal, "q", 1);
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (session_has_active_process(second) && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_usleep(1000);
+    }
+    if (session_has_active_process(second)) goto cleanup;
+    {
+        const char invalid[] = "OPEN_TAB:/tmp\0extra";
+        char *request = g_strconcat("OPEN_TAB:", directory, NULL);
+        GtkWidget *page;
+        ImageSession *opened;
+        char *opened_directory;
+        GPid opened_pid;
+        if (open_requested_tab(first, directory, getuid() + 1) ||
+            send_test_tab_request(first, invalid, sizeof(invalid) - 1) != 0 ||
+            send_test_tab_request(first, "OPEN_TAB:/no-such-nieves-directory", strlen("OPEN_TAB:/no-such-nieves-directory")) != 0 ||
+            send_test_tab_request(first, request, strlen(request)) != 1) {
+            g_free(request);
+            goto cleanup;
+        }
+        g_free(request);
+        stage = 11;
+        if (gtk_notebook_get_n_pages(notebook) != 3) goto cleanup;
+        page = gtk_notebook_get_nth_page(notebook, 2);
+        g_object_ref(page);
+        opened = g_object_get_data(G_OBJECT(page), "nieves-session");
+        deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+        while ((opened->child_pid <= 0 || session_has_active_process(opened)) && g_get_monotonic_time() < deadline) {
+            while (g_main_context_iteration(NULL, FALSE)) {}
+            g_usleep(1000);
+        }
+        opened_directory = session_directory(opened);
+        if (opened->child_pid <= 0 || session_has_active_process(opened) || strcmp(opened_directory, directory) != 0) {
+            g_free(opened_directory);
+            g_object_unref(page);
+            goto cleanup;
+        }
+        g_free(opened_directory);
+        stage = 12;
+        opened_pid = opened->child_pid;
+        if (!on_window_key_pressed(NULL, GDK_KEY_w, 0, GDK_CONTROL_MASK, window)) {
+            g_object_unref(page);
+            goto cleanup;
+        }
+        dialog = g_object_get_data(G_OBJECT(page), "nieves-confirm-close");
+        if (dialog != NULL) { g_object_unref(page); goto cleanup; }
+        deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+        while (kill(opened_pid, 0) == 0 && g_get_monotonic_time() < deadline) {
+            while (g_main_context_iteration(NULL, FALSE)) {}
+            g_usleep(1000);
+        }
+        g_object_unref(page);
+        if (kill(opened_pid, 0) == 0 || gtk_notebook_get_n_pages(notebook) != 2) goto cleanup;
+        stage = 13;
+        gtk_notebook_set_current_page(notebook, 1);
+    }
+    {
+        GtkWindow *other = NULL;
+        ImageSession *other_session;
+        char *other_directory;
+        new_window_clicked(NULL, window);
+        for (GList *item = gtk_application_get_windows(application); item != NULL; item = item->next)
+            if (item->data != window) other = item->data;
+        if (other == NULL) goto cleanup;
+        g_object_ref(other);
+        other_session = active_session(other);
+        deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+        while (other_session->child_pid <= 0 && g_get_monotonic_time() < deadline) {
+            while (g_main_context_iteration(NULL, FALSE)) {}
+            g_usleep(1000);
+        }
+        stage = 2;
+        other_directory = session_directory(other_session);
+        if (other_session->child_pid <= 0 || strcmp(other_directory, directory) != 0 || !session_has_own_socket(other_session) ||
+            strcmp(other_session->socket_path, second_socket) == 0) {
+            g_free(other_directory);
+            gtk_window_destroy(other);
+            g_object_unref(other);
+            goto cleanup;
+        }
+        g_free(other_directory);
+        stage = 3;
+        deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+        while (session_has_active_process(other_session) && g_get_monotonic_time() < deadline) {
+            while (g_main_context_iteration(NULL, FALSE)) {}
+            g_usleep(1000);
+        }
+        if (session_has_active_process(other_session) ||
+            !on_terminal_key_pressed(NULL, GDK_KEY_w, 0, GDK_CONTROL_MASK, other_session->terminal)) {
+            gtk_window_destroy(other);
+            g_object_unref(other);
+            goto cleanup;
+        }
+        deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+        while (g_list_length(gtk_application_get_windows(application)) != 1 &&
+               g_get_monotonic_time() < deadline) {
+            while (g_main_context_iteration(NULL, FALSE)) {}
+            g_usleep(1000);
+        }
+        if (g_list_length(gtk_application_get_windows(application)) != 1) {
+            gtk_window_destroy(other);
+            g_object_unref(other);
+            goto cleanup;
+        }
+        g_object_unref(other);
+    }
+    stage = 4;
+    {
+        GtkWindow *other = NULL;
+        GtkNotebook *other_notebook;
+        ImageSession *other_first, *other_second;
+        new_window_clicked(NULL, window);
+        for (GList *item = gtk_application_get_windows(application); item != NULL; item = item->next)
+            if (item->data != window) other = item->data;
+        if (other == NULL) goto cleanup;
+        g_object_ref(other);
+        other_notebook = GTK_NOTEBOOK(gtk_window_get_child(other));
+        other_first = active_session(other);
+        add_terminal_tab(other, directory);
+        other_second = active_session(other);
+        deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+        while ((other_first->child_pid <= 0 || other_second->child_pid <= 0 ||
+                session_has_active_process(other_first) || session_has_active_process(other_second)) &&
+               g_get_monotonic_time() < deadline) {
+            while (g_main_context_iteration(NULL, FALSE)) {}
+            g_usleep(1000);
+        }
+        if (other_first->child_pid <= 0 || other_second->child_pid <= 0 ||
+            session_has_active_process(other_first) || session_has_active_process(other_second) ||
+            gtk_notebook_get_n_pages(other_notebook) != 2) {
+            gtk_window_destroy(other);
+            g_object_unref(other);
+            goto cleanup;
+        }
+        gtk_window_close(other);
+        dialog = g_object_get_data(G_OBJECT(other), "nieves-confirm-close");
+        if (dialog != NULL || g_list_length(gtk_application_get_windows(application)) != 1) {
+            gtk_window_destroy(other);
+            g_object_unref(other);
+            goto cleanup;
+        }
+        g_object_unref(other);
+    }
+    stage = 5;
+    vte_terminal_feed_child(second->terminal, "while :; do sleep 1; done\n", -1);
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (!session_has_active_process(second) && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_usleep(1000);
+    }
+    if (!session_has_active_process(second)) goto cleanup;
+    gtk_notebook_set_current_page(notebook, 0);
+    gtk_window_close(window);
+    dialog = g_object_get_data(G_OBJECT(window), "nieves-confirm-close");
+    if (dialog == NULL) goto cleanup;
+    gtk_window_close(GTK_WINDOW(dialog));
+    gtk_notebook_set_current_page(notebook, 1);
+    if (gtk_notebook_get_n_pages(notebook) != 2 ||
+        !on_terminal_key_pressed(NULL, GDK_KEY_w, 0, GDK_CONTROL_MASK, second->terminal)) goto cleanup;
+    {
+        char *path = g_strdup_printf("/proc/%ld/task/%ld/children", (long)second->child_pid, (long)second->child_pid);
+        char *children = NULL;
+        if (!g_file_get_contents(path, &children, NULL, NULL)) { g_free(path); goto cleanup; }
+        command_pid = (GPid)g_ascii_strtoll(children, NULL, 10);
+        g_free(children);
+        g_free(path);
+        if (command_pid <= 0) goto cleanup;
+    }
+    dialog = g_object_get_data(G_OBJECT(second_page), "nieves-confirm-close");
+    if (dialog == NULL) goto cleanup;
+    gtk_window_close(GTK_WINDOW(dialog));
+    if (gtk_notebook_get_n_pages(notebook) != 2) goto cleanup;
+    stage = 6;
+    second_pid = second->child_pid;
+    if (!on_terminal_key_pressed(NULL, GDK_KEY_w, 0, GDK_CONTROL_MASK, second->terminal)) goto cleanup;
+    dialog = g_object_get_data(G_OBJECT(second_page), "nieves-confirm-close");
+    if (dialog == NULL) goto cleanup;
+    on_confirmation_accept(NULL, dialog);
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while ((gtk_notebook_get_n_pages(notebook) != 1 || kill(second_pid, 0) == 0 || test_process_running(command_pid)) &&
+           g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_usleep(1000);
+    }
+    if (gtk_notebook_get_n_pages(notebook) != 1 || kill(second_pid, 0) == 0 ||
+        test_process_running(command_pid) || kill(first->child_pid, 0) != 0 ||
+        gtk_notebook_get_show_tabs(notebook)) goto cleanup;
+    stage = 7;
+    first_pid = first->child_pid;
+    gtk_window_close(window);
+    dialog = g_object_get_data(G_OBJECT(window), "nieves-confirm-close");
+    if (dialog != NULL) goto cleanup;
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while ((gtk_application_get_windows(application) != NULL ||
+            g_file_test(first_socket, G_FILE_TEST_EXISTS) || g_file_test(second_socket, G_FILE_TEST_EXISTS) ||
+            kill(first_pid, 0) == 0) &&
+           g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_usleep(1000);
+    }
+    if (gtk_application_get_windows(application) != NULL ||
+        g_file_test(first_socket, G_FILE_TEST_EXISTS) || g_file_test(second_socket, G_FILE_TEST_EXISTS) || kill(first_pid, 0) == 0) {
+        g_printerr("Ventanas: %u, sockets restantes: %d %d\n", g_list_length(gtk_application_get_windows(application)),
+                   g_file_test(first_socket, G_FILE_TEST_EXISTS), g_file_test(second_socket, G_FILE_TEST_EXISTS));
+        goto cleanup;
+    }
+    result = 0;
+cleanup:
+    g_free(actual);
+    g_free(first_socket);
+    g_free(second_socket);
+cleanup_window:
+    if (gtk_application_get_windows(application) != NULL) gtk_window_destroy(window);
+    g_object_unref(window);
+done:
+    if (directory != NULL) g_rmdir(directory);
+    g_free(directory);
+    g_object_unref(application);
+    if (result != 0) g_printerr("Falló el ciclo de vida de las pestañas (etapa %d)\n", stage);
+    return result;
+}
+
 static gboolean window_opacity_matches(GtkWidget *window, double opacity)
 {
 #if defined(GDK_WINDOWING_X11)
@@ -101,7 +633,7 @@ static int test_clear_and_image_ordering(void)
     gtk_window_set_child(GTK_WINDOW(window), terminal);
     gtk_window_present(GTK_WINDOW(window));
     gdk_pixbuf_fill(pixbuf, 0xff0000ff);
-    if (!gdk_pixbuf_save(pixbuf, path, "png", NULL, NULL) || !setup_image_socket()) goto done;
+    if (!gdk_pixbuf_save(pixbuf, path, "png", NULL, NULL) || !setup_image_socket(session)) goto done;
     image_terminal = VTE_TERMINAL(terminal);
     image_layer = GTK_FIXED(gtk_fixed_new());
     g_object_ref_sink(image_layer);
@@ -132,7 +664,7 @@ static int test_clear_and_image_ordering(void)
 done:
     if (result != 0) g_printerr("La limpieza no respetó el orden de las imágenes\n");
     if (image_layer != NULL) {
-        clear_terminal_images();
+        clear_terminal_images(session);
         g_object_unref(image_layer);
     }
     image_layer = NULL;
@@ -151,6 +683,133 @@ done:
     g_rmdir(directory);
     g_free(path);
     g_free(directory);
+    return result;
+}
+
+static int test_terminal_links(void)
+{
+    GtkWidget *window = gtk_window_new();
+    VteTerminal *terminal = VTE_TERMINAL(vte_terminal_new());
+    ImageSession session = {0};
+    char *directory = g_dir_make_tmp("nieves-links-XXXXXX", NULL);
+    char *file = NULL, *with_line = NULL, *resolved = NULL;
+    gboolean found_url = FALSE, found_path = FALSE, found_file = FALSE;
+    int result = 1;
+    g_object_ref_sink(window);
+    session.window = GTK_WINDOW(window);
+    session.terminal = terminal;
+    session.child_pid = getpid();
+    gtk_window_set_default_size(GTK_WINDOW(window), 800, 200);
+    gtk_window_set_child(GTK_WINDOW(window), GTK_WIDGET(terminal));
+    setup_terminal_links(&session);
+    gtk_window_present(GTK_WINDOW(window));
+    if (directory == NULL) goto done;
+    file = g_build_filename(directory, "example.c", NULL);
+    if (!g_file_set_contents(file, "test", -1, NULL)) goto done;
+    with_line = g_strconcat(file, ":42:7", NULL);
+    resolved = resolve_link_directory(&session, with_line);
+    if (g_strcmp0(resolved, directory) != 0) goto done;
+    g_clear_pointer(&resolved, g_free);
+    resolved = resolve_link_directory(&session, "src/gui.c:42");
+    if (resolved == NULL || !g_str_has_suffix(resolved, "/nieves-terminal/src")) goto done;
+    g_clear_pointer(&resolved, g_free);
+    if (resolve_link_directory(&session, "/no-such-nieves-link/file.c:42") != NULL ||
+        !valid_web_url("https://example.com/a?b=1") || !valid_web_url("http://example.com") ||
+        valid_web_url("file:///etc/passwd") || valid_web_url("javascript:alert(1)") ||
+        valid_web_url("https://example.com\nunsafe")) goto done;
+    feed_title(terminal, "https://example.com/test src/gui.c:42 test.txt\r\n");
+    for (int x = 1; x < gtk_widget_get_width(GTK_WIDGET(terminal)); x += 3) {
+        int tag = -1;
+        char *match = vte_terminal_check_match_at(terminal, x, vte_terminal_get_char_height(terminal) / 2, &tag);
+        if (g_strcmp0(match, "https://example.com/test") == 0 &&
+            tag == GPOINTER_TO_INT(g_object_get_data(G_OBJECT(terminal), "nieves-url-tag")) - 1) found_url = TRUE;
+        if (g_strcmp0(match, "src/gui.c:42") == 0) found_path = TRUE;
+        if (g_strcmp0(match, "test.txt") == 0) found_file = TRUE;
+        g_free(match);
+    }
+    if (!found_url || !found_path || !found_file) goto done;
+    {
+        const char *addresses[] = {"192.168.20.157:42629", "https://192.168.20.157:8443/path"};
+        char *normalized = web_match_url("192.168.20.157:42629,", TRUE);
+        if (g_strcmp0(normalized, "http://192.168.20.157:42629") != 0 || !valid_web_url(normalized)) {
+            g_free(normalized);
+            goto done;
+        }
+        g_free(normalized);
+        normalized = web_match_url("http://[::1]:8080/", FALSE);
+        if (g_strcmp0(normalized, "http://[::1]:8080/") != 0 || !valid_web_url(normalized)) {
+            g_free(normalized);
+            goto done;
+        }
+        g_free(normalized);
+        feed_title(terminal, "192.168.20.157:42629\r\nhttps://192.168.20.157:8443/path\r\n");
+        for (guint row = 0; row < G_N_ELEMENTS(addresses); row++) {
+            for (guint column = 0; column < strlen(addresses[row]); column++) {
+                int tag = -1;
+                int x = (int)((column + 0.5) * vte_terminal_get_char_width(terminal));
+                int y = (int)((row + 1.5) * vte_terminal_get_char_height(terminal));
+                char *match = vte_terminal_check_match_at(terminal, x, y, &tag);
+                int expected = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(terminal), row == 0 ? "nieves-ip-tag" : "nieves-url-tag")) - 1;
+                gboolean correct = g_strcmp0(match, addresses[row]) == 0 && tag == expected;
+                g_free(match);
+                if (!correct) goto done;
+            }
+        }
+    }
+    confirm_web_link(GTK_WINDOW(window), "https://example.com/test");
+    {
+        GListModel *windows = gtk_window_get_toplevels();
+        gboolean found_dialog = FALSE;
+        for (guint index = 0; index < g_list_model_get_n_items(windows); index++) {
+            GtkWindow *dialog = g_list_model_get_item(windows, index);
+            if (gtk_window_get_transient_for(dialog) == GTK_WINDOW(window) &&
+                g_strcmp0(g_object_get_data(G_OBJECT(dialog), "nieves-url"), "https://example.com/test") == 0) {
+                found_dialog = TRUE;
+                gtk_window_close(dialog);
+            }
+            g_object_unref(dialog);
+        }
+        if (!found_dialog) goto done;
+    }
+    result = 0;
+done:
+    if (result != 0) g_printerr("Falló la detección o resolución de enlaces y rutas\n");
+    g_free(resolved);
+    g_free(with_line);
+    if (file != NULL) g_remove(file);
+    g_free(file);
+    if (directory != NULL) g_rmdir(directory);
+    g_free(directory);
+    gtk_window_destroy(GTK_WINDOW(window));
+    g_object_unref(window);
+    return result;
+}
+
+static int test_terminal_shortcuts(void)
+{
+    GtkWidget *window = gtk_window_new();
+    VteTerminal *terminal = VTE_TERMINAL(vte_terminal_new());
+    int result = 1;
+    g_object_ref_sink(window);
+    gtk_window_set_child(GTK_WINDOW(window), GTK_WIDGET(terminal));
+    gtk_window_present(GTK_WINDOW(window));
+    if (!on_terminal_key_pressed(NULL, GDK_KEY_plus, 0, GDK_CONTROL_MASK | GDK_SHIFT_MASK, terminal) ||
+        vte_terminal_get_font_scale(terminal) <= 1.0 ||
+        !on_terminal_key_pressed(NULL, GDK_KEY_minus, 0, GDK_CONTROL_MASK, terminal) ||
+        vte_terminal_get_font_scale(terminal) < 0.999 || vte_terminal_get_font_scale(terminal) > 1.001 ||
+        on_terminal_key_pressed(NULL, GDK_KEY_v, 0, GDK_CONTROL_MASK, terminal) ||
+        !on_terminal_key_pressed(NULL, GDK_KEY_v, 0, GDK_CONTROL_MASK | GDK_SHIFT_MASK, terminal)) goto done;
+    for (int index = 0; index < 40; index++)
+        on_terminal_key_pressed(NULL, GDK_KEY_plus, 0, GDK_CONTROL_MASK, terminal);
+    if (vte_terminal_get_font_scale(terminal) > 3.0) goto done;
+    for (int index = 0; index < 60; index++)
+        on_terminal_key_pressed(NULL, GDK_KEY_minus, 0, GDK_CONTROL_MASK, terminal);
+    if (vte_terminal_get_font_scale(terminal) < 0.5) goto done;
+    result = 0;
+done:
+    if (result != 0) g_printerr("Fallaron los atajos de zoom o pegado\n");
+    gtk_window_destroy(GTK_WINDOW(window));
+    g_object_unref(window);
     return result;
 }
 
@@ -481,16 +1140,19 @@ static gboolean image_test_ready(gpointer data)
         g_free(text);
         }
     if (test->stage == 3) ready = row >= test->target_row && column > 0;
+    if (test->stage == 13)
+        ready = g_strcmp0(vte_terminal_get_window_title(test->terminal), "LARGE_LOG_DONE") == 0;
     if (test->stage == 4) ready = test->exited;
     if (test->stage == 5)
         ready = pango_font_description_get_size(vte_terminal_get_font(test->terminal)) == 17 * PANGO_SCALE;
-    if (test->stage == 6 || test->stage == 8) {
+    if (test->stage == 6 || test->stage == 8 || test->stage == 14) {
 #if VTE_CHECK_VERSION(0, 76, 0)
         char *text = vte_terminal_get_text_format(test->terminal, VTE_FORMAT_TEXT);
 #else
         char *text = vte_terminal_get_text(test->terminal, NULL, NULL, NULL);
 #endif
-        ready = text != NULL && strstr(text, test->stage == 6 ? "TUI_TEST" : "Tasks:") != NULL &&
+        ready = text != NULL && strstr(text, test->stage == 6 ? "TUI_TEST" :
+                           test->stage == 8 ? "Tasks:" : "GPU") != NULL &&
                 terminal_images != NULL && !gtk_widget_get_visible(GTK_WIDGET(image_layer));
         g_free(text);
     }
@@ -499,6 +1161,24 @@ static gboolean image_test_ready(gpointer data)
     if (test->stage == 9 && terminal_images != NULL) {
         TerminalImage *latest = g_list_last(terminal_images)->data;
         ready = latest->row >= test->target_row && row > latest->row && column > 0;
+    }
+    if (test->stage == 10 || test->stage == 11 || test->stage == 12) {
+#if VTE_CHECK_VERSION(0, 76, 0)
+        char *text = vte_terminal_get_text_format(test->terminal, VTE_FORMAT_TEXT);
+#else
+        char *text = vte_terminal_get_text(test->terminal, NULL, NULL, NULL);
+#endif
+        const char *marker = test->stage == 10 ? "XWRAPENDZ" :
+            test->stage == 11 ? "WRAPSYNC" : "XWRAPSTARTQ";
+        ready = text != NULL && strstr(text, marker) != NULL;
+        if (ready && (test->stage == 10 || test->stage == 12)) {
+            const char *first = strstr(text, "XWRAPSTART");
+            if (first == NULL || strstr(first + 1, "XWRAPSTART") != NULL) {
+                g_printerr("La línea larga dejó copias en la pantalla\n");
+                test->failed = TRUE;
+            }
+        }
+        g_free(text);
     }
     if (ready || test->failed) {
         g_main_loop_quit(test->loop);
@@ -516,9 +1196,15 @@ static gboolean wait_for_image_test(ImageTest *test, int stage)
     test->stage = stage;
     test->loop = g_main_loop_new(NULL, FALSE);
     check = g_timeout_add(10, image_test_ready, test);
-    timeout = g_timeout_add(5000, stop_loop, test->loop);
+    timeout = g_timeout_add(stage == 13 ? 30000 : 5000, stop_loop, test->loop);
     g_main_loop_run(test->loop);
     success = g_main_context_find_source_by_id(NULL, check) == NULL && !test->failed;
+    if (!success) {
+        glong column, row;
+        vte_terminal_get_cursor_position(test->terminal, &column, &row);
+        g_printerr("La etapa %d no terminó (fila %ld, columna %ld, objetivo %ld)\n",
+                   stage, row, column, test->target_row);
+    }
     if (g_main_context_find_source_by_id(NULL, check) != NULL) g_source_remove(check);
     if (g_main_context_find_source_by_id(NULL, timeout) != NULL) g_source_remove(timeout);
     g_main_loop_unref(test->loop);
@@ -531,6 +1217,7 @@ static int test_real_image_commands(void)
     char *first = g_build_filename(directory, "first.png", NULL);
     char *second = g_build_filename(directory, "second.png", NULL);
     char *log_path = g_build_filename(directory, "log.txt", NULL);
+    char *large_log_path = g_build_filename(directory, "large-log.txt", NULL);
     char *bashrc = g_build_filename(directory, ".bashrc_nt", NULL);
     char *profile_directory = g_build_filename(directory, ".config", "nieves-terminal", "profiles", NULL);
     char *profile_path = g_build_filename(profile_directory, "work.conf", NULL);
@@ -565,11 +1252,15 @@ static int test_real_image_commands(void)
     if (!gdk_pixbuf_save(pixbuf, second, "png", NULL, NULL)) goto done;
     for (index = 1; index <= 8000; index++) g_string_append_printf(log, "log-line-%d\n", index);
     if (!g_file_set_contents(log_path, log->str, (gssize)log->len, NULL)) goto done;
+    g_string_truncate(log, 0);
+    for (index = 1; index <= 100000; index++)
+        g_string_append_printf(log, "large-log-line-%06d abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789\n", index);
+    if (!g_file_set_contents(large_log_path, log->str, (gssize)log->len, NULL)) goto done;
     if (g_mkdir_with_parents(profile_directory, 0700) != 0 ||
         !g_file_set_contents(profile_path, "normal_text_font_size=17\nwindow_opacity=45\n", -1, NULL)) goto done;
     g_setenv("XDG_CONFIG_HOME", config_home, TRUE);
     g_unsetenv("NIEVES_PROFILE");
-    if (!setup_image_socket()) goto done;
+    if (!setup_image_socket(session)) goto done;
     image_terminal = VTE_TERMINAL(terminal);
     profile_state.theme.window_opacity = 100;
     g_object_set_data(G_OBJECT(window), "preferences-state", &profile_state);
@@ -600,6 +1291,26 @@ static int test_real_image_commands(void)
     vte_terminal_feed_child(test.terminal, "profile -p work\r", -1);
     if (!wait_for_image_test(&test, 5) || g_strcmp0(profile_state.profile, "work") != 0 ||
         !g_file_test(selection_path, G_FILE_TEST_EXISTS) || !window_opacity_matches(window, 0.45)) goto done;
+    vte_terminal_feed_child(test.terminal,
+                            "/bin/echo XWRAPSTART abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+                            "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz XWRAPEND"
+                            "\001\033[3;5~\005\033[3;5~Z", -1);
+        if (!wait_for_image_test(&test, 10)) {
+    #if VTE_CHECK_VERSION(0, 76, 0)
+        char *text = vte_terminal_get_text_format(test.terminal, VTE_FORMAT_TEXT);
+    #else
+        char *text = vte_terminal_get_text(test.terminal, NULL, NULL, NULL);
+    #endif
+        g_printerr("La línea no alcanzó el marcador: %s\n", text != NULL ? text : "(sin texto)");
+        g_free(text);
+        goto done;
+        }
+    vte_terminal_feed_child(test.terminal,
+                            "\001\033[C\033[C\033[C\033[C\033[C\033[C"
+                            "\033[C\033[C\033[C\033[C\033[CQ", -1);
+    if (!wait_for_image_test(&test, 12)) goto done;
+    vte_terminal_feed_child(test.terminal, "\025printf '\\127RAPSYNC\\n'\r", -1);
+    if (!wait_for_image_test(&test, 11)) goto done;
     vte_terminal_get_cursor_position(test.terminal, &column, &initial_row);
     test.target_row = initial_row + 20;
     vte_terminal_feed_child(test.terminal, "\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r", -1);
@@ -639,6 +1350,16 @@ static int test_real_image_commands(void)
         g_printerr("La imagen no volvió al salir de la pantalla alternativa\n");
         goto done;
     }
+    vte_terminal_feed_child(test.terminal, "mon gpu\r", -1);
+    if (!wait_for_image_test(&test, 14)) {
+        g_printerr("La imagen se superpuso a mon\n");
+        goto done;
+    }
+    vte_terminal_feed_child(test.terminal, "\003", -1);
+    if (!wait_for_image_test(&test, 7)) {
+        g_printerr("La imagen no volvió al salir de mon\n");
+        goto done;
+    }
     if (htop != NULL) {
         vte_terminal_feed_child(test.terminal, "LC_ALL=C htop\r", -1);
         if (!wait_for_image_test(&test, 8)) {
@@ -651,11 +1372,11 @@ static int test_real_image_commands(void)
             goto done;
         }
     }
-    set_image_visibility_for_process((long)getpid(), TRUE);
-    set_image_visibility_for_process(G_MAXINT, TRUE);
+    set_image_visibility_for_process(session, (long)getpid(), TRUE);
+    set_image_visibility_for_process(session, G_MAXINT, TRUE);
     if (!recover_image_visibility(NULL) || gtk_widget_get_visible(GTK_WIDGET(image_layer))) goto done;
-    set_image_visibility_for_process((long)getpid(), FALSE);
-    set_image_visibility_for_process(G_MAXINT, TRUE);
+    set_image_visibility_for_process(session, (long)getpid(), FALSE);
+    set_image_visibility_for_process(session, G_MAXINT, TRUE);
     if (!wait_for_image_test(&test, 7)) {
         g_printerr("No se recuperó la imagen tras perder el mensaje de salida\n");
         goto done;
@@ -734,6 +1455,25 @@ static int test_real_image_commands(void)
         g_printerr("La limpieza de la ventana esperó al arranque de Bash\n");
         goto done;
     }
+    vte_terminal_set_scrollback_lines(test.terminal, 10000);
+    started = g_get_monotonic_time();
+    vte_terminal_feed_child(test.terminal,
+                            "/bin/cat large-log.txt; printf '\\033]2;LARGE_LOG_DONE\\007'\r", -1);
+    if (!wait_for_image_test(&test, 13)) goto done;
+    g_print("cat 100000 líneas: %" G_GINT64_FORMAT " ms\n", (g_get_monotonic_time() - started) / 1000);
+    {
+#if VTE_CHECK_VERSION(0, 76, 0)
+        char *text = vte_terminal_get_text_format(test.terminal, VTE_FORMAT_TEXT);
+#else
+        char *text = vte_terminal_get_text(test.terminal, NULL, NULL, NULL);
+#endif
+        gboolean has_last_line = text != NULL && strstr(text, "large-log-line-100000") != NULL;
+        g_free(text);
+        if (!has_last_line) {
+            g_printerr("La salida de cat no llegó a la última línea\n");
+            goto done;
+        }
+    }
     result = 0;
 done:
     if (result != 0) g_printerr("Falló la prueba integrada de icat y clear\n");
@@ -745,7 +1485,7 @@ done:
         }
         g_spawn_close_pid(test.pid);
     }
-    if (image_layer != NULL) clear_terminal_images();
+    if (image_layer != NULL) clear_terminal_images(session);
     if (image_visibility_source != 0) g_source_remove(image_visibility_source);
     image_visibility_source = 0;
     g_clear_pointer(&image_hiding_processes, g_hash_table_unref);
@@ -773,6 +1513,7 @@ done:
     g_remove(first);
     g_remove(second);
     g_remove(log_path);
+    g_remove(large_log_path);
     g_remove(bashrc);
     g_free(bashrc);
     g_remove(profile_path);
@@ -794,6 +1535,7 @@ done:
     g_free(first);
     g_free(second);
     g_free(log_path);
+    g_free(large_log_path);
     g_free(profile_directory);
     g_free(profile_path);
     g_free(selection_path);
@@ -812,8 +1554,18 @@ int main(void)
         g_printerr("SKIP: no hay sesión gráfica disponible\n");
         return 77;
     }
+    if (g_getenv("NIEVES_TEST_LINKS_ONLY") != NULL) return test_terminal_links();
+    if (g_getenv("NIEVES_TEST_SHORTCUTS_ONLY") != NULL) return test_terminal_shortcuts();
+    if (g_getenv("NIEVES_TEST_CLIPBOARD_ONLY") != NULL) return test_native_clipboard();
+    if (g_getenv("NIEVES_TEST_SESSIONS_ONLY") != NULL) return test_session_image_isolation();
+    if (g_getenv("NIEVES_TEST_TABS_ONLY") != NULL) return test_tab_sessions();
+    if (test_tab_sessions() != 0) return 1;
+    if (test_session_image_isolation() != 0) return 1;
+    if (test_native_clipboard() != 0) return 1;
     if (test_opacity_config() != 0) return 1;
     if (test_clear_and_image_ordering() != 0) return 1;
+    if (test_terminal_links() != 0) return 1;
+    if (test_terminal_shortcuts() != 0) return 1;
     if (test_terminal_search() != 0) return 1;
     if (test_profile_in_window() != 0) return 1;
     if (test_preferences_draft() != 0) return 1;
@@ -848,7 +1600,7 @@ int main(void)
         int sender = socket(AF_UNIX, SOCK_DGRAM, 0);
         struct sockaddr_un destination = {0};
 
-        if (sender < 0 || !setup_image_socket()) return 1;
+        if (sender < 0 || !setup_image_socket(session)) return 1;
         destination.sun_family = AF_UNIX;
         g_strlcpy(destination.sun_path, image_socket_path, sizeof(destination.sun_path));
         if (sendto(sender, "CLEAR", 6, 0, (struct sockaddr *)&destination, sizeof(destination)) != 6 ||

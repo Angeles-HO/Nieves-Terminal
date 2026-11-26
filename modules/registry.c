@@ -5,7 +5,8 @@
 
 static const InternalCommand commands[] = {
     {"icat", "Mostrar una imagen en la terminal", icat_run},
-    {"alias", "Administrar alias de comandos", alias_run}
+    {"alias", "Administrar alias de comandos", alias_run},
+    {"mon", "Mostrar métricas del sistema", mon_run}
 };
 static const char *shell_commands[] = {"cd", "exit", "help", "profile"};
 
