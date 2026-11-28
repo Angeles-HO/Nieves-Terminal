@@ -1,4 +1,5 @@
 import fcntl
+import base64
 import os
 import pty
 import re
@@ -15,7 +16,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ANSI = re.compile(rb"\x1b\[[0-9;]*[A-Za-z]")
+ANSI = re.compile(rb"\x1b(?:\[[0-9;]*[A-Za-z]|\]133;[ACD](?:;[0-9]+)?\x07)")
 
 
 class CompletionTests(unittest.TestCase):
@@ -39,6 +40,7 @@ class CompletionTests(unittest.TestCase):
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 200, 1600, 480))
         environment = os.environ.copy()
         environment.pop("XDG_CONFIG_HOME", None)
+        environment.pop("XDG_STATE_HOME", None)
         environment.pop("NIEVES_PROFILE", None)
         environment.update(HOME=str(self.directory), PATH=str(self.bin_directory))
         self.process = subprocess.Popen(
@@ -69,6 +71,219 @@ class CompletionTests(unittest.TestCase):
     def send(self, value):
         os.write(self.master, value)
         return self.read_output()
+
+    def test_command_emits_osc_133(self):
+        output = self.send(b"/bin/true\r")
+        self.assertRegex(output, rb"\x1b\]133;C\x07.*\x1b\]133;D;0\x07.*\x1b\]133;A\x07")
+        output = self.send(b"/bin/false\r")
+        self.assertRegex(output, rb"\x1b\]133;C\x07.*\x1b\]133;D;1\x07.*\x1b\]133;A\x07")
+        output = self.send(b" \r")
+        self.assertNotIn(b"\x1b]133;C\x07", output)
+        self.assertNotIn(b"\x1b]133;D;", output)
+        self.assertIn(b"\x1b]133;A\x07", output)
+
+    def test_noninteractive_shell_does_not_emit_osc_133(self):
+        environment = os.environ.copy()
+        environment.pop("NIEVES_PROFILE", None)
+        environment.update(HOME=str(self.directory), PATH=str(self.bin_directory))
+        result = subprocess.run([str(ROOT / "build/nieves-shell")], cwd=self.directory,
+                                env=environment, input=b"/bin/true\n", capture_output=True, check=True)
+        self.assertNotIn(b"\x1b]133;", result.stdout)
+
+    def test_z_counts_successful_visits_and_jumps(self):
+        spaced = self.directory / "photo folder"
+        spaced.mkdir()
+        self.send(b"cd 'photo folder'\r")
+        self.send(b"cd ..\r")
+        self.send(b"cd 'photo folder'\r")
+        self.send(b"cd missing\r")
+        visits = self.directory / ".local/state/nieves-terminal/directories"
+        with visits.open("a", encoding="ascii") as history:
+            history.write(f"{int(time.time()) - 7200} {base64.b64encode(b'/old/only').decode()}\n")
+        output = ANSI.sub(b"", self.send(b"z 1h\r"))
+        self.assertIn(b"1  (2 visitas)  " + os.fsencode(spaced), output)
+        self.assertNotIn(b"missing", output)
+        self.assertNotIn(b"/old/only", output)
+        self.assertEqual(visits.stat().st_mode & 0o777, 0o600)
+        self.assertIn(b"\x1b]133;D;1\x07", self.send(b"z 9\r"))
+        self.send(b"cd /\r")
+        output = ANSI.sub(b"", self.send(b"z phtfldr\r"))
+        self.assertIn(os.fsencode(spaced), output)
+        output = ANSI.sub(b"", self.send(b"/bin/pwd\r"))
+        self.assertIn(os.fsencode(spaced), output)
+
+    def test_z_numbered_lists_help_and_selection(self):
+        alpha = self.directory / "alpha directory"
+        beta = self.directory / "beta directory"
+        alpha.mkdir()
+        beta.mkdir()
+        visits = self.directory / ".local/state/nieves-terminal/directories"
+        visits.parent.mkdir(parents=True)
+        now = int(time.time())
+        encode = lambda path: base64.b64encode(os.fsencode(path)).decode()
+        visits.write_text(f"{now} {encode(alpha)}\n{now} {encode(alpha)}\n{now} {encode(beta)}\n"
+                          f"{now - 7200} {encode('/old/only')}\n", encoding="ascii")
+        help_output = self.send(b"z -h\r")
+        self.assertIn(b"z -o", help_output)
+        self.assertIn(b"\x1b]133;D;0\x07", help_output)
+        output = ANSI.sub(b"", self.send(b"z 1h\r"))
+        self.assertIn(b"1  (2 visitas)  " + os.fsencode(alpha), output)
+        self.assertIn(b"2  (1 visita)  " + os.fsencode(beta), output)
+        self.assertNotIn(b"/old/only", output)
+        with visits.open("a", encoding="ascii") as history:
+            history.write(f"{now} {encode(beta)}\n{now} {encode(beta)}\n{now} {encode(beta)}\n")
+        self.assertIn(os.fsencode(alpha), ANSI.sub(b"", self.send(b"z 1\r")))
+        self.assertIn(os.fsencode(alpha), ANSI.sub(b"", self.send(b"/bin/pwd\r")))
+        output = ANSI.sub(b"", self.send(b"z -l 1h\r"))
+        self.assertIn(b"1  (4 visitas)  " + os.fsencode(beta), output)
+        self.assertIn(os.fsencode(alpha), ANSI.sub(b"", self.send(b"z -o 2\r")))
+        self.assertIn(os.fsencode(alpha), ANSI.sub(b"", self.send(b"/bin/pwd\r")))
+        self.assertIn(b"\x1b]133;D;2\x07", self.send(b"z 0\r"))
+        self.assertIn(b"\x1b]133;D;1\x07", self.send(b"z 99\r"))
+        self.assertIn(b"\x1b]133;D;2\x07", self.send(b"z -unknown\r"))
+
+    def test_z_selection_errors_and_numeric_search(self):
+        visits = self.directory / ".local/state/nieves-terminal/directories"
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b"z --help\r"))
+        self.assertFalse(visits.exists())
+        self.assertIn(b"\x1b]133;D;1\x07", self.send(b"z 1\r"))
+        numeric = self.directory / "12345"
+        numeric.mkdir()
+        visits.parent.mkdir(parents=True, exist_ok=True)
+        encoded = base64.b64encode(os.fsencode(numeric)).decode()
+        visits.write_text(f"{int(time.time())} {encoded}\n", encoding="ascii")
+        self.assertIn(os.fsencode(numeric), ANSI.sub(b"", self.send(b"z 1\r")))
+        self.assertIn(os.fsencode(numeric), ANSI.sub(b"", self.send(b"/bin/pwd\r")))
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b"z -- 12345\r"))
+        self.send(b"z -l\r")
+        self.send(b"cd /\r")
+        numeric.rmdir()
+        self.assertIn(b"\x1b]133;D;1\x07", self.send(b"z -o 1\r"))
+        for command in (b"z -o\r", b"z -o abc\r", b"z 999999999999999999999999\r", b"z -- ''\r"):
+            self.assertIn(b"\x1b]133;D;2\x07", self.send(command))
+        visits.unlink()
+        self.assertIn(b"no hay directorios registrados", self.send(b"z -l\r"))
+        self.assertIn(b"\x1b]133;D;1\x07", self.send(b"z 1\r"))
+
+    def test_z_expires_old_visits_and_records_successful_jumps(self):
+        target = self.directory / "target folder"
+        target.mkdir()
+        visits = self.directory / ".local/state/nieves-terminal/directories"
+        visits.parent.mkdir(parents=True)
+        now = int(time.time())
+        encoded = base64.b64encode(os.fsencode(target)).decode()
+        expired = f"{now - 86401} {encoded}\n"
+        recent = f"{now - 60} {encoded}\n"
+        visits.write_text(expired + recent + expired, encoding="ascii")
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b"z -h\r"))
+        self.assertEqual(visits.read_text(encoding="ascii"), recent)
+        output = ANSI.sub(b"", self.send(b"z\r"))
+        self.assertIn(b"1  (1 visita)  " + os.fsencode(target), output)
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b"z 1\r"))
+        self.assertEqual(len(visits.read_text(encoding="ascii").splitlines()), 2)
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b"z trgt\r"))
+        self.assertEqual(len(visits.read_text(encoding="ascii").splitlines()), 3)
+        self.assertIn(b"\x1b]133;D;1\x07", self.send(b"z not-found\r"))
+        self.assertEqual(len(visits.read_text(encoding="ascii").splitlines()), 3)
+        output = ANSI.sub(b"", self.send(b"z -l\r"))
+        self.assertIn(b"1  (3 visitas)  " + os.fsencode(target), output)
+        visits.write_text(expired, encoding="ascii")
+        self.assertIn(b"\x1b]133;D;1\x07", self.send(b"z 1\r"))
+        self.assertEqual(visits.read_text(encoding="ascii"), "")
+
+    def test_z_concurrent_cleanup_and_jumps(self):
+        target = self.directory / "target"
+        target.mkdir()
+        visits = self.directory / ".local/state/nieves-terminal/directories"
+        visits.parent.mkdir(parents=True)
+        now = int(time.time())
+        encoded = base64.b64encode(os.fsencode(target)).decode()
+        visits.write_text(f"{now - 86401} {encoded}\n{now} {encoded}\n", encoding="ascii")
+        environment = os.environ.copy()
+        for name in ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "NIEVES_PROFILE"):
+            environment.pop(name, None)
+        environment.update(HOME=str(self.directory), PATH=str(self.bin_directory))
+        processes = [subprocess.Popen([str(ROOT / "build/nieves-shell")], cwd=self.directory,
+                                      env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE) for _ in range(4)]
+        with visits.open("r+") as locked:
+            fcntl.flock(locked, fcntl.LOCK_EX)
+            for process in processes:
+                process.stdin.write(b"z -- target\n" * 20)
+                process.stdin.close()
+                process.stdin = None
+            fcntl.flock(locked, fcntl.LOCK_UN)
+        for process in processes:
+            stdout, stderr = process.communicate(timeout=15)
+            self.assertEqual(process.returncode, 0, (stdout, stderr))
+        records = visits.read_text(encoding="ascii").splitlines()
+        self.assertEqual(len(records), 81)
+        self.assertTrue(all(record.split(" ", 1)[1] == encoded for record in records))
+        self.assertTrue(all(int(record.split(" ", 1)[0]) >= now - 60 for record in records))
+
+    def test_indicator_color_warning(self):
+        (self.directory / "theme.conf").write_text(
+            "tab_indicator_color=#ff0001\nstatus_error_color=red\n", encoding="utf-8"
+        )
+        environment = os.environ.copy()
+        environment.pop("NIEVES_PROFILE", None)
+        environment.update(HOME=str(self.directory), PATH=str(self.bin_directory))
+        result = subprocess.run([str(ROOT / "build/nieves-shell")], cwd=self.directory,
+                                env=environment, input=b"", capture_output=True, check=True)
+        self.assertIn(b"tab_indicator_color es similar a status_error_color", result.stderr)
+
+    def test_nt_runs_external_launcher(self):
+        (self.bin_directory / "nt").symlink_to("/usr/bin/true")
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b"nt\r"))
+        self.assertIn(b"\x1b]133;D;1\x07", self.send(b"nt --reload\r"))
+
+    def test_fnote_capture_from_shell(self):
+        config = self.directory / ".config/nieves-terminal/nieves.conf"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(f"fnote_dir = {self.directory}\n", encoding="utf-8")
+        output = self.send(b'fnote --capture --command "printf capture-pty; exit 7"\r')
+        self.assertIn(b"\x1b]133;D;7\x07", output)
+        note_directory = self.directory / (self.directory.name + "-fnote")
+        notes = list(note_directory.glob("*.md"))
+        self.assertEqual(len(notes), 1)
+        contents = notes[0].read_text(encoding="utf-8")
+        self.assertIn(f"Proyecto: {self.directory.name}\n", contents)
+        self.assertIn("Fecha: ", contents)
+        self.assertIn("capture-pty", contents)
+        output = ANSI.sub(b"", self.send(b"fnote -f capture-pty\r"))
+        self.assertIn(b"1:4: capture-pty", output)
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b'fnote -c "notas rapidas"\r'))
+        self.assertTrue((note_directory / "notas rapidas.md").is_file())
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b'fnote -c node -e "printf named-capture"\r'))
+        self.assertIn("named-capture", (note_directory / "node.md").read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(shutil.which("pdftoppm"), "Poppler no está instalado")
+    def test_preview_renders_pdf(self):
+        (self.bin_directory / "pdftoppm").symlink_to(shutil.which("pdftoppm"))
+        objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 50 50] /Contents 4 0 R >>",
+            b"<< /Length 0 >>\nstream\n\nendstream",
+        ]
+        pdf = bytearray(b"%PDF-1.4\n")
+        offsets = [0]
+        for index, content in enumerate(objects, 1):
+            offsets.append(len(pdf))
+            pdf.extend(f"{index} 0 obj\n".encode() + content + b"\nendobj\n")
+        xref = len(pdf)
+        pdf.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode())
+        for offset in offsets[1:]:
+            pdf.extend(f"{offset:010d} 00000 n \n".encode())
+        pdf.extend(f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+        (self.directory / "page.pdf").write_bytes(pdf)
+        output = self.send(b"preview -- ~/page.pdf\r")
+        self.assertIn(b"\x1b]133;D;0\x07", output)
+        self.assertIn("▀".encode(), output)
+        (self.bin_directory / "pdftoppm").unlink()
+        output = self.send(b"preview page.pdf\r")
+        self.assertIn(b"\x1b]133;D;1\x07", output)
+        self.assertIn(b"no se pudo convertir el PDF", output)
 
     @unittest.skipUnless(shutil.which("git"), "git no está instalado")
     def test_prompt_shows_current_git_branch_in_subdirectories(self):
@@ -275,7 +490,7 @@ class CompletionTests(unittest.TestCase):
         try:
             read_until(b"\x1b[?2004h")
             os.write(master, b"/bin/sh -c 'printf READY; exec /bin/sleep 10'\r")
-            read_until(b"\x1b[?2004lREADY")
+            read_until(b"\x1b]133;C\x07READY")
             os.write(master, b"\x03")
             output = read_until(b"\x1b[?2004h")
             output += self.read_pty_prompt(master)
@@ -314,6 +529,27 @@ class CompletionTests(unittest.TestCase):
         commit = run_git("rev-parse", "HEAD").stdout.strip()[:7]
         output = ANSI.sub(b"", self.send(b"cd photos\r"))
         self.assertIn(b" (" + commit + b") ", output)
+
+    def test_control_arrows_move_between_words(self):
+        self.send(b"/bin/echo uno   dos tres")
+        self.send(b"\x1b[1;5DX\x1b[1;5D\x1b[1;5DY\x1b[1;5CZ")
+        output = ANSI.sub(b"", self.send(b"\r"))
+        self.assertIn(b"\x1b[?2004luno YdosZ Xtres\r\n", output)
+        self.assertNotIn(b"5D", output)
+        self.assertNotIn(b"5C", output)
+
+    def test_control_arrows_handle_boundaries_and_utf8(self):
+        for left, right in ((b"\x1b[1;5D", b"\x1b[1;5C"), (b"\x1b[5D", b"\x1b[5C")):
+            with self.subTest(left=left, right=right):
+                self.send("/bin/echo   café   dos".encode("utf-8"))
+                self.send(b"\x1b[1~" + left + right + right + b"!" + right + b"?" + right)
+                output = ANSI.sub(b"", self.send(b"\r"))
+                self.assertIn(b"\x1b[?2004lcaf\xc3\xa9! dos?\r\n", output)
+
+    def test_modified_arrow_sequences_do_not_insert_text(self):
+        self.send(b"/bin/echo ok")
+        output = ANSI.sub(b"", self.send(b"\x1b[1;2D\r"))
+        self.assertIn(b"\x1b[?2004lok\r\n", output)
 
     def test_control_delete_removes_next_word_and_preserves_suffix(self):
         self.send(b"/bin/echo uno   dos tres")

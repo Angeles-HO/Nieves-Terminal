@@ -18,6 +18,7 @@ void registry_print_help(void);
 size_t registry_completion_count(void);
 const char *registry_completion_name(size_t index);
 int icat_run(int argc, char **argv, const Theme *theme);
+int preview_run(int argc, char **argv, const Theme *theme);
 int alias_run(int argc, char **argv, const Theme *theme);
 int mon_run(int argc, char **argv, const Theme *theme);
 int killport_run(int argc, char **argv, const Theme *theme);

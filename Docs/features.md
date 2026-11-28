@@ -78,7 +78,11 @@ El prompt muestra `usuario@equipo:directorio$` (o `#` como root), y abrevia el d
 
 Con un grupo, la barra de pestañas aparece cuando hay dos o más pestañas. Con una sola, puedes abrir otra con `Ctrl+Shift+T` o el menú contextual; `Ctrl+Shift+N` abre una ventana nueva. Cuando la barra está visible, sus botones también permiten abrir pestañas y ventanas. Cada pestaña tiene su propia shell, directorio, búsqueda e imágenes. La nueva sesión intenta partir del directorio de la shell activa; si no está disponible, utiliza el directorio de inicio de la aplicación. Las pestañas nuevas se seleccionan al abrirse y pueden reordenarse arrastrándolas. Al cerrar una pestaña se pide confirmación si hay un comando activo o no se puede comprobar su estado; en el prompt inactivo se cierra directamente. Al cerrar la ventana se aplica la misma comprobación a todas sus pestañas. Al salir de una shell solo se cierra su pestaña, o la ventana si era la última.
 
-Con al menos dos pestañas, `Ctrl+Shift+E` mueve la pestaña activa a otro grupo y crea una división si es necesario. También puedes arrastrar una pestaña a la mitad derecha de la terminal o usar su menú contextual. Se admiten hasta dos grupos, con ambas barras visibles; al vaciar uno, la ventana vuelve a un solo grupo. La shell y sus procesos continúan al mover una pestaña. `Ctrl+Shift+←` y `Ctrl+Shift+→` cambian el foco entre grupos; la pestaña activa del grupo sin foco aparece atenuada.
+Con al menos dos pestañas, `Ctrl+Shift+E` mueve la pestaña activa a otro grupo y crea una división si es necesario. Con más de dos grupos, recorre los grupos según sus casillas, de arriba abajo y de izquierda a derecha. Se admiten hasta cuatro grupos en una cuadrícula de dos filas y dos columnas; al vaciar un grupo, su hermano ocupa el espacio liberado. La shell y sus procesos continúan al mover una pestaña. La pestaña activa del grupo sin foco aparece atenuada.
+
+Al arrastrar una pestaña sobre un grupo, las zonas disponibles permiten agregarla en el centro o dividir el grupo hacia uno de sus bordes. Las divisiones respetan el límite de dos filas y dos columnas y no permiten dividir un grupo con su propia última pestaña. El menú contextual **Diseño** ofrece ocho disposiciones; requiere al menos una pestaña por grupo y conserva las pestañas al cambiar de disposición. Los divisores se arrastran con el ratón y un doble clic los centra; sus proporciones se mantienen al redimensionar la ventana.
+
+`pane_min_cols` y `pane_min_rows` configuran en `theme.conf` o en un perfil el tamaño mínimo de cada grupo, en columnas y filas equivalentes; sus valores predeterminados son 20 y 5. El mínimo depende de la fuente y el zoom e incluye la barra de pestañas. Las divisiones o diseños que no caben muestran un aviso y no se aplican.
 
 Dentro de un repositorio Git, el prompt muestra la rama actual entre el directorio y el símbolo, por ejemplo `usuario@equipo:~/proyecto (main) $`. También funciona en subdirectorios, worktrees y submódulos. Con HEAD separado, incluso durante un rebase, muestra los primeros siete caracteres del commit. Si Git no está disponible o no hay repositorio, no se muestra ninguna rama.
 
@@ -90,36 +94,46 @@ El prompt muestra los fallos, por ejemplo `[✗ 1]`, y añade la duración cuand
 
 `status_show` activa o desactiva el bloque (predeterminado: `true`); `status_ok_color` y `status_error_color` aceptan nombres o `#RRGGBB` (por defecto `green` y `red`). `status_min_duration` establece el umbral en segundos, admite decimales entre 0 y 1000000000 y vale `1` por defecto. Con `0` se muestra también la duración de los comandos rápidos.
 
+Las pestañas muestran actividad y resultados pendientes mediante un indicador a la izquierda del título. `tab_indicators=false` lo oculta y `tab_indicator_animate=false` desactiva su animación. `tab_indicator_color` configura el color de actividad; si se omite, usa `normal_text_color`. Los resultados usan `status_ok_color` y `status_error_color`. Al volver a una pestaña con la ventana enfocada se limpian sus resultados y salida pendientes. La detección de actividad durante un redimensionado todavía tiene limitaciones.
+
+La shell interactiva emite marcas OSC 133 y comunica el inicio y fin de sus propios comandos a la ventana. Las sesiones que no usan esta shell no registran comandos de esa forma, aunque pueden indicar salida nueva. Con al menos dos grupos, el menú contextual permite repetir el último comando terminado en una pestaña nueva del otro grupo, usando el directorio desde el que se ejecutó. No modifica la entrada de las terminales ya abiertas.
+
+Las notificaciones y las acciones para enviar o buscar la salida de un bloque todavía no están implementadas: VTE no expone una detección fiable de pantalla alternativa y los límites de salida no están sincronizados con los eventos de la shell.
+
+Para un comando nuevo, `fnote -e "comando"` muestra su salida y la guarda en una nota del directorio actual; `-c "nombre"` permite darle nombre y `--open` abre la nota al terminar. No captura retroactivamente la salida de comandos anteriores. Consulta [Comandos](commands.md#fnote) para el límite de tamaño y los detalles de captura.
+
 En modo interactivo, el historial conserva los últimos 100 comandos en `~/.nieves_history`. Desde dos caracteres, sugiere el comando coincidente más reciente; el color y peso se configuran con `autocomplete_color` y `autocomplete_font_weight`. `Tab` completa alias de Nieves, comandos internos, ejecutables del `PATH` o rutas, escapando espacios y caracteres especiales según las comillas. Los alias recién creados o eliminados se reflejan inmediatamente. No se completan nombres con caracteres de control ni se interpretan expansiones de la shell durante la búsqueda.
 
 ### Atajos
 
-| Tecla                           | Acción                                                                                             |
-| ------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `↑` / `↓`                       | Recorrer el historial de comandos.                                                                 |
-| `←` / `→`                       | Mover el cursor; `→` al final acepta la sugerencia del historial.                                  |
-| `Home` / `Ctrl+A`               | Ir al inicio de la línea.                                                                          |
-| `End` / `Ctrl+E`                | Ir al final de la línea.                                                                           |
-| `Backspace` / `Delete`          | Borrar el carácter anterior / el carácter bajo el cursor.                                          |
-| `Ctrl+U`                        | Borrar la línea.                                                                                   |
-| `Ctrl+Retroceso`                | Borrar la palabra anterior.                                                                        |
-| `Ctrl+Delete`                   | Borrar los espacios y la palabra siguientes.                                                       |
-| `Tab`                           | Completar; dos pulsaciones consecutivas muestran candidatos cuando no hay más prefijo común.       |
-| `Ctrl+C`                        | Cancelar la línea o interrumpir el comando; en la ventana gráfica copia si hay texto seleccionado. |
-| `Ctrl+D`                        | Cerrar la shell si la línea está vacía; en otro caso, borrar el carácter bajo el cursor.           |
-| `Ctrl+L`                        | Limpiar la pantalla y volver a mostrar la línea actual.                                            |
-| `Ctrl+Shift+C`                  | Copiar el texto seleccionado en la ventana gráfica.                                                |
-| `Ctrl+Shift+V`                  | Pegar desde el portapapeles en la ventana gráfica.                                                 |
-| `Ctrl++` / `Ctrl+-`             | Aumentar / reducir el tamaño de fuente de la pestaña actual.                                       |
-| `Ctrl+Shift+F`                  | Abrir la búsqueda en la ventana gráfica.                                                           |
-| `Ctrl+Shift+T`                  | Abrir una pestaña nueva.                                                                           |
-| `Ctrl+Shift+N`                  | Abrir una ventana nueva.                                                                           |
-| `Ctrl+Shift+E`                  | Mover la pestaña activa al otro grupo o crear una división.                                        |
-| `Ctrl+Shift+←` / `Ctrl+Shift+→` | Cambiar el foco entre los grupos izquierdo y derecho.                                              |
-| `Ctrl+W` / `Ctrl+Shift+W`       | Cerrar la pestaña; pedir confirmación si hay actividad o no se puede comprobar su estado.          |
-| `Ctrl+RePág` / `Ctrl+AvPág`     | Cambiar a la pestaña anterior / siguiente del grupo activo.                                        |
-| `Enter` / `Shift+Enter`         | En la búsqueda, ir a la coincidencia siguiente / anterior.                                         |
-| `Esc`                           | Cerrar la barra de búsqueda.                                                                       |
+| Tecla                       | Acción                                                                                             |
+| --------------------------- | -------------------------------------------------------------------------------------------------- |
+| `↑` / `↓`                   | Recorrer el historial de comandos.                                                                 |
+| `←` / `→`                   | Mover el cursor; `→` al final acepta la sugerencia del historial.                                  |
+| `Ctrl+←` / `Ctrl+→`         | Mover el cursor entre palabras separadas por espacios.                                             |
+| `Home` / `Ctrl+A`           | Ir al inicio de la línea.                                                                          |
+| `End` / `Ctrl+E`            | Ir al final de la línea.                                                                           |
+| `Backspace` / `Delete`      | Borrar el carácter anterior / el carácter bajo el cursor.                                          |
+| `Ctrl+U`                    | Borrar la línea.                                                                                   |
+| `Ctrl+Retroceso`            | Borrar la palabra anterior.                                                                        |
+| `Ctrl+Delete`               | Borrar los espacios y la palabra siguientes.                                                       |
+| `Tab`                       | Completar; dos pulsaciones consecutivas muestran candidatos cuando no hay más prefijo común.       |
+| `Ctrl+C`                    | Cancelar la línea o interrumpir el comando; en la ventana gráfica copia si hay texto seleccionado. |
+| `Ctrl+D`                    | Cerrar la shell si la línea está vacía; en otro caso, borrar el carácter bajo el cursor.           |
+| `Ctrl+L`                    | Limpiar la pantalla y volver a mostrar la línea actual.                                            |
+| `Ctrl+Shift+C`              | Copiar el texto seleccionado en la ventana gráfica.                                                |
+| `Ctrl+Shift+V`              | Pegar desde el portapapeles en la ventana gráfica.                                                 |
+| `Ctrl++` / `Ctrl+-`         | Aumentar / reducir el tamaño de fuente de la pestaña actual.                                       |
+| `Ctrl+Shift+F`              | Abrir la búsqueda en la ventana gráfica.                                                           |
+| `Ctrl+Shift+T`              | Abrir una pestaña nueva.                                                                           |
+| `Ctrl+Shift+N`              | Abrir una ventana nueva.                                                                           |
+| `Ctrl+Shift+E`              | Mover la pestaña al grupo siguiente o crear una división.                                          |
+| `Ctrl+Shift+←↑→↓`           | Cambiar el foco al grupo vecino en la dirección indicada.                                          |
+| `Ctrl+Shift+Alt+←↑→↓`       | Mover la pestaña al grupo vecino o crear una división en esa dirección.                            |
+| `Ctrl+W` / `Ctrl+Shift+W`   | Cerrar la pestaña; pedir confirmación si hay actividad o no se puede comprobar su estado.          |
+| `Ctrl+RePág` / `Ctrl+AvPág` | Cambiar a la pestaña anterior / siguiente del grupo activo.                                        |
+| `Enter` / `Shift+Enter`     | En la búsqueda, ir a la coincidencia siguiente / anterior.                                         |
+| `Esc`                       | Cerrar la barra de búsqueda.                                                                       |
 
 `Ctrl+Retroceso` depende de los códigos enviados por la terminal y puede coincidir con `Ctrl+H`. En otras terminales, `Ctrl+W` sigue borrando la palabra anterior; en la ventana gráfica cierra la pestaña, incluso dentro de aplicaciones interactivas.
 

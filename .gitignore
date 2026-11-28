@@ -1,4 +1,5 @@
 *
+!dev.nieves.terminal.desktop
 !Docs/
 !Docs/commands.md
 !Docs/req-reference.md
@@ -16,6 +17,8 @@
 !modules/wallpaper/wallpaper.c
 !modules/fnote/
 !modules/fnote/fnote.c
+!modules/icat/
+!modules/icat/preview.c
 !modules/req/
 !modules/req/req.c
 !modules/req/rest.lang
@@ -29,12 +32,22 @@
 !modules/req/core/history.c
 !include/
 !include/fnote.h
+!include/shell/
+!include/shell/visits.h
 !src/
 !src/fnote.c
+!src/shell/
+!src/shell/visits.c
 !tests/
 !tests/test_mon.c
+!tests/test_prompt.c
 !tests/test_fnote.c
 !tests/test_fnote_gui.c
 !tests/test_req.c
 !tests/test_todo.c
 !tests/test_ts.c
+
+nieves-terminal/tests/*
+tests/__pycache__/test_completion.cpython-312.pyc
+__pycache__/
+*.pyc

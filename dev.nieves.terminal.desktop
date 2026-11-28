@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Nieves Terminal
+Exec=nt
+Icon=nieves-terminal
+Terminal=false
+Categories=System;TerminalEmulator;

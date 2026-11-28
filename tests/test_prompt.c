@@ -1,0 +1,207 @@
+#include "shell/prompt.h"
+
+#include <gio/gio.h>
+#include <glib/gstdio.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int check_prompt(Theme *theme, int status, double seconds, const char *expected)
+{
+    FILE *capture = tmpfile();
+    int saved_stdout = dup(STDOUT_FILENO);
+    char output[4096];
+    size_t length;
+    int matches;
+
+    if (capture == NULL || saved_stdout < 0 || dup2(fileno(capture), STDOUT_FILENO) < 0) return 0;
+    shell_prompt_set_result(status, 0, seconds);
+    shell_prompt_print(theme);
+    dup2(saved_stdout, STDOUT_FILENO);
+    close(saved_stdout);
+    rewind(capture);
+    length = fread(output, 1, sizeof(output) - 1, capture);
+    output[length] = '\0';
+    fclose(capture);
+    matches = expected == NULL ? strstr(output, "[✓") == NULL && strstr(output, "[✗") == NULL
+                               : strstr(output, expected) != NULL;
+    if (!matches) fprintf(stderr, "Prompt inesperado: %s\n", output);
+    return matches;
+}
+
+static int check_shell_status(const char *input, int expected)
+{
+    GSubprocessLauncher *launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDIN_PIPE |
+                                                              G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+                                                              G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+    GError *error = NULL;
+    GSubprocess *process;
+    int matches;
+
+    g_subprocess_launcher_setenv(launcher, "HOME", "/nonexistent-nieves-test-home", TRUE);
+    g_subprocess_launcher_unsetenv(launcher, "NIEVES_PROFILE");
+    g_subprocess_launcher_unsetenv(launcher, "NIEVES_IMAGE_SOCKET");
+    process = g_subprocess_launcher_spawn(launcher, &error, "./build/nieves-shell", NULL);
+    g_object_unref(launcher);
+    if (process == NULL) {
+        fprintf(stderr, "No se pudo iniciar la shell: %s\n", error->message);
+        g_error_free(error);
+        return 0;
+    }
+    matches = g_subprocess_communicate_utf8(process, input, NULL, NULL, NULL, &error) &&
+              g_subprocess_get_if_exited(process) && g_subprocess_get_exit_status(process) == expected;
+    if (!matches) fprintf(stderr, "Estado inesperado para: %s%s\n", input, error != NULL ? error->message : "");
+    g_clear_error(&error);
+    g_object_unref(process);
+    return matches;
+}
+
+static int run_alias_editor_test(const char *directory, const char *editor, const char *shell,
+                                 const char *mode, const char *input, int expected)
+{
+    GSubprocessLauncher *launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDIN_PIPE |
+                                                              G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+                                                              G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+    GError *error = NULL;
+    GSubprocess *process;
+    int matches;
+    g_subprocess_launcher_setenv(launcher, "XDG_CONFIG_HOME", directory, TRUE);
+    g_subprocess_launcher_setenv(launcher, "EDITOR", editor, TRUE);
+    g_subprocess_launcher_setenv(launcher, "NIEVES_TEST_EDITOR_MODE", mode, TRUE);
+    g_subprocess_launcher_setenv(launcher, "NIEVES_TEST_SHELL", shell, TRUE);
+    g_subprocess_launcher_unsetenv(launcher, "NIEVES_PROFILE");
+    process = g_subprocess_launcher_spawn(launcher, &error, shell, NULL);
+    g_object_unref(launcher);
+    if (process == NULL) { g_clear_error(&error); return 0; }
+    matches = g_subprocess_communicate_utf8(process, input, NULL, NULL, NULL, &error) &&
+              g_subprocess_get_if_exited(process) && g_subprocess_get_exit_status(process) == expected;
+    g_clear_error(&error);
+    g_object_unref(process);
+    return matches;
+}
+
+static int check_alias_editor(void)
+{
+    const char script[] = "#!/bin/sh\ncase \"$NIEVES_TEST_EDITOR_MODE\" in\n"
+        "ok) printf '%s\\n' 'echo editado' > \"$1\";;\n"
+        "empty) : > \"$1\";;\n"
+        "fail) exit 7;;\n"
+        "conflict) printf '%s\\n' 'alias -ev demo concurrente' | \"$NIEVES_TEST_SHELL\" >/dev/null; printf '%s\\n' editado > \"$1\";;\n"
+        "esac\n";
+    char *directory = g_dir_make_tmp("nieves-alias-test-XXXXXX", NULL);
+    char *editor, *shell, *cwd, *config, *path, *lock, *value = NULL, *description = NULL;
+    GKeyFile *aliases = g_key_file_new();
+    int success = 0;
+    if (directory == NULL) { g_key_file_unref(aliases); return 0; }
+    editor = g_build_filename(directory, "editor", NULL);
+    cwd = g_get_current_dir();
+    shell = g_build_filename(cwd, "build", "nieves-shell", NULL);
+    g_free(cwd);
+    config = g_build_filename(directory, "nieves-terminal", NULL);
+    path = g_build_filename(config, "aliases.conf", NULL);
+    lock = g_build_filename(config, ".aliases.lock", NULL);
+    if (!g_file_set_contents(editor, script, -1, NULL) || chmod(editor, 0700) != 0 ||
+        !run_alias_editor_test(directory, editor, shell, "ok", "alias -c demo original descripcion\nalias -e demo\n", 0) ||
+        !run_alias_editor_test(directory, editor, shell, "empty", "alias -e demo\n", 1) ||
+        !run_alias_editor_test(directory, editor, shell, "fail", "alias -e demo\n", 1) ||
+        !g_key_file_load_from_file(aliases, path, G_KEY_FILE_NONE, NULL)) goto done;
+    value = g_key_file_get_string(aliases, "demo", "command", NULL);
+    description = g_key_file_get_string(aliases, "demo", "description", NULL);
+    if (g_strcmp0(value, "echo editado") != 0 || g_strcmp0(description, "descripcion") != 0 ||
+        !run_alias_editor_test(directory, editor, shell, "conflict", "alias -e demo\n", 1) ||
+        !g_key_file_load_from_file(aliases, path, G_KEY_FILE_NONE, NULL)) goto done;
+    g_free(value);
+    value = g_key_file_get_string(aliases, "demo", "command", NULL);
+    success = g_strcmp0(value, "concurrente") == 0;
+done:
+    if (!success) fprintf(stderr, "Falló la prueba de edición de alias\n");
+    g_key_file_unref(aliases);
+    g_remove(lock);
+    g_remove(path);
+    g_rmdir(config);
+    g_remove(editor);
+    g_rmdir(directory);
+    g_free(value);
+    g_free(description);
+    g_free(lock);
+    g_free(path);
+    g_free(config);
+    g_free(shell);
+    g_free(editor);
+    g_free(directory);
+    return success;
+}
+
+static int check_wallpaper_profile(void)
+{
+    char *directory = g_dir_make_tmp("nieves-wallpaper-profile-XXXXXX", NULL);
+    char *previous_config = g_strdup(g_getenv("XDG_CONFIG_HOME"));
+    char *previous_profile = g_strdup(g_getenv("NIEVES_PROFILE"));
+    char *parent, *profiles, *path;
+    Theme original, loaded;
+    int success;
+    if (directory == NULL) return 0;
+    g_setenv("XDG_CONFIG_HOME", directory, TRUE);
+    g_unsetenv("NIEVES_PROFILE");
+    theme_load(&original, "/nonexistent-nieves-test-theme");
+    success = original.wallpaper_path[0] == '\0' && strcmp(original.wallpaper_mode, "fill") == 0 &&
+              original.wallpaper_dim == 30 && strcmp(original.wallpaper_animate, "focus") == 0 &&
+              original.wallpaper_pause_on_battery == 1 && original.pane_min_cols == 20 && original.pane_min_rows == 5;
+    g_strlcpy(original.wallpaper_path, "/tmp/image.png", sizeof(original.wallpaper_path));
+    g_strlcpy(original.wallpaper_mode, "tile", sizeof(original.wallpaper_mode));
+    g_strlcpy(original.wallpaper_animate, "never", sizeof(original.wallpaper_animate));
+    original.wallpaper_dim = 42;
+    original.wallpaper_pause_on_battery = 0;
+    original.pane_min_cols = 37;
+    original.pane_min_rows = 9;
+    g_strlcpy(original.tab_indicator_color, "#123456", sizeof(original.tab_indicator_color));
+    original.tab_indicators = 0;
+    original.tab_indicator_animate = 0;
+    original.notify_min_duration = 23.5;
+    original.notify_unfocused = 0;
+    success = success && theme_save_profile(&original, "wallpaper-test");
+    g_setenv("NIEVES_PROFILE", "wallpaper-test", TRUE);
+    theme_load(&loaded, "/nonexistent-nieves-test-theme");
+    success = success && strcmp(loaded.wallpaper_path, original.wallpaper_path) == 0 &&
+              strcmp(loaded.wallpaper_mode, "tile") == 0 && loaded.wallpaper_dim == 42 &&
+              strcmp(loaded.wallpaper_animate, "never") == 0 && loaded.wallpaper_pause_on_battery == 0 &&
+              loaded.pane_min_cols == 37 && loaded.pane_min_rows == 9 &&
+              strcmp(loaded.tab_indicator_color, "#123456") == 0 && !loaded.tab_indicators &&
+              !loaded.tab_indicator_animate && loaded.notify_min_duration == 23.5 && !loaded.notify_unfocused;
+    if (previous_config != NULL) g_setenv("XDG_CONFIG_HOME", previous_config, TRUE); else g_unsetenv("XDG_CONFIG_HOME");
+    if (previous_profile != NULL) g_setenv("NIEVES_PROFILE", previous_profile, TRUE); else g_unsetenv("NIEVES_PROFILE");
+    parent = g_build_filename(directory, "nieves-terminal", NULL);
+    profiles = g_build_filename(parent, "profiles", NULL);
+    path = g_build_filename(profiles, "wallpaper-test.conf", NULL);
+    g_remove(path); g_rmdir(profiles); g_rmdir(parent); g_rmdir(directory);
+    g_free(path); g_free(profiles); g_free(parent); g_free(directory);
+    g_free(previous_config); g_free(previous_profile);
+    if (!success) fputs("Falló el perfil de fondo\n", stderr);
+    return success;
+}
+
+int main(void)
+{
+    Theme theme;
+
+    theme_load(&theme, "/nonexistent-nieves-test-theme");
+    return !(check_prompt(&theme, 0, 0.2, NULL) &&
+             check_prompt(&theme, 0, 2.4, "[✓ 2.4s]") &&
+             check_prompt(&theme, 1, 0.3, "[✗ 1]") &&
+             check_prompt(&theme, 1, 754.2, "[✗ 1 · 12m 34s]") &&
+             check_prompt(&theme, 0, 3720, "[✓ 1h 02m]") &&
+             check_alias_editor() && check_wallpaper_profile() &&
+             check_shell_status("", 0) &&
+             check_shell_status("false\n", 1) &&
+             check_shell_status("true\nfalse\n\nexit\n", 1) &&
+             check_shell_status("false\ntrue\n", 0) &&
+             check_shell_status("sh -c 'exit 42'\n", 42) &&
+             check_shell_status("kill -TERM $$\n", 143) &&
+             check_shell_status("reload extra\n", 2) &&
+             check_shell_status("nt --reload\n", 1) &&
+             check_shell_status("killport 0\n", 2) &&
+             check_shell_status("killport 8080\n", 1) &&
+             check_shell_status("cd /nonexistent-nieves-test-directory\n", 1));
+}

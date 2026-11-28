@@ -10,10 +10,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #define VERSION "0.1.0"
 #define INPUT_BUFFER_SIZE 4096
+
+static void send_command_event(const char *event)
+{
+    const char *path = getenv("NIEVES_IMAGE_SOCKET");
+    struct sockaddr_un address = {0};
+    int descriptor;
+    if (path == NULL || *path == '\0' || strlen(path) >= sizeof(address.sun_path)) return;
+    descriptor = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (descriptor < 0) return;
+    address.sun_family = AF_UNIX;
+    snprintf(address.sun_path, sizeof(address.sun_path), "%s", path);
+    sendto(descriptor, event, strlen(event), MSG_DONTWAIT, (struct sockaddr *)&address, sizeof(address));
+    close(descriptor);
+}
 
 static int print_help(const char *program_name)
 {
@@ -78,6 +94,11 @@ int main(int argc, char **argv)
         int term_signal;
         if (interactive) {
             char input[INPUT_BUFFER_SIZE];
+            int has_command;
+            if (isatty(STDOUT_FILENO)) {
+                fputs("\033]133;A\007", stdout);
+                fflush(stdout);
+            }
             int input_status = shell_input_read_line(&theme, input, sizeof(input));
 
             if (input_status == 0) {
@@ -92,8 +113,29 @@ int main(int argc, char **argv)
             }
             shell_history_add(input);
             shell_history_save();
+            has_command = strspn(input, " \t\r\n") != strlen(input);
+            if (has_command && isatty(STDOUT_FILENO)) {
+                char *directory = getcwd(NULL, 0);
+                char *encoded = directory != NULL ? g_base64_encode((const guchar *)directory, strlen(directory)) : NULL;
+                char *event = encoded != NULL ? g_strdup_printf("COMMAND_START_DIR %s %s", encoded, input) :
+                                                g_strdup_printf("COMMAND_START %s", input);
+                send_command_event(event);
+                g_free(event);
+                g_free(encoded);
+                free(directory);
+                fputs("\033]133;C\007", stdout);
+                fflush(stdout);
+            }
             gint64 started = g_get_monotonic_time();
             running = shell_command_execute(input, &theme, &command_status, &term_signal);
+            if (has_command && command_status >= 0 && isatty(STDOUT_FILENO)) {
+                char *event = g_strdup_printf("COMMAND_END %d %" G_GINT64_FORMAT, command_status,
+                                              g_get_monotonic_time() - started);
+                send_command_event(event);
+                g_free(event);
+                printf("\033]133;D;%d\007", command_status);
+                fflush(stdout);
+            }
             shell_prompt_set_result(command_status, term_signal, (g_get_monotonic_time() - started) / 1000000.0);
         } else {
             if (getline(&pipe_line, &pipe_capacity, stdin) < 0) {

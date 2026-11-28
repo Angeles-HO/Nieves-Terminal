@@ -197,6 +197,20 @@ static void test_note_editor(void)
         g_free(rest_path);
     }
     g_assert_true(setup_image_socket(terminal));
+    test_shell_request(terminal, "fnote -c node -e 'printf captura-grafica' --open\nexit\n");
+    right = window_notebook(GTK_WINDOW(window), TRUE);
+    page = gtk_notebook_get_nth_page(right, 0);
+    session = g_object_get_data(G_OBJECT(page), "nieves-session");
+    g_assert_nonnull(session->note);
+    g_assert_nonnull(session->note->path);
+    g_assert_true(g_str_has_suffix(session->note->path, "/node.md"));
+    text = note_text(session->note);
+    g_assert_nonnull(strstr(text, "\n\ncaptura-grafica"));
+    g_free(text);
+    saved = g_strdup(session->note->path);
+    request_close_tab(session);
+    g_assert_cmpint(g_remove(saved), ==, 0);
+    g_free(saved);
     test_shell_request(terminal, "req -e\nexit\n");
     right = window_notebook(GTK_WINDOW(window), TRUE);
     page = gtk_notebook_get_nth_page(right, 0);
@@ -553,7 +567,11 @@ static void test_rest_editor(void)
         test_rest_link_position(editor->note, 0);
         gtk_text_buffer_get_start_iter(editor->note->buffer, &start);
         gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(editor->note->view), &start, 0, TRUE, 0, 0);
+        test_layout_frame();
+        test_layout_frame();
+        g_assert_false(gtk_widget_get_visible(g_ptr_array_index(editor->note->rest_links, 0)));
         gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(editor->note->view), &cursor, 0, TRUE, 0, 0.5);
+        test_layout_frame();
         test_layout_frame();
         test_rest_link_position(editor->note, 0);
         gtk_text_buffer_set_text(editor->note->buffer, source, -1);

@@ -34,6 +34,11 @@ typedef struct {
     char status_error_color[THEME_COLOR_LENGTH];
     double status_min_duration;
     int status_show;
+    char tab_indicator_color[THEME_COLOR_LENGTH];
+    int tab_indicators;
+    int tab_indicator_animate;
+    double notify_min_duration;
+    int notify_unfocused;
     char autocomplete_color[THEME_COLOR_LENGTH];
     int autocomplete_bold;
     char ls_file_color[THEME_COLOR_LENGTH];
@@ -59,6 +64,8 @@ typedef struct {
     int section_font_height;
     int window_width;
     int window_height;
+    int pane_min_cols;
+    int pane_min_rows;
     int window_opacity;
     int tab_opacity;
     int tabbar_opacity;

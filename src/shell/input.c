@@ -376,6 +376,17 @@ static int read_escape_byte(char *value)
     return read(STDIN_FILENO, value, 1) == 1;
 }
 
+static void move_word(const char *buffer, size_t length, size_t *cursor, char direction)
+{
+    if (direction == 'D') {
+        while (*cursor > 0 && isspace((unsigned char)buffer[*cursor - 1])) (*cursor)--;
+        while (*cursor > 0 && !isspace((unsigned char)buffer[*cursor - 1])) (*cursor)--;
+    } else if (direction == 'C') {
+        while (*cursor < length && isspace((unsigned char)buffer[*cursor])) (*cursor)++;
+        while (*cursor < length && !isspace((unsigned char)buffer[*cursor])) (*cursor)++;
+    }
+}
+
 static int read_bracketed_paste(char *buffer, size_t capacity,
                                 size_t *length, size_t *cursor)
 {
@@ -551,14 +562,21 @@ int shell_input_read_line(const Theme *theme, char *buffer, size_t capacity)
                 accept_history_suggestion(buffer, capacity, &length, &cursor);
             } else if (key == 'D' && cursor > 0) {
                 cursor--;
-            } else if (key == 'H' || key == '1') {
-                if (key == '1') {
-                    char terminator;
-                    if (!read_escape_byte(&terminator) || terminator != '~') {
-                        continue;
-                    }
-                }
+            } else if (key == 'H') {
                 cursor = 0;
+            } else if (key == '1' || key == '5') {
+                char next;
+                if (!read_escape_byte(&next)) continue;
+                if (key == '1' && next == '~') {
+                    cursor = 0;
+                } else if (key == '1' && next == ';') {
+                    char modifier;
+                    char direction;
+                    if (read_escape_byte(&modifier) && read_escape_byte(&direction) && modifier == '5')
+                        move_word(buffer, length, &cursor, direction);
+                } else if (key == '5') {
+                    move_word(buffer, length, &cursor, next);
+                }
             } else if (key == 'F' || key == '4') {
                 if (key == '4') {
                     char terminator;

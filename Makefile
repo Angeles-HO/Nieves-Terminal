@@ -1,24 +1,42 @@
 CC ?= cc
 CFLAGS ?= -std=c11 -Wall -Wextra -Wpedantic -Iinclude
 PKG_CONFIG ?= pkg-config
+PYTHON ?= python3
+PYTHON_TESTS ?= tests.test_completion
 BUILD_DIR := build
+PREFIX ?= /usr/local
+DESTDIR ?=
 GUI_TARGET := $(BUILD_DIR)/nieves-terminal
 SHELL_TARGET := $(BUILD_DIR)/nieves-shell
 GUI_PACKAGES := gtk4 vte-2.91-gtk4 libpcre2-8 gtksourceview-5 libsoup-3.0 json-glib-1.0
 GUI_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(GUI_PACKAGES) 2>/dev/null | sed 's/-I/-isystem /g')
-GUI_LIBS := $(shell $(PKG_CONFIG) --libs $(GUI_PACKAGES) 2>/dev/null) $(shell $(PKG_CONFIG) --libs x11 2>/dev/null)
+GUI_LIBS := $(shell $(PKG_CONFIG) --libs $(GUI_PACKAGES) 2>/dev/null) $(shell $(PKG_CONFIG) --libs x11 2>/dev/null) -lm
 REQ_CORE := modules/req/core/http.c modules/req/core/rest.c modules/req/core/history.c
 REQ_RESOURCE := $(BUILD_DIR)/req-resources.c
 GUI_SOURCES := src/gui.c src/fnote.c src/preferences.c src/submodules/init.c src/theme.c $(REQ_CORE) $(REQ_RESOURCE)
 SHELL_PACKAGES := gdk-pixbuf-2.0 gio-2.0 libsoup-3.0 json-glib-1.0
 SHELL_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(SHELL_PACKAGES) 2>/dev/null)
 SHELL_LIBS := $(shell $(PKG_CONFIG) --libs $(SHELL_PACKAGES) 2>/dev/null) -lm
-SHELL_SOURCES := src/main.c src/theme.c src/fnote.c src/shell/prompt.c src/shell/history.c src/shell/input.c src/shell/commands.c src/shell/aliases.c modules/registry.c modules/fnote/fnote.c modules/icat/icat.c modules/icat/sixel.c modules/mon/mon.c modules/ts/ts.c modules/todo/todo.c modules/wallpaper/wallpaper.c modules/req/req.c modules/req/core/http.c modules/req/core/rest.c modules/req/core/history.c
+SHELL_SOURCES := src/main.c src/theme.c src/fnote.c src/shell/prompt.c src/shell/history.c src/shell/visits.c src/shell/input.c src/shell/commands.c src/shell/aliases.c modules/registry.c modules/fnote/fnote.c modules/icat/icat.c modules/icat/preview.c modules/icat/sixel.c modules/mon/mon.c modules/ts/ts.c modules/todo/todo.c modules/wallpaper/wallpaper.c modules/req/req.c modules/req/core/http.c modules/req/core/rest.c modules/req/core/history.c
 SHELL_OBJECTS := $(SHELL_SOURCES:%.c=$(BUILD_DIR)/%.o)
 
-.PHONY: all gui shell run run-shell test-image-overlay test-prompt test-mon test-fnote test-fnote-gui test-req test-todo test-ts clean
+TEST_TARGETS := test-image-overlay test-prompt test-mon test-fnote test-fnote-gui test-req test-todo test-ts test-python
+
+.PHONY: all gui shell install run run-shell $(TEST_TARGETS) clean
+
+$(TEST_TARGETS): export PYTHONDONTWRITEBYTECODE := 1
 
 all: gui shell
+
+install: all
+	install -d "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/build" "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/include/imgs"
+	install -d "$(DESTDIR)$(PREFIX)/bin" "$(DESTDIR)$(PREFIX)/share/applications" "$(DESTDIR)$(PREFIX)/share/pixmaps"
+	install -m 755 $(GUI_TARGET) $(SHELL_TARGET) "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/build/"
+	install -m 644 theme.conf "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/theme.conf"
+	install -m 644 include/imgs/nt.png "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/include/imgs/nt.png"
+	install -m 644 include/imgs/nt.png "$(DESTDIR)$(PREFIX)/share/pixmaps/nieves-terminal.png"
+	install -m 644 dev.nieves.terminal.desktop "$(DESTDIR)$(PREFIX)/share/applications/dev.nieves.terminal.desktop"
+	ln -sfn ../lib/nieves-terminal/build/nieves-terminal "$(DESTDIR)$(PREFIX)/bin/nt"
 
 gui:
 	@if ! $(PKG_CONFIG) --exists $(GUI_PACKAGES); then \
@@ -44,7 +62,7 @@ $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(SHELL_CFLAGS) -c $< -o $@
 
-$(SHELL_OBJECTS): Makefile include/cmd.h include/theme.h include/shell/aliases.h include/shell/commands.h include/shell/history.h include/shell/input.h include/shell/prompt.h
+$(SHELL_OBJECTS): Makefile include/cmd.h include/theme.h include/shell/aliases.h include/shell/commands.h include/shell/history.h include/shell/visits.h include/shell/input.h include/shell/prompt.h
 $(BUILD_DIR)/modules/icat/icat.o $(BUILD_DIR)/modules/icat/sixel.o: modules/icat/sixel.h
 $(BUILD_DIR)/modules/mon/mon.o: modules/mon/lang/en.h
 $(BUILD_DIR)/src/fnote.o $(BUILD_DIR)/modules/fnote/fnote.o: include/fnote.h
@@ -90,6 +108,9 @@ test-todo: $(SHELL_TARGET)
 test-ts: $(SHELL_TARGET)
 	$(CC) $(CFLAGS) $(SHELL_CFLAGS) tests/test_ts.c $(SHELL_LIBS) -o $(BUILD_DIR)/test-ts
 	./$(BUILD_DIR)/test-ts
+
+test-python: $(SHELL_TARGET)
+	$(PYTHON) -m unittest $(PYTHON_TESTS)
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -31,6 +31,18 @@ Esta guía recoge los comandos propios de la shell de Nieves Terminal. Los demá
 
 Después de compilar, `reload` o `nt --reload` inicia los ejecutables actualizados y cierra la ventana anterior. Solo funciona dentro de Nieves y requiere que la ventana tenga una sola pestaña y ningún proceso activo, para evitar perder otras sesiones o trabajos. Si el arranque falla, la ventana actual permanece abierta. El contenido y el historial visible de la terminal no se conservan; el historial guardado de comandos sí.
 
+## z
+
+La shell registra los cambios de directorio interactivos exitosos hechos con `cd ruta` y los saltos exitosos con `z`, junto con la fecha. `z` o `z -l` lista el historial ordenado por frecuencia, indicando por separado el número de entrada y las visitas. `z 1h` o `z -l 1h` filtra la última hora; también admite minutos (`m`), días (`d`) o semanas (`w`), aunque solo se conservan las últimas 24 horas.
+
+`z 1` o `z -o 1` cambia al primer directorio de la última lista mostrada, incluso si era una lista filtrada, siempre que tenga alguna visita vigente. Antes de mostrar una lista, el número se aplica al historial completo. `z texto` cambia al directorio existente más frecuente que coincida de forma difusa; usa `z -- 123` para buscar texto numérico o `z -- -texto` para texto que empiece por `-`. El salto todavía usa frecuencia, no una puntuación de frecency. Consulta `z -h` o `z --help` para ver la ayuda. `z` cambia el directorio por sí mismo: no se escribe `cd z -o 1`.
+
+Las visitas se guardan en `$XDG_STATE_HOME/nieves-terminal/directories`, o en `~/.local/state/nieves-terminal/directories`, con permisos `0600`. Al ejecutar `z` se eliminan del archivo las visitas con más de 24 horas; no hay limpieza en segundo plano ni un límite de cantidad. El registro contiene rutas y fechas y puede eliminarse si no se desea conservarlo. No registra `cd` sin argumento ni `cd` no interactivos; los saltos exitosos con `z` sí se registran también en modo no interactivo.
+
+## preview
+
+`preview ARCHIVO` muestra una imagen o la primera página de un PDF. Para PDF requiere `pdftoppm` de Poppler; la página se convierte en un directorio temporal privado y se muestra mediante `icat`. Usa `preview -- ARCHIVO` para rutas que comienzan con `-`. Fuera de una terminal interactiva no se muestra la imagen.
+
 ## alias
 
 Administra alias propios de Nieves. `COMANDO` es el texto que se ejecutará al invocar el alias; `DESCRIPCIÓN` es opcional al crearlo.
@@ -90,8 +102,8 @@ Gestiona la selección de perfiles visuales desde la shell:
 | Comando             | Descripción                                                                          |
 | ------------------- | ------------------------------------------------------------------------------------ |
 | `profile -l`        | Lista `default`, los perfiles guardados y `config` cuando está disponible.           |
-| `profile -c NOMBRE` | Crea y selecciona un perfil con la configuración actual, sin sobrescribir otro.     |
-| `profile -e NOMBRE` | Edita un perfil guardado con `$VISUAL`, `$EDITOR` o `vi`.                           |
+| `profile -c NOMBRE` | Crea y selecciona un perfil con la configuración actual, sin sobrescribir otro.      |
+| `profile -e NOMBRE` | Edita un perfil guardado con `$VISUAL`, `$EDITOR` o `vi`.                            |
 | `profile NOMBRE`    | Aplica el perfil a la ventana y shell actuales y lo recuerda para próximas ventanas. |
 | `profile -p NOMBRE` | Forma compatible de `profile NOMBRE`.                                                |
 
@@ -149,7 +161,7 @@ NIEVES_MON_LANGUAGE_FILE="$PWD/modules/mon/lang/es.ini" ./build/nieves-terminal
 Notas asociadas al directorio de trabajo actual.
 
 ```text
-fnote [-l | -o N | -f TEXTO | --find TEXTO | -h]
+fnote [-l | -o N | -f TEXTO | --find TEXTO | [-c NOMBRE] [-e COMANDO] [--open] | -h]
 ```
 
 | Comando                                 | Descripción                                                       |
@@ -158,13 +170,30 @@ fnote [-l | -o N | -f TEXTO | --find TEXTO | -h]
 | `fnote -l`                              | Lista las notas guardadas del proyecto con sus números y rutas.   |
 | `fnote -o N`                            | Abre la nota guardada identificada por el número `N` de la lista. |
 | `fnote -f TEXTO` o `fnote --find TEXTO` | Busca texto literal en las notas guardadas del proyecto.          |
+| `fnote -c NOMBRE`                       | Crea una nota vacía con ese nombre.                               |
+| `fnote -e COMANDO`                      | Ejecuta el comando, muestra su salida y la guarda en una nota.    |
+| `fnote -c NOMBRE -e COMANDO`            | Captura la salida en una nota con nombre.                         |
 | `fnote -h`                              | Muestra la ayuda.                                                 |
 
 La búsqueda distingue mayúsculas y minúsculas y muestra `N:LÍNEA: fragmento` por cada línea coincidente. `N` corresponde al listado de ese momento, por lo que `fnote -o N` permite abrir la nota. `TEXTO` no puede estar vacío ni contener saltos de línea; usa comillas si contiene espacios.
 
-`N` es un número entero positivo obtenido de `fnote -l`. Las opciones no se combinan.
+`N` es un número entero positivo obtenido de `fnote -l`. Las opciones de listado, apertura y búsqueda no se combinan.
 
-Dentro de Nieves Terminal, la nota se abre en el editor gráfico. Fuera de la ventana se usa `$EDITOR` o `nano`; una nota nueva se conserva como borrador y se muestra su ruta al cerrar el editor.
+Para crear una nota con nombre o capturar un comando nuevo, entrecomilla los argumentos que contengan espacios. `--open` abre la nota ya guardada en la ventana de Nieves; fuera de ella utiliza `$EDITOR` o `nano`. Sin `--open`, la nota queda guardada sin abrirse:
+
+```sh
+fnote -c "notas rapidas"
+fnote -e "make test"
+fnote -c "node" -e "npm install" --open
+fnote --capture --command "make test"
+fnote --capture --open -- make test
+```
+
+El nombre indicado con `-c` se usa para el archivo Markdown de la nota; no puede contener barras ni caracteres de control. Si ya existe, se informa del error sin sobrescribirla ni ejecutar el comando. Sin `-c`, la captura usa un nombre automático con fecha. La captura ejecuta el texto con `/bin/sh`, muestra juntas la salida normal y los errores mientras se producen y guarda texto sin secuencias de color. La nota se asocia al directorio actual y su contenido comienza con el proyecto y la fecha, que también son buscables. Después se puede encontrar con `fnote -l` o `fnote -f TEXTO`. No recupera la salida de comandos ya terminados. La nota se limita a 10 MB: el resto se sigue mostrando, pero se recorta del archivo y se avisa. Los programas capturados no ven una terminal en su salida y pueden cambiar su formato o colores. La salida puede contener datos sensibles y se guarda en un archivo privado (`0600`).
+
+Se devuelve el código del comando; si el comando tuvo éxito pero fallan la captura, el guardado o la apertura solicitada, se devuelve un error. Con `--capture -- ...`, los argumentos posteriores a `--` se pasan como argumentos literales; para operadores de shell usa la forma entrecomillada con `-e` o `--command`.
+
+Al abrir una nota dentro de Nieves Terminal se usa el editor gráfico. Fuera de la ventana se usa `$EDITOR` o `nano`; con `fnote` sin opciones, una nota nueva se conserva como borrador y se muestra su ruta al cerrar el editor.
 
 ## req
 

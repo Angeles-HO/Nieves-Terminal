@@ -2,6 +2,7 @@
 
 #include "shell/commands.h"
 #include "shell/aliases.h"
+#include "shell/visits.h"
 
 #include "cmd.h"
 
@@ -383,6 +384,8 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_
             break;
         }
     }
+    if (strcmp(token, "nt") == 0 && g_strcmp0(g_strstrip(save_pointer), "--reload") != 0)
+        internal = 0;
     if (internal && strcmp(token, "req") == 0 && has_shell_operator(command)) {
         char *executable = g_file_read_link("/proc/self/exe", NULL);
         if (executable != NULL) {
@@ -496,14 +499,15 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_
         g_free(line);
         return 1;
     }
-    if (strcmp(arguments[0], "cd") == 0 || strcmp(arguments[0], "icat") == 0) {
+    if (strcmp(arguments[0], "cd") == 0 || strcmp(arguments[0], "icat") == 0 ||
+        strcmp(arguments[0], "preview") == 0) {
         const char *path = command;
         int path_index = 1;
 
         path += strspn(path, " \t\r\n");
         path += strcspn(path, " \t\r\n");
         path += strspn(path, " \t\r\n");
-        if (strcmp(arguments[0], "icat") == 0) {
+        if (strcmp(arguments[0], "icat") == 0 || strcmp(arguments[0], "preview") == 0) {
             while (path_index < argument_count &&
                    (strcmp(arguments[path_index], "-w") == 0 || strcmp(arguments[path_index], "--width") == 0 ||
                     strcmp(arguments[path_index], "-h") == 0 || strcmp(arguments[path_index], "--height") == 0)) {
@@ -532,6 +536,9 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_
     }
     if (strcmp(arguments[0], "cd") == 0) {
         *exit_status = change_directory(argument_count, arguments);
+        if (*exit_status == 0 && argument_count == 2 && isatty(STDIN_FILENO)) shell_visit_record();
+    } else if (strcmp(arguments[0], "z") == 0) {
+        *exit_status = shell_visit_run(argument_count, arguments);
     } else {
         const char *image_socket = getenv("NIEVES_IMAGE_SOCKET");
         int image_hidden = strcmp(arguments[0], "mon") == 0 && isatty(STDOUT_FILENO) &&

@@ -2,10 +2,15 @@
 #include "cmd.h"
 
 #include <glib/gstdio.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 int icat_run(int argc, char **argv, const Theme *theme) { (void)argc; (void)argv; (void)theme; return 0; }
+int preview_run(int argc, char **argv, const Theme *theme) { (void)argc; (void)argv; (void)theme; return 0; }
 int alias_run(int argc, char **argv, const Theme *theme) { (void)argc; (void)argv; (void)theme; return 0; }
 int killport_run(int argc, char **argv, const Theme *theme) { (void)argc; (void)argv; (void)theme; return 0; }
 int mon_run(int argc, char **argv, const Theme *theme) { (void)argc; (void)argv; (void)theme; return 0; }
@@ -241,6 +246,270 @@ static void test_command_external(void)
     g_free(root);
 }
 
+static void test_capture_command(void)
+{
+    if (g_test_subprocess()) {
+        GError *error = NULL;
+        char *root = g_dir_make_tmp("nieves-fnote-capture-XXXXXX", &error);
+        char *cwd = g_get_current_dir();
+        char *config_dir = g_build_filename(root, "nieves-terminal", NULL);
+        char *config_path = g_build_filename(config_dir, "nieves.conf", NULL);
+        char *config = g_strdup_printf("fnote_dir = %s\n", root);
+        char *note_dir = fnote_project_directory(root, cwd);
+        char *arguments[] = {"fnote", "-e", "printf '\\033[31mRED\\033[0m\\n'; printf 'error\\n' >&2; exit 7", NULL};
+        char *explicit_args[] = {"fnote", "--capture", "--command", "printf explicit", "--open", NULL};
+        char *argv_args[] = {"fnote", "--capture", "--open", "--", "printf", "%s", "argument with spaces", NULL};
+        char *invalid_args[] = {"fnote", "--capture", "--command", "", NULL};
+        GPtrArray *notes;
+        char *text;
+        g_assert_no_error(error);
+        g_assert_cmpint(g_mkdir_with_parents(config_dir, 0700), ==, 0);
+        g_assert_true(g_file_set_contents(config_path, config, -1, &error));
+        g_setenv("XDG_CONFIG_HOME", root, TRUE);
+        g_unsetenv("NIEVES_IMAGE_SOCKET");
+        g_assert_cmpint(fnote_run(3, arguments, NULL), ==, 7);
+        notes = fnote_list(root, cwd, &error);
+        g_assert_no_error(error);
+        g_assert_cmpuint(notes->len, ==, 1);
+        text = fnote_read(g_ptr_array_index(notes, 0), cwd, &error);
+        g_assert_no_error(error);
+        g_assert_nonnull(strstr(text, "RED\n"));
+        g_assert_nonnull(strstr(text, "error\n"));
+        g_assert_nonnull(strstr(text, "Proyecto: "));
+        g_assert_nonnull(strstr(text, "Fecha: "));
+        g_assert_null(strchr(text, '\033'));
+        g_free(text);
+        g_assert_cmpint(g_remove(g_ptr_array_index(notes, 0)), ==, 0);
+        g_ptr_array_unref(notes);
+        g_setenv("EDITOR", "/bin/true", TRUE);
+        g_assert_cmpint(fnote_run(5, explicit_args, NULL), ==, 0);
+        g_assert_cmpint(fnote_run(7, argv_args, NULL), ==, 0);
+        g_assert_cmpint(fnote_run(4, invalid_args, NULL), ==, 2);
+        notes = fnote_list(root, cwd, &error);
+        g_assert_no_error(error);
+        g_assert_cmpuint(notes->len, ==, 2);
+        {
+            gboolean found_explicit = FALSE, found_argv = FALSE;
+            for (guint index = 0; index < notes->len; index++) {
+                text = fnote_read(g_ptr_array_index(notes, index), cwd, &error);
+                g_assert_no_error(error);
+                if (strstr(text, "\n\nexplicit") != NULL) found_explicit = TRUE;
+                if (strstr(text, "\n\nargument with spaces") != NULL) found_argv = TRUE;
+                g_free(text);
+                g_assert_cmpint(g_remove(g_ptr_array_index(notes, index)), ==, 0);
+            }
+            g_assert_true(found_explicit);
+            g_assert_true(found_argv);
+        }
+        g_ptr_array_unref(notes);
+        g_assert_cmpint(g_rmdir(note_dir), ==, 0);
+        g_remove(config_path);
+        g_rmdir(config_dir);
+        g_rmdir(root);
+        g_free(note_dir);
+        g_free(config);
+        g_free(config_path);
+        g_free(config_dir);
+        g_free(cwd);
+        g_free(root);
+        return;
+    }
+    g_test_trap_subprocess(NULL, 0, 0);
+    g_test_trap_assert_passed();
+    g_test_trap_assert_stdout("*RED*error*");
+}
+
+static void test_named_note_and_capture(void)
+{
+    if (g_test_subprocess()) {
+        GError *error = NULL;
+        char *root = g_dir_make_tmp("nieves-fnote-named-XXXXXX", &error);
+        char *cwd = g_get_current_dir();
+        char *config_dir = g_build_filename(root, "nieves-terminal", NULL);
+        char *config_path = g_build_filename(config_dir, "nieves.conf", NULL);
+        char *config = g_strdup_printf("fnote_dir = %s\n", root);
+        char *note_dir = fnote_project_directory(root, cwd);
+        char *named = g_build_filename(note_dir, "notas rapidas.md", NULL);
+        char *capture = g_build_filename(note_dir, "node.md", NULL);
+        char *marker = g_build_filename(root, "must-not-run", NULL);
+        char *command = g_strdup_printf("touch '%s'", marker);
+        char *create_args[] = {"fnote", "-c", "notas rapidas", NULL};
+        char *capture_args[] = {"fnote", "-c", "node", "-e", "printf node-output", "--open", NULL};
+        char *collision_args[] = {"fnote", "-c", "node", "-e", command, NULL};
+        char *invalid_args[] = {"fnote", "-c", "../escape", NULL};
+        char *control_args[] = {"fnote", "-c", "invalid\nname", NULL};
+        char *empty_args[] = {"fnote", "-c", "   ", NULL};
+        char *duplicate_args[] = {"fnote", "-c", "uno", "-c", "dos", NULL};
+        char *suffix_args[] = {"fnote", "-c", "node.md", "-e", command, NULL};
+        char *text;
+        g_assert_no_error(error);
+        g_assert_cmpint(g_mkdir_with_parents(config_dir, 0700), ==, 0);
+        g_assert_true(g_file_set_contents(config_path, config, -1, &error));
+        g_setenv("XDG_CONFIG_HOME", root, TRUE);
+        g_setenv("EDITOR", "/bin/true", TRUE);
+        g_unsetenv("NIEVES_IMAGE_SOCKET");
+        g_assert_cmpint(fnote_run(3, create_args, NULL), ==, 0);
+        text = fnote_read(named, cwd, &error);
+        g_assert_no_error(error);
+        g_assert_cmpstr(text, ==, "");
+        g_free(text);
+        g_assert_cmpint(fnote_run(6, capture_args, NULL), ==, 0);
+        text = fnote_read(capture, cwd, &error);
+        g_assert_no_error(error);
+        g_assert_nonnull(strstr(text, "node-output"));
+        g_free(text);
+        g_assert_cmpint(fnote_run(5, collision_args, NULL), !=, 0);
+        g_assert_false(g_file_test(marker, G_FILE_TEST_EXISTS));
+        text = fnote_read(capture, cwd, &error);
+        g_assert_no_error(error);
+        g_assert_nonnull(strstr(text, "node-output"));
+        g_free(text);
+        g_assert_cmpint(fnote_run(3, invalid_args, NULL), ==, 2);
+        g_assert_cmpint(fnote_run(3, control_args, NULL), ==, 2);
+        g_assert_cmpint(fnote_run(3, empty_args, NULL), ==, 2);
+        g_assert_cmpint(fnote_run(5, duplicate_args, NULL), ==, 2);
+        g_assert_cmpint(fnote_run(5, suffix_args, NULL), !=, 0);
+        g_assert_false(g_file_test(marker, G_FILE_TEST_EXISTS));
+        g_remove(named);
+        g_remove(capture);
+        g_rmdir(note_dir);
+        g_remove(config_path);
+        g_rmdir(config_dir);
+        g_rmdir(root);
+        g_free(command);
+        g_free(marker);
+        g_free(capture);
+        g_free(named);
+        g_free(note_dir);
+        g_free(config);
+        g_free(config_path);
+        g_free(config_dir);
+        g_free(cwd);
+        g_free(root);
+        return;
+    }
+    g_test_trap_subprocess(NULL, 0, 0);
+    g_test_trap_assert_passed();
+}
+
+static void test_capture_limit(void)
+{
+    if (g_test_subprocess()) {
+        GError *error = NULL;
+        char *root = g_dir_make_tmp("nieves-fnote-limit-XXXXXX", &error);
+        char *cwd = g_get_current_dir();
+        char *config_dir = g_build_filename(root, "nieves-terminal", NULL);
+        char *config_path = g_build_filename(config_dir, "nieves.conf", NULL);
+        char *config = g_strdup_printf("fnote_dir = %s\n", root);
+        char *note_dir = fnote_project_directory(root, cwd);
+        char *arguments[] = {"fnote", "-e", "head -c 11000000 /dev/zero | tr '\\000' x", NULL};
+        GPtrArray *notes;
+        char *text;
+        int nullfd;
+        g_assert_no_error(error);
+        g_assert_cmpint(g_mkdir_with_parents(config_dir, 0700), ==, 0);
+        g_assert_true(g_file_set_contents(config_path, config, -1, &error));
+        g_setenv("XDG_CONFIG_HOME", root, TRUE);
+        nullfd = g_open("/dev/null", O_WRONLY, 0);
+        g_assert_cmpint(nullfd, >=, 0);
+        g_assert_cmpint(dup2(nullfd, STDOUT_FILENO), >=, 0);
+        close(nullfd);
+        g_assert_cmpint(fnote_run(3, arguments, NULL), ==, 0);
+        notes = fnote_list(root, cwd, &error);
+        g_assert_no_error(error);
+        g_assert_cmpuint(notes->len, ==, 1);
+        text = fnote_read(g_ptr_array_index(notes, 0), cwd, &error);
+        g_assert_no_error(error);
+        g_assert_cmpuint(strlen(text), <=, FNOTE_MAX_BYTES);
+        g_assert_nonnull(strstr(text, "[Salida truncada:"));
+        g_free(text);
+        g_assert_cmpint(g_remove(g_ptr_array_index(notes, 0)), ==, 0);
+        g_ptr_array_unref(notes);
+        g_rmdir(note_dir);
+        g_remove(config_path);
+        g_rmdir(config_dir);
+        g_rmdir(root);
+        g_free(note_dir);
+        g_free(config);
+        g_free(config_path);
+        g_free(config_dir);
+        g_free(cwd);
+        g_free(root);
+        return;
+    }
+    g_test_trap_subprocess(NULL, 0, 0);
+    g_test_trap_assert_passed();
+    g_test_trap_assert_stderr("*salida truncada*");
+}
+
+static void test_capture_streaming(void)
+{
+    if (g_test_subprocess()) {
+        GError *error = NULL;
+        char *root = g_dir_make_tmp("nieves-fnote-stream-XXXXXX", &error);
+        char *cwd = g_get_current_dir();
+        char *config_dir = g_build_filename(root, "nieves-terminal", NULL);
+        char *config_path = g_build_filename(config_dir, "nieves.conf", NULL);
+        char *config = g_strdup_printf("fnote_dir = %s\n", root);
+        char *note_dir = fnote_project_directory(root, cwd);
+        char *arguments[] = {"fnote", "-e", "printf READY; IFS= read -r value; printf END", NULL};
+        int input[2], output[2], status;
+        pid_t child;
+        char buffer[32] = {0};
+        struct pollfd readable;
+        GPtrArray *notes;
+        g_assert_no_error(error);
+        g_assert_cmpint(g_mkdir_with_parents(config_dir, 0700), ==, 0);
+        g_assert_true(g_file_set_contents(config_path, config, -1, &error));
+        g_setenv("XDG_CONFIG_HOME", root, TRUE);
+        g_assert_cmpint(pipe(input), ==, 0);
+        g_assert_cmpint(pipe(output), ==, 0);
+        child = fork();
+        g_assert_cmpint(child, >=, 0);
+        if (child == 0) {
+            close(input[1]);
+            close(output[0]);
+            dup2(input[0], STDIN_FILENO);
+            dup2(output[1], STDOUT_FILENO);
+            close(input[0]);
+            close(output[1]);
+            _exit(fnote_run(3, arguments, NULL));
+        }
+        close(input[0]);
+        close(output[1]);
+        readable.fd = output[0];
+        readable.events = POLLIN;
+        readable.revents = 0;
+        g_assert_cmpint(poll(&readable, 1, 5000), >, 0);
+        g_assert_cmpint(read(output[0], buffer, sizeof(buffer) - 1), ==, 5);
+        g_assert_cmpstr(buffer, ==, "READY");
+        g_assert_cmpint(write(input[1], "continue\n", 9), ==, 9);
+        close(input[1]);
+        g_assert_cmpint(waitpid(child, &status, 0), ==, child);
+        g_assert_true(WIFEXITED(status));
+        g_assert_cmpint(WEXITSTATUS(status), ==, 0);
+        close(output[0]);
+        notes = fnote_list(root, cwd, &error);
+        g_assert_no_error(error);
+        g_assert_cmpuint(notes->len, ==, 1);
+        g_assert_cmpint(g_remove(g_ptr_array_index(notes, 0)), ==, 0);
+        g_ptr_array_unref(notes);
+        g_rmdir(note_dir);
+        g_remove(config_path);
+        g_rmdir(config_dir);
+        g_rmdir(root);
+        g_free(note_dir);
+        g_free(config);
+        g_free(config_path);
+        g_free(config_dir);
+        g_free(cwd);
+        g_free(root);
+        return;
+    }
+    g_test_trap_subprocess(NULL, 10000000, 0);
+    g_test_trap_assert_passed();
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -248,5 +517,9 @@ int main(int argc, char **argv)
     g_test_add_func("/fnote/registry", test_note_registry);
     g_test_add_func("/fnote/search", test_search);
     g_test_add_func("/fnote/command-external", test_command_external);
+    g_test_add_func("/fnote/capture-command", test_capture_command);
+    g_test_add_func("/fnote/named-note-and-capture", test_named_note_and_capture);
+    g_test_add_func("/fnote/capture-limit", test_capture_limit);
+    g_test_add_func("/fnote/capture-streaming", test_capture_streaming);
     return g_test_run();
 }

@@ -70,6 +70,49 @@ static int set_color(char *destination, const char *value)
     return 0;
 }
 
+static int color_rgb(const char *color, int components[3])
+{
+    static const char *names[] = {"black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"};
+    static const int values[][3] = {
+        {0, 0, 0}, {255, 0, 0}, {0, 128, 0}, {255, 255, 0},
+        {0, 0, 255}, {255, 0, 255}, {0, 255, 255}, {255, 255, 255}
+    };
+    unsigned int red, green, blue;
+    if (strlen(color) == 7 && color[0] == '#' &&
+        sscanf(color + 1, "%2x%2x%2x", &red, &green, &blue) == 3) {
+        components[0] = (int)red;
+        components[1] = (int)green;
+        components[2] = (int)blue;
+        return 1;
+    }
+    for (size_t index = 0; index < sizeof(names) / sizeof(names[0]); index++) {
+        if (strcmp(color, names[index]) == 0) {
+            memcpy(components, values[index], sizeof(values[index]));
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void warn_similar_indicator_color(const Theme *theme)
+{
+    const char *indicator = theme->tab_indicator_color[0] != '\0' ? theme->tab_indicator_color : theme->terminal_foreground;
+    const char *results[] = {theme->status_ok_color, theme->status_error_color};
+    const char *keys[] = {"status_ok_color", "status_error_color"};
+    int activity[3], result[3];
+    if (!color_rgb(indicator, activity)) return;
+    for (size_t index = 0; index < 2; index++) {
+        int distance = 0;
+        if (!color_rgb(results[index], result)) continue;
+        for (size_t channel = 0; channel < 3; channel++) {
+            int difference = activity[channel] - result[channel];
+            distance += difference * difference;
+        }
+        if (distance <= 45 * 45)
+            fprintf(stderr, "Nieves: tab_indicator_color es similar a %s.\n", keys[index]);
+    }
+}
+
 static int set_font_weight(int *is_bold, const char *value)
 {
     if (strcmp(value, "bold") == 0) {
@@ -278,6 +321,11 @@ void theme_load(Theme *theme, const char *path)
     snprintf(theme->status_error_color, sizeof(theme->status_error_color), "%s", "red");
     theme->status_min_duration = 1.0;
     theme->status_show = 1;
+    theme->tab_indicator_color[0] = '\0';
+    theme->tab_indicators = 1;
+    theme->tab_indicator_animate = 1;
+    theme->notify_min_duration = 10.0;
+    theme->notify_unfocused = 1;
     snprintf(theme->autocomplete_color, sizeof(theme->autocomplete_color), "%s", "#888888");
     theme->autocomplete_bold = 0;
     theme->ls_file_color[0] = '\0';
@@ -303,6 +351,8 @@ void theme_load(Theme *theme, const char *path)
     theme->section_font_height = 11;
     theme->window_width = 1000;
     theme->window_height = 650;
+    theme->pane_min_cols = 20;
+    theme->pane_min_rows = 5;
     theme->window_opacity = 100;
     theme->tab_opacity = -1;
     theme->tabbar_opacity = 60;
@@ -385,14 +435,17 @@ void theme_load(Theme *theme, const char *path)
 
             valid = set_integer(&ignored, value, 5, 96);
             expected = "un entero entre 5 y 96";
-        } else if (strcmp(key, "git_show_dirty") == 0 || strcmp(key, "git_show_ahead_behind") == 0 || strcmp(key, "status_show") == 0 || strcmp(key, "req_history") == 0 || strcmp(key, "wallpaper_pause_on_battery") == 0) {
+        } else if (strcmp(key, "git_show_dirty") == 0 || strcmp(key, "git_show_ahead_behind") == 0 || strcmp(key, "status_show") == 0 || strcmp(key, "req_history") == 0 || strcmp(key, "wallpaper_pause_on_battery") == 0 || strcmp(key, "tab_indicators") == 0 || strcmp(key, "tab_indicator_animate") == 0) {
             valid = strcmp(value, "true") == 0 || strcmp(value, "false") == 0;
             expected = "true o false";
-        } else if (strcmp(key, "status_min_duration") == 0) {
+        } else if (strcmp(key, "status_min_duration") == 0 || strcmp(key, "notify_min_duration") == 0) {
             double ignored;
 
             valid = set_duration(&ignored, value);
             expected = "un número entre 0 y 1000000000";
+        } else if (strcmp(key, "notify") == 0) {
+            valid = strcmp(value, "unfocused") == 0 || strcmp(value, "never") == 0;
+            expected = "unfocused o never";
         } else if (strcmp(key, "window_opacity") == 0 || strcmp(key, "wallpaper_dim") == 0 || strcmp(key, "wallpaper_opacity") == 0 ||
                strcmp(key, "tab_opacity") == 0 || strcmp(key, "tabbar_opacity") == 0 || strcmp(key, "editor_opacity") == 0) {
             int ignored;
@@ -408,6 +461,10 @@ void theme_load(Theme *theme, const char *path)
         } else if (strcmp(key, "wallpaper_animate") == 0) {
             valid = strcmp(value, "focus") == 0 || strcmp(value, "always") == 0 || strcmp(value, "never") == 0;
             expected = "focus, always o never";
+        } else if (strcmp(key, "pane_min_cols") == 0 || strcmp(key, "pane_min_rows") == 0) {
+            int ignored;
+            valid = set_integer(&ignored, value, 1, 1000);
+            expected = "un entero entre 1 y 1000";
         } else if (strcmp(key, "window_width") == 0 || strcmp(key, "window_height") == 0) {
             int ignored;
 
@@ -459,6 +516,16 @@ void theme_load(Theme *theme, const char *path)
             theme->req_history = strcmp(value, "true") == 0;
         } else if (strcmp(key, "status_min_duration") == 0) {
             set_duration(&theme->status_min_duration, value);
+        } else if (strcmp(key, "tab_indicator_color") == 0) {
+            set_color(theme->tab_indicator_color, value);
+        } else if (strcmp(key, "tab_indicators") == 0) {
+            theme->tab_indicators = strcmp(value, "true") == 0;
+        } else if (strcmp(key, "tab_indicator_animate") == 0) {
+            theme->tab_indicator_animate = strcmp(value, "true") == 0;
+        } else if (strcmp(key, "notify_min_duration") == 0) {
+            set_duration(&theme->notify_min_duration, value);
+        } else if (strcmp(key, "notify") == 0) {
+            theme->notify_unfocused = strcmp(value, "unfocused") == 0;
         } else if (strcmp(key, "user_section_font_weight") == 0) {
             set_font_weight(&theme->user_section_bold, value);
         } else if (strcmp(key, "host_section_font_weight") == 0) {
@@ -525,6 +592,10 @@ void theme_load(Theme *theme, const char *path)
             set_integer(&theme->window_width, value, 320, 16384);
         } else if (strcmp(key, "window_height") == 0) {
             set_integer(&theme->window_height, value, 240, 16384);
+        } else if (strcmp(key, "pane_min_cols") == 0) {
+            set_integer(&theme->pane_min_cols, value, 1, 1000);
+        } else if (strcmp(key, "pane_min_rows") == 0) {
+            set_integer(&theme->pane_min_rows, value, 1, 1000);
         } else if (strcmp(key, "window_opacity") == 0) {
             set_integer(&theme->window_opacity, value, 0, 100);
         } else if (strcmp(key, "tab_opacity") == 0) {
@@ -556,6 +627,7 @@ void theme_load(Theme *theme, const char *path)
     fclose(file);
     free(user_path);
     set_prompt_color_defaults(theme);
+    warn_similar_indicator_color(theme);
 }
 
 static int write_profile(const Theme *theme, const char *name, int replace)
@@ -640,6 +712,12 @@ static int write_profile(const Theme *theme, const char *name, int replace)
         fprintf(file, "req_history=%s\n", theme->req_history ? "true" : "false");
         if (theme->tab_opacity >= 0) fprintf(file, "tab_opacity=%d\n", theme->tab_opacity);
         fprintf(file, "tabbar_opacity=%d\neditor_opacity=%d\n", theme->tabbar_opacity, theme->editor_opacity);
+        fprintf(file, "pane_min_cols=%d\npane_min_rows=%d\n", theme->pane_min_cols, theme->pane_min_rows);
+        if (theme->tab_indicator_color[0] != '\0') fprintf(file, "tab_indicator_color=%s\n", theme->tab_indicator_color);
+        g_ascii_dtostr(duration, sizeof(duration), theme->notify_min_duration);
+        fprintf(file, "tab_indicators=%s\ntab_indicator_animate=%s\nnotify_min_duration=%s\nnotify=%s\n",
+            theme->tab_indicators ? "true" : "false", theme->tab_indicator_animate ? "true" : "false",
+            duration, theme->notify_unfocused ? "unfocused" : "never");
         fprintf(file, "wallpaper_path=%s\nwallpaper_mode=%s\nwallpaper_dim=%d\nwallpaper_opacity=%d\nwallpaper_animate=%s\nwallpaper_pause_on_battery=%s\n",
             theme->wallpaper_path, theme->wallpaper_mode, theme->wallpaper_dim, theme->wallpaper_opacity,
             theme->wallpaper_animate, theme->wallpaper_pause_on_battery ? "true" : "false");

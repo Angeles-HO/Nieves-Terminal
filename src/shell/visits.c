@@ -1,0 +1,322 @@
+#define _GNU_SOURCE
+
+#include "shell/visits.h"
+
+#include <glib.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+static GPtrArray *last_listing;
+
+static char *visit_path(void)
+{
+    return g_build_filename(g_get_user_state_dir(), "nieves-terminal", "directories", NULL);
+}
+
+static int write_record(int descriptor, const char *record)
+{
+    size_t remaining = strlen(record);
+    while (remaining > 0) {
+        ssize_t written = write(descriptor, record, remaining);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) {
+            if (written == 0) errno = EIO;
+            return 0;
+        }
+        record += written;
+        remaining -= (size_t)written;
+    }
+    return 1;
+}
+
+static int visit_prune(time_t now)
+{
+    char *path = visit_path();
+    int descriptor = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    FILE *file;
+    char *line = NULL;
+    size_t capacity = 0;
+    ssize_t length;
+    off_t offset = 0;
+    gboolean removed = FALSE;
+    int result = 0;
+
+    g_free(path);
+    if (descriptor < 0) {
+        if (errno == ENOENT) return 0;
+        fprintf(stderr, "z: no se pudo limpiar el historial: %s\n", strerror(errno));
+        return 1;
+    }
+    file = fdopen(descriptor, "r");
+    if (file == NULL || flock(descriptor, LOCK_EX) != 0) {
+        fprintf(stderr, "z: no se pudo bloquear el historial: %s\n", strerror(errno));
+        if (file != NULL) fclose(file); else close(descriptor);
+        return 1;
+    }
+    while ((length = getline(&line, &capacity, file)) >= 0) {
+        char *end;
+        gint64 timestamp;
+        errno = 0;
+        timestamp = g_ascii_strtoll(line, &end, 10);
+        if (errno != ERANGE && end != line && *end == ' ' && timestamp >= 0 &&
+            timestamp <= now && now - timestamp > 24 * 60 * 60) {
+            removed = TRUE;
+            continue;
+        }
+        if (removed) {
+            ssize_t written = 0;
+            while (written < length) {
+                ssize_t count = pwrite(descriptor, line + written, (size_t)(length - written), offset + written);
+                if (count < 0 && errno == EINTR) continue;
+                if (count <= 0) {
+                    if (count == 0) errno = EIO;
+                    result = 1;
+                    break;
+                }
+                written += count;
+            }
+            if (result != 0) break;
+        }
+        offset += length;
+    }
+    if (ferror(file)) result = 1;
+    if (result == 0 && removed && ftruncate(descriptor, offset) != 0) result = 1;
+    if (result != 0) fprintf(stderr, "z: no se pudo limpiar el historial: %s\n", strerror(errno));
+    free(line);
+    fclose(file);
+    return result;
+}
+
+void shell_visit_record(void)
+{
+    char *directory = g_get_current_dir();
+    char *path = visit_path();
+    char *parent = g_path_get_dirname(path);
+    char *encoded = g_base64_encode((const guchar *)directory, strlen(directory));
+    char *record = g_strdup_printf("%lld %s\n", (long long)time(NULL), encoded);
+    int descriptor = -1;
+
+    if (g_mkdir_with_parents(parent, 0700) == 0)
+        descriptor = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (descriptor < 0 || fchmod(descriptor, 0600) != 0 || flock(descriptor, LOCK_EX) != 0 ||
+        !write_record(descriptor, record))
+        fprintf(stderr, "z: no se pudo guardar la visita: %s\n", strerror(errno));
+    if (descriptor >= 0) close(descriptor);
+    g_free(record);
+    g_free(encoded);
+    g_free(parent);
+    g_free(path);
+    g_free(directory);
+}
+
+static int visit_compare(gconstpointer first, gconstpointer second, gpointer data)
+{
+    GHashTable *counts = data;
+    const char *first_path = *(char *const *)first;
+    const char *second_path = *(char *const *)second;
+    guint first_count = GPOINTER_TO_UINT(g_hash_table_lookup(counts, first_path));
+    guint second_count = GPOINTER_TO_UINT(g_hash_table_lookup(counts, second_path));
+    if (first_count != second_count) return first_count > second_count ? -1 : 1;
+    return strcmp(first_path, second_path);
+}
+
+static int visit_matches(const char *path, const char *query)
+{
+    while (*path != '\0' && *query != '\0') {
+        if (g_ascii_tolower(*path) == g_ascii_tolower(*query)) query++;
+        path++;
+    }
+    return *query == '\0';
+}
+
+static int visit_open_number(GPtrArray *paths, guint number)
+{
+    const char *directory;
+    if (number == 0 || number > paths->len) {
+        fprintf(stderr, "z: número fuera de la lista (1-%u)\n", paths->len);
+        return 1;
+    }
+    directory = g_ptr_array_index(paths, number - 1);
+    if (chdir(directory) != 0) {
+        fprintf(stderr, "z: no se pudo abrir '%s': %s\n", directory, strerror(errno));
+        return 1;
+    }
+    printf("%s\n", directory);
+    shell_visit_record();
+    return 0;
+}
+
+int shell_visit_run(int argc, char **argv)
+{
+    char *path;
+    FILE *file;
+    int descriptor;
+    GHashTable *counts;
+    GPtrArray *paths;
+    char *line = NULL;
+    size_t capacity = 0;
+    time_t now = time(NULL);
+    gint64 interval = G_MAXINT64;
+    const char *query = NULL;
+    const char *argument = NULL;
+    guint selection = 0;
+    gboolean list = TRUE;
+    int result = 0;
+
+    if (now == (time_t)-1) {
+        fprintf(stderr, "z: no se pudo obtener la hora actual\n");
+        return 1;
+    }
+    if (visit_prune(now) != 0) return 1;
+    if (argc == 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
+        puts("Uso: z [-l [tiempo]] | z tiempo | z texto | z número | z -o número | z -- texto\n"
+             "  z, z -l        Listar directorios por frecuencia\n"
+             "  z 1h           Listar los visitados en la última hora (m, h, d, w)\n"
+             "  z número       Abrir una entrada de la última lista\n"
+             "  z -o número    Abrir una entrada de la última lista\n"
+             "  z texto        Saltar por coincidencia difusa\n"
+             "  z -- texto     Buscar texto numérico o que empiece por '-'");
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "-l") == 0) {
+        argument = NULL;
+    } else if (argc == 3 && strcmp(argv[1], "-l") == 0) {
+        argument = argv[2];
+    } else if (argc == 3 && strcmp(argv[1], "-o") == 0) {
+        argument = argv[2];
+        list = FALSE;
+    } else if (argc == 3 && strcmp(argv[1], "--") == 0) {
+        query = argv[2];
+        list = FALSE;
+    } else if (argc == 2) {
+        argument = argv[1];
+    } else if (argc != 1) {
+        fprintf(stderr, "Uso: z [-l [tiempo]] | z tiempo | z texto | z número | z -o número\n");
+        return 2;
+    }
+    if (argument != NULL) {
+        char *end;
+        guint64 value;
+        errno = 0;
+        value = g_ascii_strtoull(argument, &end, 10);
+        if (g_ascii_isdigit(argument[0]) && *end == '\0') {
+            if (argc == 3 && strcmp(argv[1], "-l") == 0) {
+                fprintf(stderr, "z: indica un intervalo como 1h o 30m\n");
+                return 2;
+            }
+            if (errno == ERANGE || value == 0 || value > G_MAXUINT) {
+                fprintf(stderr, "z: el número debe ser un entero positivo\n");
+                return 2;
+            }
+            selection = (guint)value;
+            list = FALSE;
+        } else if (list && g_ascii_isdigit(argument[0]) && *end != '\0' && end[1] == '\0' &&
+                   strchr("mhdw", *end) != NULL) {
+            gint64 factor = *end == 'm' ? 60 : *end == 'h' ? 3600 : *end == 'd' ? 86400 : 604800;
+            if (errno == ERANGE || value == 0 || value > G_MAXINT64 / (guint64)factor) {
+                fprintf(stderr, "z: intervalo inválido\n");
+                return 2;
+            }
+            interval = (gint64)value * factor;
+        } else if (argc == 3 || argument[0] == '-') {
+            fprintf(stderr, "z: opción o argumento inválido; usa z -h\n");
+            return 2;
+        } else {
+            query = argument;
+            list = FALSE;
+        }
+    }
+    if (query != NULL && query[0] == '\0') {
+        fprintf(stderr, "z: la búsqueda no puede estar vacía\n");
+        return 2;
+    }
+    if (selection != 0 && last_listing != NULL && selection > last_listing->len)
+        return visit_open_number(last_listing, selection);
+    if (list) {
+        if (last_listing != NULL) g_ptr_array_free(last_listing, TRUE);
+        last_listing = g_ptr_array_new_with_free_func(g_free);
+    }
+    path = visit_path();
+    descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    g_free(path);
+    if (descriptor < 0) {
+        if (errno == ENOENT && list) {
+            puts("z: no hay directorios registrados");
+            return 0;
+        }
+        fprintf(stderr, "z: no hay historial disponible\n");
+        return 1;
+    }
+    file = fdopen(descriptor, "r");
+    if (file == NULL || flock(descriptor, LOCK_SH) != 0) {
+        if (file != NULL) fclose(file); else close(descriptor);
+        fprintf(stderr, "z: no se pudo leer el historial\n");
+        return 1;
+    }
+    counts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    while (getline(&line, &capacity, file) >= 0) {
+        char *end;
+        gint64 timestamp = g_ascii_strtoll(line, &end, 10);
+        gsize length;
+        guchar *decoded;
+        guint count;
+        if (end == line || *end != ' ' || timestamp < 0 || timestamp > now || now - timestamp > interval) continue;
+        g_strchomp(++end);
+        decoded = g_base64_decode(end, &length);
+        if (length == 0 || decoded[0] != '/' || memchr(decoded, '\0', length) != NULL) {
+            g_free(decoded);
+            continue;
+        }
+        decoded = g_realloc(decoded, length + 1);
+        decoded[length] = '\0';
+        count = GPOINTER_TO_UINT(g_hash_table_lookup(counts, decoded));
+        g_hash_table_replace(counts, decoded, GUINT_TO_POINTER(count == G_MAXUINT ? count : count + 1));
+    }
+    free(line);
+    fclose(file);
+    paths = g_ptr_array_new();
+    GHashTableIter iterator;
+    gpointer key;
+    g_hash_table_iter_init(&iterator, counts);
+    while (g_hash_table_iter_next(&iterator, &key, NULL)) g_ptr_array_add(paths, key);
+    g_ptr_array_sort_with_data(paths, visit_compare, counts);
+    if (list) {
+        for (guint index = 0; index < paths->len; index++) {
+            const char *directory = g_ptr_array_index(paths, index);
+            guint count = GPOINTER_TO_UINT(g_hash_table_lookup(counts, directory));
+            g_ptr_array_add(last_listing, g_strdup(directory));
+            printf("%u  (%u visita%s)  %s\n", index + 1, count, count == 1 ? "" : "s", directory);
+        }
+        if (paths->len == 0) puts("z: no hay directorios registrados en ese intervalo");
+    } else if (selection != 0) {
+        if (last_listing != NULL &&
+            !g_hash_table_contains(counts, g_ptr_array_index(last_listing, selection - 1))) {
+            fprintf(stderr, "z: la entrada ya no está en el historial vigente\n");
+            result = 1;
+        } else {
+            result = visit_open_number(last_listing != NULL ? last_listing : paths, selection);
+        }
+    } else {
+        result = 1;
+        for (guint index = 0; index < paths->len; index++) {
+            const char *directory = g_ptr_array_index(paths, index);
+            if (visit_matches(directory, query) && chdir(directory) == 0) {
+                printf("%s\n", directory);
+                shell_visit_record();
+                result = 0;
+                break;
+            }
+        }
+        if (result != 0) fprintf(stderr, "z: no se encontró un directorio para '%s'\n", query);
+    }
+    g_ptr_array_free(paths, TRUE);
+    g_hash_table_destroy(counts);
+    return result;
+}
