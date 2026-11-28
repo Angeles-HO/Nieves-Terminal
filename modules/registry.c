@@ -6,9 +6,12 @@
 static const InternalCommand commands[] = {
     {"icat", "Mostrar una imagen en la terminal", icat_run},
     {"alias", "Administrar alias de comandos", alias_run},
-    {"mon", "Mostrar métricas del sistema", mon_run}
+    {"mon", "Mostrar métricas del sistema", mon_run},
+    {"killport", "Finalizar el dueño de un puerto con confirmación", killport_run},
+    {"fnote", "Administrar notas del proyecto", fnote_run},
+    {"req", "Solicitudes HTTP y archivos REST", req_run}
 };
-static const char *shell_commands[] = {"cd", "exit", "help", "profile"};
+static const char *shell_commands[] = {"cd", "exit", "help", "profile", "reload", "nt"};
 
 size_t registry_completion_count(void)
 {
@@ -35,6 +38,7 @@ void registry_print_help(void)
     }
     puts("  help         Mostrar esta ayuda");
     puts("  profile      Listar o seleccionar perfiles visuales");
+    puts("  reload       Reiniciar Nieves en el directorio actual (también nt --reload)");
     puts("  exit         Cerrar Nieves Terminal");
     puts("Los demás comandos se ejecutan mediante /bin/sh o ~/.bashrc_nt.");
 }

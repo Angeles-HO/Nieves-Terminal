@@ -1,20 +1,27 @@
 #define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include <gtk/gtk.h>
+#include <gtksourceview/gtksource.h>
 #include <glib-unix.h>
 #include <vte/vte.h>
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include <pcre2.h>
 
 #include "app_init.h"
+#include "fnote.h"
 #include "preferences.h"
 #include "theme.h"
+#include "../modules/req/core/rest.h"
+#include "../modules/req/core/history.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <glib/gstdio.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -26,14 +33,50 @@ typedef struct {
     int rows;
 } TerminalImage;
 
+typedef struct Note Note;
+typedef struct {
+    char *label;
+    char *display;
+    char *body;
+    char *headers_hidden;
+    char *headers_visible;
+    char *curl;
+    char *request_line;
+    char *summary;
+    guint status;
+    gboolean is_json;
+    guint header_count;
+    GBytes *binary_body;
+} RestRecord;
+
+static void rest_record_free(gpointer data)
+{
+    RestRecord *record = data;
+    g_free(record->label);
+    g_free(record->display);
+    g_free(record->body);
+    g_free(record->headers_hidden);
+    g_free(record->headers_visible);
+    g_free(record->curl);
+    g_free(record->request_line);
+    g_free(record->summary);
+    g_clear_pointer(&record->binary_body, g_bytes_unref);
+    g_free(record);
+}
+
 typedef struct {
     GtkFixed *layer;
     VteTerminal *terminal;
+    GtkWidget *focus_widget;
+    Note *note;
+    Note *rest_owner;
     GList *images;
     glong history_origin;
     GHashTable *hiding_processes;
     guint visibility_source;
     char *pending_path;
+    int pending_width;
+    int pending_height;
     struct sockaddr_un pending_sender;
     socklen_t pending_sender_length;
     gboolean marker_received;
@@ -53,6 +96,129 @@ typedef struct {
     GPid child_pid;
     gboolean closing;
 } ImageSession;
+
+struct Note {
+    ImageSession *session;
+    GtkTextBuffer *buffer;
+    GtkWidget *view;
+    GtkWidget *status;
+    GtkWidget *search;
+    GtkCssProvider *css;
+    GdkDisplay *display;
+    char *cwd;
+    char *path;
+    char *planned_path;
+    char *draft;
+    char *lock_path;
+    int lock_fd;
+    guint timer;
+    gsize bytes;
+    gboolean dirty;
+    gboolean draft_pending;
+    gboolean new_file;
+    gboolean is_rest;
+    GtkWidget *response_page;
+    GtkWidget *response_view;
+    GtkWidget *history_selector;
+    GtkWidget *headers_view;
+    GtkWidget *headers_expander;
+    GtkWidget *headers_reveal;
+    GtkWidget *save_binary;
+    GtkWidget *response_status;
+    GtkWidget *response_request;
+    GtkWidget *history_list;
+    GtkStringList *history_model;
+    GPtrArray *history;
+    GCancellable *request_cancel;
+    GHashTable *responses;
+    GHashTable *secrets;
+    GHashTable *request_lines;
+    gboolean request_lines_dirty;
+    GtkWidget *rest_overlay;
+    GtkTextTag *rest_link_spacing;
+    GPtrArray *rest_links;
+    gboolean rest_links_dirty;
+    guint rest_links_tick;
+    guint sending_line;
+    ReqDocument *batch_document;
+    GHashTable *batch_dotenv;
+    guint batch_index;
+};
+
+typedef struct { GtkSourceGutterRendererText parent; } RestGutter;
+typedef struct { GtkSourceGutterRendererTextClass parent; } RestGutterClass;
+G_DEFINE_TYPE(RestGutter, rest_gutter, GTK_SOURCE_TYPE_GUTTER_RENDERER_TEXT)
+
+static void rest_send_current(Note *note);
+static void rest_apply_window_theme(GtkWindow *window, const Theme *theme);
+static char *rest_color(const char *value, const char *fallback);
+
+static gboolean rest_line_is_request(Note *note, guint line)
+{
+    if (note->request_lines_dirty) {
+        GtkTextIter start, end;
+        char *text;
+        ReqDocument *document;
+        gtk_text_buffer_get_bounds(note->buffer, &start, &end);
+        text = gtk_text_buffer_get_text(note->buffer, &start, &end, FALSE);
+        document = req_document_parse(text, NULL);
+        g_hash_table_remove_all(note->request_lines);
+        if (document != NULL) {
+            for (guint index = 0; index < document->requests->len; index++) {
+                ReqRequest *request = g_ptr_array_index(document->requests, index);
+                g_hash_table_add(note->request_lines, GUINT_TO_POINTER(request->line));
+            }
+        }
+        req_document_free(document);
+        g_free(text);
+        note->request_lines_dirty = FALSE;
+    }
+    return g_hash_table_contains(note->request_lines, GUINT_TO_POINTER(line + 1));
+}
+
+static void rest_gutter_query(GtkSourceGutterRenderer *renderer, GtkSourceGutterLines *lines, guint line)
+{
+    Note *note = g_object_get_data(G_OBJECT(renderer), "rest-note");
+    PreferencesState *preferences = g_object_get_data(G_OBJECT(note->session->window), "preferences-state");
+    char *color = rest_color(preferences != NULL ? preferences->theme.req_colors[REQ_SEND] : "", "#83f28f");
+    char *markup = g_markup_printf_escaped("<span foreground=\"%s\">%s</span>", color,
+        rest_line_is_request(note, line) ? (note->sending_line == line + 1 ? "…" : "▶") : "");
+    (void)lines;
+    gtk_source_gutter_renderer_text_set_markup(GTK_SOURCE_GUTTER_RENDERER_TEXT(renderer), markup, -1);
+    g_free(markup);
+    g_free(color);
+}
+
+static gboolean rest_gutter_activatable(GtkSourceGutterRenderer *renderer, GtkTextIter *iter, GdkRectangle *area)
+{
+    Note *note = g_object_get_data(G_OBJECT(renderer), "rest-note");
+    (void)area;
+    return rest_line_is_request(note, gtk_text_iter_get_line(iter));
+}
+
+static void rest_gutter_activate(GtkSourceGutterRenderer *renderer, GtkTextIter *iter, GdkRectangle *area,
+                                 guint button, GdkModifierType state, gint presses)
+{
+    Note *note = g_object_get_data(G_OBJECT(renderer), "rest-note");
+    (void)area;
+    (void)state;
+    if (button != GDK_BUTTON_PRIMARY || presses != 1 || !rest_line_is_request(note, gtk_text_iter_get_line(iter))) return;
+    gtk_text_buffer_place_cursor(note->buffer, iter);
+    rest_send_current(note);
+}
+
+static void rest_gutter_class_init(RestGutterClass *klass)
+{
+    GtkSourceGutterRendererClass *renderer = GTK_SOURCE_GUTTER_RENDERER_CLASS(klass);
+    renderer->query_data = rest_gutter_query;
+    renderer->query_activatable = rest_gutter_activatable;
+    renderer->activate = rest_gutter_activate;
+}
+
+static void rest_gutter_init(RestGutter *gutter)
+{
+    gtk_widget_set_size_request(GTK_WIDGET(gutter), 26, -1);
+}
 
 static ImageSession default_session = {.socket_fd = -1};
 static ImageSession *session G_GNUC_UNUSED = &default_session;
@@ -254,6 +420,21 @@ static gboolean move_session_to_group(ImageSession *session, gboolean dragging);
 static void focus_tab_group(GtkWindow *window, gboolean right);
 static void set_active_group(GtkWindow *window, GtkNotebook *notebook);
 static void set_group_split_drop(GtkNotebook *notebook, gboolean enabled);
+static void note_free(Note *note);
+static void note_discard_draft(Note *note);
+static void close_tab_page(GtkWindow *window, GtkWidget *page);
+static gboolean note_request_close(ImageSession *session);
+static gboolean note_request_window_close(GtkWindow *window);
+static const char *note_directory(Note *note);
+static char *note_cache_directory(void);
+static char *session_directory(ImageSession *session);
+static gboolean open_requested_rest(ImageSession *session, const char *request, uid_t sender_uid);
+static void on_confirmation_cancel(GtkButton *button, gpointer user_data);
+
+static GtkWidget *session_focus_widget(ImageSession *session)
+{
+    return session->focus_widget != NULL ? session->focus_widget : GTK_WIDGET(session->terminal);
+}
 
 static GtkNotebook *window_notebook(GtkWindow *window, gboolean right)
 {
@@ -383,7 +564,8 @@ static gboolean on_terminal_key_pressed(GtkEventControllerKey *controller,
                 else gtk_notebook_next_page(notebook);
                 page = gtk_notebook_get_nth_page(notebook, gtk_notebook_get_current_page(notebook));
                 active = page != NULL ? g_object_get_data(G_OBJECT(page), "nieves-session") : NULL;
-                if (active != NULL) gtk_widget_grab_focus(GTK_WIDGET(active->terminal));
+                if (active != NULL && session_focus_widget(active) != NULL)
+                    gtk_widget_grab_focus(session_focus_widget(active));
                 return TRUE;
             }
         }
@@ -427,6 +609,15 @@ static void on_terminal_action(GSimpleAction *action, GVariant *parameter, gpoin
         vte_terminal_select_all(terminal);
     } else if (strcmp(name, "search") == 0) {
         terminal_search_open(terminal);
+    } else if (strcmp(name, "new-rest") == 0) {
+        ImageSession *session = g_object_get_data(G_OBJECT(terminal), "nieves-session");
+        if (session != NULL) {
+            char *directory = session_directory(session);
+            char *request = g_strconcat("cwd=", directory, NULL);
+            open_requested_rest(session, request, getuid());
+            g_free(request);
+            g_free(directory);
+        }
     } else if (strcmp(name, "new-tab") == 0 || strcmp(name, "new-window") == 0) {
         GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(terminal));
         if (GTK_IS_WINDOW(root)) {
@@ -473,6 +664,7 @@ static GtkWidget *setup_terminal_menu(VteTerminal *terminal)
         {.name = "select-all", .activate = on_terminal_action},
         {.name = "search", .activate = on_terminal_action},
         {.name = "new-tab", .activate = on_terminal_action},
+        {.name = "new-rest", .activate = on_terminal_action},
         {.name = "new-window", .activate = on_terminal_action},
         {.name = "preferences", .activate = on_terminal_action},
         {.name = "close", .activate = on_terminal_action}
@@ -489,6 +681,7 @@ static GtkWidget *setup_terminal_menu(VteTerminal *terminal)
     g_menu_append(menu, "Seleccionar todo", "nieves.select-all");
     g_menu_append(menu, "Buscar", "nieves.search");
     g_menu_append(menu, "Nueva pestaña", "nieves.new-tab");
+    g_menu_append(menu, "Nueva pestaña REST", "nieves.new-rest");
     g_menu_append(menu, "Nueva ventana", "nieves.new-window");
     g_menu_append(menu, "Preferencias", "nieves.preferences");
     g_menu_append(menu, "Cerrar pestaña", "nieves.close");
@@ -596,10 +789,14 @@ static void display_pending_image(ImageSession *session)
         g_object_unref(pixbuf);
         goto reply;
     }
-    maximum_width = MIN(320, (int)(vte_terminal_get_column_count(image_terminal) * cell_width));
-    maximum_height = MIN(240, (int)(MAX(1, vte_terminal_get_row_count(image_terminal) - 2) * cell_height));
-    width = gdk_pixbuf_get_width(pixbuf);
-    height = gdk_pixbuf_get_height(pixbuf);
+    maximum_width = (int)(vte_terminal_get_column_count(image_terminal) * cell_width);
+    maximum_height = (int)(MAX(1, vte_terminal_get_row_count(image_terminal) - 2) * cell_height);
+    if (session->pending_width == 0) {
+        maximum_width = MIN(320, maximum_width);
+        maximum_height = MIN(240, maximum_height);
+    }
+    width = session->pending_width != 0 ? session->pending_width : gdk_pixbuf_get_width(pixbuf);
+    height = session->pending_height != 0 ? session->pending_height : gdk_pixbuf_get_height(pixbuf);
     scale = MIN(1.0, MIN((double)maximum_width / width, (double)maximum_height / height));
     width = MAX(1, (int)(width * scale));
     height = MAX(1, (int)(height * scale));
@@ -739,6 +936,86 @@ static gboolean receive_clipboard(ImageSession *session, int descriptor)
 
 static void add_terminal_tab(GtkWindow *window, const char *directory);
 static void add_terminal_tab_in_group(GtkWindow *window, GtkNotebook *notebook, const char *directory);
+static gboolean add_note_tab(GtkWindow *window, const char *cwd, const char *path, const char *text,
+                             const char *draft, int lock_fd);
+static gboolean add_note_tab_internal(GtkWindow *window, const char *cwd, const char *path, const char *text,
+                                      const char *draft, int lock_fd, gboolean is_rest);
+
+static gboolean open_requested_note(ImageSession *session, const char *request, uid_t sender_uid)
+{
+    char *cwd = NULL, *text = NULL;
+    const char *path = NULL;
+    gboolean result = FALSE;
+    if (sender_uid != getuid() || session->closing || session->window == NULL) return FALSE;
+    if (g_str_has_prefix(request, "cwd=")) {
+        cwd = g_strdup(request + 4);
+        if (!g_path_is_absolute(cwd) || !g_utf8_validate(cwd, -1, NULL) ||
+            strchr(cwd, '\n') != NULL || strchr(cwd, '\r') != NULL || strstr(cwd, "-->") != NULL ||
+            !g_file_test(cwd, G_FILE_TEST_IS_DIR) || access(cwd, X_OK) != 0) goto done;
+    } else if (g_str_has_prefix(request, "file=")) {
+        path = request + 5;
+        cwd = fnote_read_project(path, NULL);
+        if (cwd == NULL) goto done;
+        text = fnote_read(path, cwd, NULL);
+        if (text == NULL) goto done;
+    } else goto done;
+    result = add_note_tab(session->window, cwd, path, text, NULL, -1);
+done:
+    g_free(cwd);
+    g_free(text);
+    return result;
+}
+
+static gboolean open_requested_rest(ImageSession *session, const char *request, uid_t sender_uid)
+{
+    static const char template[] = "@base = http://localhost:8080\n\n###\nGET {{base}}/\n";
+    char *cwd = NULL, *path = NULL, *text = NULL;
+    const char *separator;
+    gboolean result = FALSE, new_file = FALSE;
+    int descriptor = -1;
+    struct stat status;
+    gsize length = 0;
+    if (sender_uid != getuid() || session->closing || session->window == NULL || !g_str_has_prefix(request, "cwd=")) return FALSE;
+    separator = strstr(request + 4, "\nfile=");
+    cwd = separator != NULL ? g_strndup(request + 4, separator - request - 4) : g_strdup(request + 4);
+    if (!g_path_is_absolute(cwd) || !g_utf8_validate(cwd, -1, NULL) || strpbrk(cwd, "\r\n") != NULL ||
+        strstr(cwd, "-->") != NULL || !g_file_test(cwd, G_FILE_TEST_IS_DIR)) goto done;
+    if (separator != NULL) {
+        path = g_strdup(separator + 6);
+        if (!g_path_is_absolute(path) || !g_utf8_validate(path, -1, NULL) || strpbrk(path, "\r\n") != NULL) goto done;
+        descriptor = g_open(path, O_RDONLY | O_NONBLOCK, 0);
+        if (descriptor < 0) {
+            if (errno != ENOENT) goto done;
+            new_file = TRUE;
+            text = g_strdup(template);
+        } else {
+            if (fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode) || status.st_size < 0 || status.st_size > FNOTE_MAX_BYTES) goto done;
+            text = g_malloc(FNOTE_MAX_BYTES + 2);
+            while (length < FNOTE_MAX_BYTES + 1) {
+                ssize_t count = read(descriptor, text + length, FNOTE_MAX_BYTES + 1 - length);
+                if (count < 0 && errno == EINTR) continue;
+                if (count < 0) goto done;
+                if (count == 0) break;
+                length += (gsize)count;
+            }
+            text[length] = '\0';
+            if (length > FNOTE_MAX_BYTES || memchr(text, '\0', length) != NULL || !g_utf8_validate(text, length, NULL)) goto done;
+        }
+    } else text = g_strdup(template);
+    result = add_note_tab_internal(session->window, cwd, path, text, NULL, -1, TRUE);
+    if (result && new_file) {
+        GtkNotebook *notebook = active_notebook(session->window);
+        GtkWidget *page = gtk_notebook_get_nth_page(notebook, gtk_notebook_get_current_page(notebook));
+        ImageSession *opened = g_object_get_data(G_OBJECT(page), "nieves-session");
+        opened->note->new_file = TRUE;
+    }
+done:
+    if (descriptor >= 0) close(descriptor);
+    g_free(cwd);
+    g_free(path);
+    g_free(text);
+    return result;
+}
 
 static gboolean open_requested_tab(ImageSession *session, const char *directory, uid_t sender_uid)
 {
@@ -747,6 +1024,194 @@ static gboolean open_requested_tab(ImageSession *session, const char *directory,
         return FALSE;
     add_terminal_tab_in_group(session->window, session->notebook, directory);
     return TRUE;
+}
+
+static gboolean request_terminal_reload(ImageSession *session, uid_t sender_uid, pid_t sender_pid);
+
+typedef struct {
+    char *path;
+    char *cwd;
+    char *text;
+    char *target;
+    gboolean is_rest;
+    gboolean new_file;
+    int lock_fd;
+} NoteRecovery;
+
+static void note_recovery_free(gpointer data)
+{
+    NoteRecovery *entry = data;
+    if (entry->lock_fd >= 0) close(entry->lock_fd);
+    g_free(entry->path);
+    g_free(entry->cwd);
+    g_free(entry->text);
+    g_free(entry->target);
+    g_free(entry);
+}
+
+static char *rest_read_draft(const char *path, const char *cwd)
+{
+    char *header = g_strdup_printf("<!-- fnote: %s -->\n", cwd);
+    gsize capacity = FNOTE_MAX_BYTES + 65536, length = 0;
+    char *contents = g_malloc(capacity + 1), *result = NULL;
+    struct stat status;
+    int descriptor = g_open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW, 0);
+    if (descriptor >= 0 && fstat(descriptor, &status) == 0 && S_ISREG(status.st_mode) &&
+        status.st_uid == getuid() && status.st_size >= 0 && (guint64)status.st_size < capacity) {
+        while (length < capacity) {
+            ssize_t count = read(descriptor, contents + length, capacity - length);
+            if (count < 0 && errno == EINTR) continue;
+            if (count < 0) break;
+            if (count == 0) {
+                contents[length] = '\0';
+                if (memchr(contents, '\0', length) == NULL && g_utf8_validate(contents, length, NULL) &&
+                    g_str_has_prefix(contents, header)) result = g_strdup(contents + strlen(header));
+                break;
+            }
+            length += (gsize)count;
+        }
+    }
+    if (descriptor >= 0) close(descriptor);
+    g_free(contents);
+    g_free(header);
+    return result;
+}
+
+static GPtrArray *note_find_orphans(void)
+{
+    GPtrArray *entries = g_ptr_array_new_with_free_func(note_recovery_free);
+    char *directory = note_cache_directory();
+    GDir *dir = g_dir_open(directory, 0, NULL);
+    const char *name;
+    if (dir == NULL) {
+        g_free(directory);
+        return entries;
+    }
+    while ((name = g_dir_read_name(dir)) != NULL) {
+        NoteRecovery *entry;
+        char *lock_path;
+        struct stat status;
+        if (!g_str_has_suffix(name, ".md")) continue;
+        entry = g_new0(NoteRecovery, 1);
+        entry->lock_fd = -1;
+        entry->path = g_build_filename(directory, name, NULL);
+        lock_path = g_strconcat(entry->path, ".lock", NULL);
+        entry->lock_fd = g_open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        g_free(lock_path);
+        if (entry->lock_fd < 0 || fstat(entry->lock_fd, &status) != 0 || !S_ISREG(status.st_mode) ||
+            status.st_uid != getuid() || flock(entry->lock_fd, LOCK_EX | LOCK_NB) != 0) {
+            note_recovery_free(entry);
+            continue;
+        }
+        entry->is_rest = g_str_has_suffix(name, ".rest.md");
+        entry->cwd = fnote_read_project(entry->path, NULL);
+        if (entry->cwd != NULL) entry->text = entry->is_rest ? rest_read_draft(entry->path, entry->cwd) : fnote_read(entry->path, entry->cwd, NULL);
+        if (entry->text != NULL && entry->is_rest) {
+            char *line_end = strchr(entry->text, '\n');
+            if (line_end != NULL && g_str_has_prefix(entry->text, "REST-DRAFT-1 ") &&
+                line_end > entry->text + strlen("REST-DRAFT-1 ") &&
+                (entry->text[strlen("REST-DRAFT-1 ")] == '0' || entry->text[strlen("REST-DRAFT-1 ")] == '1') &&
+                strlen(line_end + 1) <= FNOTE_MAX_BYTES) {
+                char *encoded = g_strndup(entry->text + strlen("REST-DRAFT-1 "),
+                                          line_end - entry->text - strlen("REST-DRAFT-1 "));
+                gsize length = 0;
+                guchar *decoded;
+                entry->new_file = encoded[0] == '1';
+                decoded = g_base64_decode(encoded + 1, &length);
+                if (length > 0 && memchr(decoded, '\0', length) == NULL &&
+                    g_utf8_validate((char *)decoded, length, NULL)) {
+                    entry->target = g_strndup((char *)decoded, length);
+                    if (!g_path_is_absolute(entry->target)) g_clear_pointer(&entry->target, g_free);
+                }
+                g_free(decoded);
+                g_free(encoded);
+                memmove(entry->text, line_end + 1, strlen(line_end + 1) + 1);
+            } else g_clear_pointer(&entry->text, g_free);
+        }
+        if (entry->text == NULL) note_recovery_free(entry);
+        else g_ptr_array_add(entries, entry);
+    }
+    g_dir_close(dir);
+    g_free(directory);
+    return entries;
+}
+
+static void note_recover_clicked(GtkButton *button, gpointer data)
+{
+    GtkWindow *dialog = data, *window = gtk_window_get_transient_for(dialog);
+    GPtrArray *entries = g_object_get_data(G_OBJECT(dialog), "note-recovery");
+    (void)button;
+    for (guint index = 0; index < entries->len; index++) {
+        NoteRecovery *entry = g_ptr_array_index(entries, index);
+        if (add_note_tab_internal(window, entry->cwd, entry->target, entry->text, entry->path,
+                                  entry->lock_fd, entry->is_rest)) {
+            GtkNotebook *notebook = active_notebook(window);
+            GtkWidget *page = gtk_notebook_get_nth_page(notebook, gtk_notebook_get_current_page(notebook));
+            ImageSession *recovered = g_object_get_data(G_OBJECT(page), "nieves-session");
+            recovered->note->new_file = entry->new_file;
+            entry->lock_fd = -1;
+        }
+    }
+    gtk_window_close(dialog);
+}
+
+static gboolean note_recovery_closed(GtkWindow *dialog, gpointer data)
+{
+    GtkWindow *window = data;
+    if (g_object_get_data(G_OBJECT(window), "nieves-recovery-dialog") == dialog)
+        g_object_set_data(G_OBJECT(window), "nieves-recovery-dialog", NULL);
+    return FALSE;
+}
+
+static void note_offer_recovery(GtkWindow *window)
+{
+    GPtrArray *entries;
+    GString *message;
+    GtkWidget *dialog, *box, *label, *buttons, *later, *recover;
+    dialog = g_object_get_data(G_OBJECT(window), "nieves-recovery-dialog");
+    if (dialog != NULL) {
+        gtk_window_present(GTK_WINDOW(dialog));
+        return;
+    }
+    entries = note_find_orphans();
+    if (entries->len == 0) {
+        g_ptr_array_unref(entries);
+        return;
+    }
+    message = g_string_new("Borradores disponibles:");
+    for (guint index = 0; index < entries->len; index++) {
+        NoteRecovery *entry = g_ptr_array_index(entries, index);
+        g_string_append_printf(message, "\n%s", entry->cwd);
+    }
+    dialog = gtk_window_new();
+    box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    label = gtk_label_new(message->str);
+    buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    later = gtk_button_new_with_label("Más tarde");
+    recover = gtk_button_new_with_label("Recuperar");
+    g_string_free(message, TRUE);
+    gtk_window_set_title(GTK_WINDOW(dialog), "Recuperar notas");
+    gtk_window_set_transient_for(GTK_WINDOW(dialog), window);
+    gtk_window_set_destroy_with_parent(GTK_WINDOW(dialog), TRUE);
+    gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
+    gtk_widget_set_margin_top(box, 18);
+    gtk_widget_set_margin_bottom(box, 18);
+    gtk_widget_set_margin_start(box, 18);
+    gtk_widget_set_margin_end(box, 18);
+    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_box_append(GTK_BOX(box), label);
+    gtk_widget_set_halign(buttons, GTK_ALIGN_END);
+    gtk_box_append(GTK_BOX(buttons), later);
+    gtk_box_append(GTK_BOX(buttons), recover);
+    gtk_box_append(GTK_BOX(box), buttons);
+    gtk_window_set_child(GTK_WINDOW(dialog), box);
+    gtk_window_set_default_widget(GTK_WINDOW(dialog), later);
+    g_object_set_data_full(G_OBJECT(dialog), "note-recovery", entries, (GDestroyNotify)g_ptr_array_unref);
+    g_object_set_data(G_OBJECT(window), "nieves-recovery-dialog", dialog);
+    g_signal_connect(dialog, "close-request", G_CALLBACK(note_recovery_closed), window);
+    g_signal_connect(later, "clicked", G_CALLBACK(on_confirmation_cancel), dialog);
+    g_signal_connect(recover, "clicked", G_CALLBACK(note_recover_clicked), dialog);
+    gtk_window_present(GTK_WINDOW(dialog));
 }
 
 static gboolean receive_image(gint fd, GIOCondition condition, gpointer user_data)
@@ -761,6 +1226,7 @@ static gboolean receive_image(gint fd, GIOCondition condition, gpointer user_dat
     int descriptors[16];
     guint descriptor_count = 0;
     uid_t sender_uid = (uid_t)-1;
+    pid_t sender_pid = -1;
     socklen_t sender_length;
     long clear_pid;
     unsigned long long clear_sequence;
@@ -786,6 +1252,7 @@ static gboolean receive_image(gint fd, GIOCondition condition, gpointer user_dat
             struct ucred credentials;
             memcpy(&credentials, CMSG_DATA(header), sizeof(credentials));
             sender_uid = credentials.uid;
+            sender_pid = credentials.pid;
         }
         if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS && header->cmsg_len >= CMSG_LEN(0)) {
             size_t count = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
@@ -798,6 +1265,30 @@ static gboolean receive_image(gint fd, GIOCondition condition, gpointer user_dat
         return G_SOURCE_CONTINUE;
     }
     path[length] = '\0';
+    if (strcmp(path, "RELOAD") == 0) {
+        int acknowledged = descriptor_count == 0 && strlen(path) == (size_t)length &&
+                           request_terminal_reload(session, sender_uid, sender_pid);
+        for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
+        sendto(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT,
+               (struct sockaddr *)&sender, sender_length);
+        return G_SOURCE_CONTINUE;
+    }
+    if (g_str_has_prefix(path, "rest ")) {
+        int acknowledged = descriptor_count == 0 && strlen(path) == (size_t)length &&
+                           open_requested_rest(session, path + strlen("rest "), sender_uid);
+        for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
+        sendto(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT,
+               (struct sockaddr *)&sender, sender_length);
+        return G_SOURCE_CONTINUE;
+    }
+    if (g_str_has_prefix(path, "note ")) {
+        int acknowledged = descriptor_count == 0 && strlen(path) == (size_t)length &&
+                           open_requested_note(session, path + strlen("note "), sender_uid);
+        for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
+        sendto(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT,
+               (struct sockaddr *)&sender, sender_length);
+        return G_SOURCE_CONTINUE;
+    }
     if (g_str_has_prefix(path, "OPEN_TAB:")) {
         int acknowledged = descriptor_count == 0 && strlen(path) == (size_t)length &&
                            open_requested_tab(session, path + strlen("OPEN_TAB:"), sender_uid);
@@ -836,6 +1327,7 @@ static gboolean receive_image(gint fd, GIOCondition condition, gpointer user_dat
             app_apply_terminal_theme(image_terminal, &state->theme);
             if (GTK_IS_WINDOW(root)) {
                 app_apply_window_opacity(GTK_WINDOW(root), &state->theme);
+                rest_apply_window_theme(GTK_WINDOW(root), &state->theme);
                 gtk_window_set_default_size(GTK_WINDOW(root), state->theme.window_width, state->theme.window_height);
             }
         }
@@ -859,8 +1351,28 @@ static gboolean receive_image(gint fd, GIOCondition condition, gpointer user_dat
              (struct sockaddr *)&sender, sender_length);
         return G_SOURCE_CONTINUE;
     }
-    g_free(pending_image_path);
-    pending_image_path = g_strdup(path);
+    session->pending_width = 0;
+    session->pending_height = 0;
+    if (g_str_has_prefix(path, "IMAGE_SIZE_")) {
+        char *end;
+        const char *value = path + strlen("IMAGE_SIZE_");
+        guint64 width, height;
+        errno = 0;
+        width = g_ascii_strtoull(value, &end, 10);
+        if (errno != 0 || end == value || *end != '_' || width == 0 || width > G_MAXINT) return G_SOURCE_CONTINUE;
+        value = end + 1;
+        errno = 0;
+        height = g_ascii_strtoull(value, &end, 10);
+        if (errno != 0 || end == value || *end != '_' || height == 0 || height > G_MAXINT || end[1] != '/')
+            return G_SOURCE_CONTINUE;
+        session->pending_width = (int)width;
+        session->pending_height = (int)height;
+        g_free(pending_image_path);
+        pending_image_path = g_strdup(end + 1);
+    } else {
+        g_free(pending_image_path);
+        pending_image_path = g_strdup(path);
+    }
     pending_sender = sender;
     pending_sender_length = sender_length;
     display_pending_image(session);
@@ -927,6 +1439,46 @@ static void release_image_channel(ImageSession *session)
 static void close_terminal_session(ImageSession *session)
 {
     session->closing = TRUE;
+    if (session->rest_owner != NULL) {
+        session->rest_owner->response_page = NULL;
+        session->rest_owner->response_view = NULL;
+        session->rest_owner->history_selector = NULL;
+        session->rest_owner->history_model = NULL;
+        session->rest_owner->headers_view = NULL;
+        session->rest_owner->headers_expander = NULL;
+        session->rest_owner->headers_reveal = NULL;
+        session->rest_owner->save_binary = NULL;
+        session->rest_owner->response_status = NULL;
+        session->rest_owner->response_request = NULL;
+        session->rest_owner->history_list = NULL;
+        session->rest_owner = NULL;
+    }
+    if (session->note != NULL) {
+        if (session->note->request_cancel != NULL) g_cancellable_cancel(session->note->request_cancel);
+        if (session->note->response_page != NULL) {
+            GtkWidget *page = session->note->response_page;
+            ImageSession *response = g_object_get_data(G_OBJECT(page), "nieves-session");
+            session->note->response_page = NULL;
+            session->note->response_view = NULL;
+            session->note->history_selector = NULL;
+            session->note->history_model = NULL;
+            session->note->headers_view = NULL;
+            session->note->headers_expander = NULL;
+            session->note->headers_reveal = NULL;
+            session->note->save_binary = NULL;
+            session->note->response_status = NULL;
+            session->note->response_request = NULL;
+            session->note->history_list = NULL;
+            response->rest_owner = NULL;
+            close_tab_page(session->window, page);
+        }
+        if (session->note->timer != 0) {
+            g_source_remove(session->note->timer);
+            session->note->timer = 0;
+        }
+        note_discard_draft(session->note);
+        return;
+    }
     release_image_channel(session);
     if (session->child_pid > 0) kill(session->child_pid, SIGHUP);
 }
@@ -1019,6 +1571,8 @@ static gboolean on_window_close_request(GtkWindow *window, gpointer user_data)
     gboolean active = FALSE;
     (void)user_data;
     dialog = g_object_get_data(G_OBJECT(window), "nieves-confirm-close");
+    if (g_object_get_data(G_OBJECT(window), "nieves-allow-close") == NULL &&
+        note_request_window_close(window)) return TRUE;
     if (dialog == NULL && g_object_get_data(G_OBJECT(window), "nieves-allow-close") == NULL) {
         for (guint group = 0; group < G_N_ELEMENTS(groups) && !active; group++) {
             if (groups[group] == NULL) continue;
@@ -1059,6 +1613,11 @@ static gboolean on_window_close_request(GtkWindow *window, gpointer user_data)
 static void free_image_session(gpointer user_data)
 {
     ImageSession *session = user_data;
+    if (session->note != NULL) {
+        note_free(session->note);
+        g_free(session);
+        return;
+    }
     if (image_terminal != NULL) {
         g_signal_handlers_disconnect_by_data(image_terminal, session);
         g_signal_handlers_disconnect_by_data(gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(image_terminal)), session);
@@ -1151,6 +1710,7 @@ static ImageSession *active_session(GtkWindow *window)
 static char *session_directory(ImageSession *session)
 {
     char *directory = NULL;
+    if (session != NULL && session->note != NULL) return g_strdup(note_directory(session->note));
     if (session != NULL && session->child_pid > 0) {
         char *path = g_strdup_printf("/proc/%ld/cwd", (long)session->child_pid);
         directory = g_file_read_link(path, NULL);
@@ -1159,6 +1719,52 @@ static char *session_directory(ImageSession *session)
             g_clear_pointer(&directory, g_free);
     }
     return directory != NULL ? directory : g_get_current_dir();
+}
+
+static gboolean close_reloaded_window(gpointer data)
+{
+    g_object_set_data(G_OBJECT(data), "nieves-allow-close", GINT_TO_POINTER(1));
+    gtk_window_close(GTK_WINDOW(data));
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean request_terminal_reload(ImageSession *session, uid_t sender_uid, pid_t sender_pid)
+{
+    PreferencesState *state;
+    char *cwd_path, *directory, *executable;
+    char **environment;
+    char *arguments[2];
+    GError *error = NULL;
+    gboolean started;
+    if (sender_uid != getuid() || session->closing || session->window == NULL || session->note != NULL ||
+        session->child_pid <= 0 || sender_pid != session->child_pid ||
+        window_tab_count(session->window) != 1 || session_has_active_process(session)) return FALSE;
+    cwd_path = g_strdup_printf("/proc/%ld/cwd", (long)session->child_pid);
+    directory = g_file_read_link(cwd_path, NULL);
+    g_free(cwd_path);
+    if (directory == NULL || !g_path_is_absolute(directory) || !g_file_test(directory, G_FILE_TEST_IS_DIR) || access(directory, X_OK) != 0) {
+        g_free(directory);
+        return FALSE;
+    }
+    executable = app_project_file("build/nieves-terminal");
+    if (executable == NULL) { g_free(directory); return FALSE; }
+    arguments[0] = executable;
+    arguments[1] = NULL;
+    state = g_object_get_data(G_OBJECT(session->window), "preferences-state");
+    environment = g_get_environ();
+    if (state != NULL && state->profile != NULL)
+        environment = g_environ_setenv(environment, "NIEVES_PROFILE", state->profile, TRUE);
+    started = g_spawn_async(directory, arguments, environment, G_SPAWN_DEFAULT, NULL, NULL, NULL, &error);
+    if (started)
+        g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, close_reloaded_window, g_object_ref(session->window), g_object_unref);
+    else {
+        g_warning("No se pudo reiniciar Nieves: %s", error->message);
+        g_clear_error(&error);
+    }
+    g_strfreev(environment);
+    g_free(executable);
+    g_free(directory);
+    return started;
 }
 
 static GtkWidget *link_dialog(GtkWindow *window, const char *title, const char *message,
@@ -1199,6 +1805,321 @@ static void link_error(GtkWindow *window, const char *message)
 {
     GtkWidget *dialog = link_dialog(window, "No se pudo abrir", message, NULL, NULL);
     gtk_window_present(GTK_WINDOW(dialog));
+}
+
+static const char *note_directory(Note *note)
+{
+    return note->cwd;
+}
+
+static void note_discard_draft(Note *note)
+{
+    if (note->draft != NULL) g_unlink(note->draft);
+    note->draft_pending = FALSE;
+}
+
+static void note_free(Note *note)
+{
+    if (note->timer != 0) g_source_remove(note->timer);
+    if (note->rest_links_tick != 0) gtk_widget_remove_tick_callback(note->session->page, note->rest_links_tick);
+    if (note->lock_fd >= 0) close(note->lock_fd);
+    if (note->css != NULL) {
+        gtk_style_context_remove_provider_for_display(note->display, GTK_STYLE_PROVIDER(note->css));
+        g_object_unref(note->css);
+        g_object_unref(note->display);
+    }
+    g_free(note->cwd);
+    g_free(note->path);
+    g_free(note->planned_path);
+    g_free(note->draft);
+    g_free(note->lock_path);
+    g_clear_object(&note->request_cancel);
+    g_clear_pointer(&note->responses, g_hash_table_unref);
+    g_clear_pointer(&note->secrets, g_hash_table_unref);
+    g_clear_pointer(&note->request_lines, g_hash_table_unref);
+    g_clear_pointer(&note->rest_links, g_ptr_array_unref);
+    g_clear_pointer(&note->history, g_ptr_array_unref);
+    g_clear_pointer(&note->batch_document, req_document_free);
+    g_clear_pointer(&note->batch_dotenv, g_hash_table_unref);
+    g_free(note);
+}
+
+static char *note_text(Note *note)
+{
+    GtkTextIter start, end;
+    gtk_text_buffer_get_bounds(note->buffer, &start, &end);
+    return gtk_text_buffer_get_text(note->buffer, &start, &end, FALSE);
+}
+
+static gboolean note_target_taken(Note *note, const char *path)
+{
+    GtkNotebook *groups[] = {window_notebook(note->session->window, FALSE),
+                             window_notebook(note->session->window, TRUE)};
+    if (g_file_test(path, G_FILE_TEST_EXISTS)) return TRUE;
+    for (guint group = 0; group < G_N_ELEMENTS(groups); group++) {
+        if (groups[group] == NULL) continue;
+        for (int index = 0; index < gtk_notebook_get_n_pages(groups[group]); index++) {
+            GtkWidget *page = gtk_notebook_get_nth_page(groups[group], index);
+            ImageSession *other = g_object_get_data(G_OBJECT(page), "nieves-session");
+            if (other != NULL && other->note != NULL && other->note != note &&
+                (g_strcmp0(other->note->path, path) == 0 || g_strcmp0(other->note->planned_path, path) == 0))
+                return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static char *note_target(Note *note)
+{
+    char *base, *directory, *filename, *path;
+    GDateTime *now;
+    if (note->path != NULL) return g_strdup(note->path);
+    if (note->planned_path != NULL) return g_strdup(note->planned_path);
+    if (note->is_rest) {
+        path = g_build_filename(note->cwd, "requests.rest", NULL);
+        if (note_target_taken(note, path)) {
+            g_free(path);
+            for (guint index = 1; index < 10000; index++) {
+                filename = g_strdup_printf("requests-%u.rest", index);
+                path = g_build_filename(note->cwd, filename, NULL);
+                g_free(filename);
+                if (!note_target_taken(note, path)) break;
+                g_clear_pointer(&path, g_free);
+            }
+        }
+        note->planned_path = g_strdup(path);
+        return path;
+    }
+    base = fnote_base_directory();
+    directory = base != NULL ? fnote_project_directory(base, note->cwd) : NULL;
+    g_free(base);
+    if (directory == NULL) return NULL;
+    now = g_date_time_new_now_local();
+    filename = g_date_time_format(now, "%Y-%m-%d_%H-%M-%S.md");
+    g_date_time_unref(now);
+    path = g_build_filename(directory, filename, NULL);
+    if (note_target_taken(note, path)) {
+        char *original = path;
+        for (guint index = 1; index < 10000; index++) {
+            path = g_strdup_printf("%.*s-%u.md", (int)strlen(original) - 3, original, index);
+            if (!note_target_taken(note, path)) break;
+            g_free(path);
+            path = NULL;
+        }
+        g_free(original);
+    }
+    note->planned_path = g_strdup(path);
+    g_free(filename);
+    g_free(directory);
+    return path;
+}
+
+static void note_title(Note *note)
+{
+    GtkWidget *label = g_object_get_data(G_OBJECT(note->session->page), "nieves-tab-title");
+    char *name = note->is_rest && note->path == NULL ? g_strdup("sin guardar") :
+                 g_path_get_basename(note->is_rest ? note->path : note->cwd);
+    char *title = g_strdup_printf(note->is_rest ? "REST · %s%s" : "📝 nota · %s%s", name, note->dirty ? " ●" : "");
+    if (label != NULL) gtk_label_set_text(GTK_LABEL(label), title);
+    if (note->response_page != NULL) {
+        GtkWidget *response_label = g_object_get_data(G_OBJECT(note->response_page), "nieves-tab-title");
+        char *response_title = g_strdup_printf("Respuesta · %s", name);
+        if (response_label != NULL) gtk_label_set_text(GTK_LABEL(response_label), response_title);
+        g_free(response_title);
+    }
+    g_free(title);
+    g_free(name);
+}
+
+static gboolean note_save(Note *note, GError **error)
+{
+    char *path = note_target(note), *text, *directory;
+    gboolean result;
+    int reserved = -1;
+    if (path == NULL) {
+        g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Configura fnote_dir o el directorio Escritorio");
+        return FALSE;
+    }
+    if (note->path == NULL || note->new_file) {
+        char *original = g_strdup(path);
+        directory = g_path_get_dirname(path);
+        if (g_mkdir_with_parents(directory, 0700) != 0) {
+            g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno), "%s", g_strerror(errno));
+            g_free(directory);
+            g_free(original);
+            g_free(path);
+            return FALSE;
+        }
+        g_free(directory);
+        for (guint index = 0; index < 10000; index++) {
+            if (index > 0 && note->is_rest) break;
+            if (index > 0) {
+                g_free(path);
+                path = g_strdup_printf("%.*s-%u.md", (int)strlen(original) - 3, original, index);
+            }
+            reserved = g_open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+            if (reserved >= 0 || errno != EEXIST) break;
+        }
+        g_free(original);
+        if (reserved < 0) {
+            g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno), "%s", g_strerror(errno));
+            g_free(path);
+            return FALSE;
+        }
+        close(reserved);
+    }
+    text = note_text(note);
+    result = note->is_rest ? g_file_set_contents_full(path, text, -1,
+        G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE, 0600, error)
+        : fnote_write(path, note->cwd, text, error);
+    g_free(text);
+    if (!result && reserved >= 0) g_unlink(path);
+    if (result) {
+        g_free(note->path);
+        note->path = g_strdup(path);
+        g_clear_pointer(&note->planned_path, g_free);
+        note->new_file = FALSE;
+        note->dirty = FALSE;
+        gtk_text_buffer_set_modified(note->buffer, FALSE);
+        note_discard_draft(note);
+        note_title(note);
+    }
+    g_free(path);
+    return result;
+}
+
+static gboolean note_needs_confirmation(Note *note)
+{
+    return note->dirty && gtk_text_buffer_get_char_count(note->buffer) > 0;
+}
+
+static void note_dialog_decide(GtkButton *button, gpointer data)
+{
+    GtkWindow *dialog = data, *window = gtk_window_get_transient_for(dialog);
+    GtkWidget *page = g_object_get_data(G_OBJECT(dialog), "nieves-page");
+    gboolean save = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "save"));
+    GtkNotebook *groups[] = {window_notebook(window, FALSE), window_notebook(window, TRUE)};
+    GError *error = NULL;
+    for (guint group = 0; group < G_N_ELEMENTS(groups); group++) {
+        if (groups[group] == NULL) continue;
+        for (int index = 0; index < gtk_notebook_get_n_pages(groups[group]); index++) {
+            GtkWidget *candidate = gtk_notebook_get_nth_page(groups[group], index);
+            ImageSession *session = g_object_get_data(G_OBJECT(candidate), "nieves-session");
+            if ((page != NULL && page != candidate) || session == NULL || session->note == NULL ||
+                !note_needs_confirmation(session->note)) continue;
+            if (save && !note_save(session->note, &error)) {
+                gtk_label_set_text(GTK_LABEL(g_object_get_data(G_OBJECT(dialog), "note-error")), error->message);
+                g_clear_error(&error);
+                return;
+            }
+        }
+    }
+    if (page != NULL) {
+        g_object_ref(page);
+        gtk_window_close(dialog);
+        close_tab_page(window, page);
+        g_object_unref(page);
+        finish_tab_removal(window);
+    } else {
+        g_object_set_data(G_OBJECT(window), "nieves-allow-close", GINT_TO_POINTER(1));
+        gtk_window_close(dialog);
+        gtk_window_close(window);
+    }
+}
+
+static gboolean note_dialog_closed(GtkWindow *dialog, gpointer data)
+{
+    GtkWindow *window = data;
+    GtkWidget *page = g_object_get_data(G_OBJECT(dialog), "nieves-page");
+    if (page != NULL) g_object_set_data(G_OBJECT(page), "nieves-note-dialog", NULL);
+    else g_object_set_data(G_OBJECT(window), "nieves-note-dialog", NULL);
+    return FALSE;
+}
+
+static void note_show_confirmation(GtkWindow *window, GtkWidget *page, const char *message)
+{
+    GObject *owner = G_OBJECT(page != NULL ? page : GTK_WIDGET(window));
+    GtkWidget *dialog = g_object_get_data(owner, "nieves-note-dialog");
+    GtkWidget *box, *label, *buttons, *cancel, *discard, *save, *error;
+    if (dialog != NULL) {
+        gtk_window_present(GTK_WINDOW(dialog));
+        return;
+    }
+    dialog = gtk_window_new();
+    box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    label = gtk_label_new(message);
+    error = gtk_label_new("");
+    buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    cancel = gtk_button_new_with_label("Cancelar");
+    discard = gtk_button_new_with_label("Descartar");
+    save = gtk_button_new_with_label("Guardar");
+    gtk_window_set_title(GTK_WINDOW(dialog), page != NULL ? "Cerrar nota" : "Cerrar ventana");
+    gtk_window_set_transient_for(GTK_WINDOW(dialog), window);
+    gtk_window_set_destroy_with_parent(GTK_WINDOW(dialog), TRUE);
+    gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
+    gtk_widget_set_margin_top(box, 18);
+    gtk_widget_set_margin_bottom(box, 18);
+    gtk_widget_set_margin_start(box, 18);
+    gtk_widget_set_margin_end(box, 18);
+    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_label_set_selectable(GTK_LABEL(label), TRUE);
+    gtk_box_append(GTK_BOX(box), label);
+    gtk_box_append(GTK_BOX(box), error);
+    gtk_widget_set_halign(buttons, GTK_ALIGN_END);
+    gtk_box_append(GTK_BOX(buttons), cancel);
+    gtk_box_append(GTK_BOX(buttons), discard);
+    gtk_box_append(GTK_BOX(buttons), save);
+    gtk_box_append(GTK_BOX(box), buttons);
+    gtk_window_set_child(GTK_WINDOW(dialog), box);
+    gtk_window_set_default_widget(GTK_WINDOW(dialog), cancel);
+    g_object_set_data(G_OBJECT(dialog), "note-error", error);
+    if (page != NULL) g_object_set_data_full(G_OBJECT(dialog), "nieves-page", g_object_ref(page), g_object_unref);
+    g_object_set_data(G_OBJECT(save), "save", GINT_TO_POINTER(1));
+    g_object_set_data(owner, "nieves-note-dialog", dialog);
+    g_signal_connect(dialog, "close-request", G_CALLBACK(note_dialog_closed), window);
+    g_signal_connect(cancel, "clicked", G_CALLBACK(on_confirmation_cancel), dialog);
+    g_signal_connect(discard, "clicked", G_CALLBACK(note_dialog_decide), dialog);
+    g_signal_connect(save, "clicked", G_CALLBACK(note_dialog_decide), dialog);
+    gtk_window_present(GTK_WINDOW(dialog));
+}
+
+static gboolean note_request_close(ImageSession *session)
+{
+    char *path, *message;
+    if (!note_needs_confirmation(session->note)) return FALSE;
+    path = note_target(session->note);
+    message = g_strdup_printf("Guardar cambios en:\n%s", path != NULL ? path : "Destino no configurado");
+    note_show_confirmation(session->window, session->page, message);
+    g_free(message);
+    g_free(path);
+    return TRUE;
+}
+
+static gboolean note_request_window_close(GtkWindow *window)
+{
+    GtkNotebook *groups[] = {window_notebook(window, FALSE), window_notebook(window, TRUE)};
+    GString *message = g_string_new("Notas sin guardar:\n");
+    gboolean pending = FALSE, active = FALSE;
+    for (guint group = 0; group < G_N_ELEMENTS(groups); group++) {
+        if (groups[group] == NULL) continue;
+        for (int index = 0; index < gtk_notebook_get_n_pages(groups[group]); index++) {
+            GtkWidget *page = gtk_notebook_get_nth_page(groups[group], index);
+            ImageSession *session = g_object_get_data(G_OBJECT(page), "nieves-session");
+            if (session == NULL) continue;
+            if (session->note != NULL && note_needs_confirmation(session->note)) {
+                char *path = note_target(session->note);
+                g_string_append_printf(message, "\n%s", path != NULL ? path : "Destino no configurado");
+                g_free(path);
+                pending = TRUE;
+            } else if (session->note == NULL && session_has_active_process(session)) active = TRUE;
+        }
+    }
+    if (pending) {
+        if (active) g_string_append(message, "\n\nLos procesos de las terminales pueden terminar.");
+        note_show_confirmation(window, NULL, message->str);
+    }
+    g_string_free(message, TRUE);
+    return pending;
 }
 
 static gboolean valid_web_url(const char *text)
@@ -1392,6 +2313,7 @@ static gboolean session_has_active_process(ImageSession *session)
 static void request_close_tab(ImageSession *session)
 {
     GtkWidget *dialog = g_object_get_data(G_OBJECT(session->page), "nieves-confirm-close");
+    if (session->note != NULL && note_request_close(session)) return;
     if (dialog == NULL && !session_has_active_process(session)) {
         GtkWindow *window = session->window;
         close_tab_page(window, session->page);
@@ -1440,7 +2362,7 @@ static void install_group_focus(ImageSession *session)
 {
     GtkEventController *focus = gtk_event_controller_focus_new();
     g_signal_connect(focus, "enter", G_CALLBACK(on_terminal_focus_enter), session);
-    gtk_widget_add_controller(GTK_WIDGET(session->terminal), focus);
+    gtk_widget_add_controller(session_focus_widget(session), focus);
 }
 
 static ImageSession *split_drop_session(GtkDropTarget *target, GtkWindow *window)
@@ -1488,7 +2410,7 @@ static void split_drop_leave(GtkDropTarget *target, gpointer user_data)
         for (int index = 0; index < gtk_notebook_get_n_pages(groups[group]); index++) {
             GtkWidget *page = gtk_notebook_get_nth_page(groups[group], index);
             ImageSession *session = g_object_get_data(G_OBJECT(page), "nieves-session");
-            GtkWidget *overlay = session != NULL ? gtk_widget_get_parent(GTK_WIDGET(session->layer)) : NULL;
+            GtkWidget *overlay = session != NULL && session->layer != NULL ? gtk_widget_get_parent(GTK_WIDGET(session->layer)) : NULL;
             GtkWidget *indicator = overlay != NULL ? g_object_get_data(G_OBJECT(overlay), "nieves-split-indicator") : NULL;
             if (indicator != NULL) gtk_widget_set_visible(indicator, FALSE);
         }
@@ -1577,7 +2499,7 @@ static void set_group_split_drop(GtkNotebook *notebook, gboolean enabled)
     for (int index = 0; index < gtk_notebook_get_n_pages(notebook); index++) {
         GtkWidget *page = gtk_notebook_get_nth_page(notebook, index);
         ImageSession *session = g_object_get_data(G_OBJECT(page), "nieves-session");
-        GtkWidget *overlay = session != NULL ? gtk_widget_get_parent(GTK_WIDGET(session->layer)) : NULL;
+        GtkWidget *overlay = session != NULL && session->layer != NULL ? gtk_widget_get_parent(GTK_WIDGET(session->layer)) : NULL;
         GtkEventController *target = overlay != NULL ? g_object_get_data(G_OBJECT(overlay), "nieves-split-drop") : NULL;
         if (overlay == NULL) continue;
         if (!enabled && target != NULL) {
@@ -1628,7 +2550,11 @@ static GtkWidget *create_tab_label(ImageSession *session)
     gtk_widget_add_css_class(close, "flat");
     gtk_widget_set_valign(close, GTK_ALIGN_CENTER);
     gtk_widget_set_focus_on_click(close, FALSE);
-    gtk_box_append(GTK_BOX(label), gtk_label_new("Terminal"));
+    {
+        GtkWidget *title = gtk_label_new("Terminal");
+        gtk_box_append(GTK_BOX(label), title);
+        g_object_set_data(G_OBJECT(session->page), "nieves-tab-title", title);
+    }
     gtk_box_append(GTK_BOX(label), close);
     g_signal_connect(close, "clicked", G_CALLBACK(tab_close_clicked), session);
     gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(menu), GDK_BUTTON_SECONDARY);
@@ -1703,12 +2629,13 @@ static GtkNotebook *create_tab_group(GtkWindow *window)
     return notebook;
 }
 
-static GtkNotebook *create_split_group(GtkWindow *window)
+static GtkNotebook *create_split_group_internal(GtkWindow *window, gboolean allow_single)
 {
     GtkNotebook *left = window_notebook(window, FALSE), *right;
     GtkWidget *paned;
     int width;
-    if (left == NULL || window_notebook(window, TRUE) != NULL || gtk_notebook_get_n_pages(left) < 2) return NULL;
+    if (left == NULL || window_notebook(window, TRUE) != NULL ||
+        gtk_notebook_get_n_pages(left) < (allow_single ? 1 : 2)) return NULL;
     width = gtk_widget_get_width(GTK_WIDGET(left));
     set_group_split_drop(left, FALSE);
     right = create_tab_group(window);
@@ -1728,12 +2655,1306 @@ static GtkNotebook *create_split_group(GtkWindow *window)
     gtk_notebook_set_show_tabs(right, TRUE);
     {
         ImageSession *active = active_session(window);
-        int minimum = active != NULL ? MAX((int)vte_terminal_get_char_width(active->terminal), 1) * 20 : 160;
+        int minimum = active != NULL && active->terminal != NULL ? MAX((int)vte_terminal_get_char_width(active->terminal), 1) * 20 : 160;
         gtk_widget_set_size_request(GTK_WIDGET(left), minimum, -1);
         gtk_widget_set_size_request(GTK_WIDGET(right), minimum, -1);
     }
     g_object_unref(left);
     return right;
+}
+
+static GtkNotebook *create_split_group(GtkWindow *window)
+{
+    return create_split_group_internal(window, FALSE);
+}
+
+static char *note_cache_directory(void)
+{
+    const char *cache = g_getenv("XDG_CACHE_HOME");
+    char *base, *directory;
+    base = cache != NULL && g_path_is_absolute(cache) ? g_strdup(cache) :
+        g_build_filename(g_get_home_dir(), ".cache", NULL);
+    directory = g_build_filename(base, "nieves-terminal", "fnote", NULL);
+    g_free(base);
+    return directory;
+}
+
+static gboolean note_prepare_draft(Note *note, GError **error)
+{
+    char *directory, *id, *name;
+    if (note->lock_fd >= 0) return TRUE;
+    directory = note_cache_directory();
+    if (g_mkdir_with_parents(directory, 0700) != 0) {
+        g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno), "%s", g_strerror(errno));
+        g_free(directory);
+        return FALSE;
+    }
+    id = g_uuid_string_random();
+    name = g_strconcat(id, note->is_rest ? ".rest.md" : ".md", NULL);
+    note->draft = g_build_filename(directory, name, NULL);
+    note->lock_path = g_strconcat(note->draft, ".lock", NULL);
+    note->lock_fd = g_open(note->lock_path, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (note->lock_fd < 0 || flock(note->lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno), "%s", g_strerror(errno));
+        if (note->lock_fd >= 0) close(note->lock_fd);
+        note->lock_fd = -1;
+        g_clear_pointer(&note->draft, g_free);
+        g_clear_pointer(&note->lock_path, g_free);
+    }
+    g_free(name);
+    g_free(id);
+    g_free(directory);
+    return note->lock_fd >= 0;
+}
+
+static gboolean note_autosave(gpointer data)
+{
+    Note *note = data;
+    GError *error = NULL;
+    char *text;
+    if (!note->draft_pending) return G_SOURCE_CONTINUE;
+    if (!note_prepare_draft(note, &error)) goto failed;
+    text = note_text(note);
+    if (note->is_rest) {
+        const char *target = note->path != NULL ? note->path : note->planned_path;
+        char *encoded = g_base64_encode((const guchar *)(target != NULL ? target : ""),
+                                        target != NULL ? strlen(target) : 0);
+        char *wrapped = g_strdup_printf("REST-DRAFT-1 %d%s\n%s", note->new_file, encoded, text);
+        g_free(encoded);
+        g_free(text);
+        text = wrapped;
+    }
+    if (note->is_rest) {
+        char *contents = g_strdup_printf("<!-- fnote: %s -->\n%s", note->cwd, text);
+        gboolean written = g_file_set_contents_full(note->draft, contents, -1,
+            G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE, 0600, &error);
+        g_free(contents);
+        if (!written) {
+            g_free(text);
+            goto failed;
+        }
+    } else if (!fnote_write(note->draft, note->cwd, text, &error)) {
+        g_free(text);
+        goto failed;
+    }
+    g_free(text);
+    note->draft_pending = FALSE;
+    gtk_label_set_text(GTK_LABEL(note->status), "");
+    return G_SOURCE_CONTINUE;
+failed:
+    {
+        char *message = g_strdup_printf("No se pudo guardar el borrador: %s", error->message);
+        gtk_label_set_text(GTK_LABEL(note->status), message);
+        g_free(message);
+    }
+    g_clear_error(&error);
+    return G_SOURCE_CONTINUE;
+}
+
+static void note_changed(GtkTextBuffer *buffer, gpointer data)
+{
+    Note *note = data;
+    (void)buffer;
+    note->dirty = TRUE;
+    note->draft_pending = TRUE;
+    if (note->is_rest) {
+        note->request_lines_dirty = TRUE;
+        note->rest_links_dirty = TRUE;
+    }
+    note_title(note);
+}
+
+static void note_insert_text(GtkTextBuffer *buffer, GtkTextIter *location, char *text, int length, gpointer data)
+{
+    Note *note = data;
+    (void)location;
+    (void)text;
+    if (length < 0 || (gsize)length > FNOTE_MAX_BYTES - note->bytes) {
+        g_signal_stop_emission_by_name(buffer, "insert-text");
+        gtk_label_set_text(GTK_LABEL(note->status), "Límite de 10 MB alcanzado");
+        return;
+    }
+    note->bytes += (gsize)length;
+}
+
+static void note_delete_range(GtkTextBuffer *buffer, GtkTextIter *start, GtkTextIter *end, gpointer data)
+{
+    Note *note = data;
+    char *text = gtk_text_buffer_get_text(buffer, start, end, FALSE);
+    note->bytes -= MIN(note->bytes, strlen(text));
+    g_free(text);
+}
+
+static void note_search_next(GtkSearchEntry *entry, gpointer data)
+{
+    Note *note = data;
+    GtkTextIter start, match_start, match_end;
+    const char *text = gtk_editable_get_text(GTK_EDITABLE(entry));
+    if (*text == '\0') return;
+    gtk_text_buffer_get_iter_at_mark(note->buffer, &start, gtk_text_buffer_get_insert(note->buffer));
+    if (!gtk_text_iter_forward_search(&start, text, GTK_TEXT_SEARCH_TEXT_ONLY, &match_start, &match_end, NULL)) {
+        gtk_text_buffer_get_start_iter(note->buffer, &start);
+        if (!gtk_text_iter_forward_search(&start, text, GTK_TEXT_SEARCH_TEXT_ONLY, &match_start, &match_end, NULL)) {
+            gtk_label_set_text(GTK_LABEL(note->status), "Sin coincidencias");
+            return;
+        }
+    }
+    gtk_label_set_text(GTK_LABEL(note->status), "");
+    gtk_text_buffer_select_range(note->buffer, &match_end, &match_start);
+    gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(note->view), &match_start, 0.1, FALSE, 0, 0);
+}
+
+static void note_paste_received(GObject *source, GAsyncResult *result, gpointer data)
+{
+    GtkWidget *page = data;
+    ImageSession *session = g_object_get_data(G_OBJECT(page), "nieves-session");
+    GError *error = NULL;
+    char *text = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(source), result, &error);
+    if (session != NULL && !session->closing && session->note != NULL && text != NULL) {
+        Note *note = session->note;
+        GtkTextIter start, end;
+        gsize selected = 0;
+        if (gtk_text_buffer_get_selection_bounds(note->buffer, &start, &end)) {
+            char *selection = gtk_text_buffer_get_text(note->buffer, &start, &end, FALSE);
+            selected = strlen(selection);
+            g_free(selection);
+        }
+        if (strlen(text) > FNOTE_MAX_BYTES - (note->bytes - MIN(note->bytes, selected)))
+            gtk_label_set_text(GTK_LABEL(note->status), "Límite de 10 MB alcanzado");
+        else {
+            gtk_text_buffer_begin_user_action(note->buffer);
+            gtk_text_buffer_delete_selection(note->buffer, TRUE, TRUE);
+            gtk_text_buffer_insert_at_cursor(note->buffer, text, -1);
+            gtk_text_buffer_end_user_action(note->buffer);
+        }
+    }
+    g_clear_error(&error);
+    g_free(text);
+    g_object_unref(page);
+}
+
+typedef struct {
+    GtkWidget *page;
+    char *name;
+    char *method;
+    char *url;
+    char *curl;
+    ReqRequest request;
+    char *origin;
+    gboolean save_history;
+} RestPending;
+
+static char *rest_redact(Note *note, const char *input)
+{
+    GHashTableIter iter;
+    gpointer value;
+    char *result = g_strdup(input);
+    g_hash_table_iter_init(&iter, note->secrets);
+    while (g_hash_table_iter_next(&iter, &value, NULL)) {
+        const char *secret = value;
+        char **parts, *replacement;
+        if (*secret == '\0') continue;
+        parts = g_strsplit(result, secret, -1);
+        replacement = g_strjoinv("[oculto]", parts);
+        g_strfreev(parts);
+        g_free(result);
+        result = replacement;
+    }
+    return result;
+}
+
+static void rest_add_secret(Note *note, const char *secret)
+{
+    JsonNode *node;
+    JsonGenerator *generator;
+    char *encoded, *json;
+    gsize length;
+    if (secret == NULL || *secret == '\0') return;
+    g_hash_table_add(note->secrets, g_strdup(secret));
+    encoded = g_uri_escape_string(secret, NULL, FALSE);
+    if (encoded != NULL && *encoded != '\0') g_hash_table_add(note->secrets, encoded);
+    else g_free(encoded);
+    node = json_node_new(JSON_NODE_VALUE);
+    json_node_set_string(node, secret);
+    generator = json_generator_new();
+    json_generator_set_root(generator, node);
+    json = json_generator_to_data(generator, &length);
+    if (json != NULL && length > 2) g_hash_table_add(note->secrets, g_strndup(json + 1, length - 2));
+    g_free(json);
+    g_object_unref(generator);
+    json_node_free(node);
+}
+
+static void rest_collect_secrets(Note *note, GHashTable *dotenv, const char *text)
+{
+    GHashTableIter iter;
+    gpointer value;
+    GRegex *regex;
+    GMatchInfo *match;
+    g_hash_table_iter_init(&iter, dotenv);
+    while (g_hash_table_iter_next(&iter, NULL, &value))
+        rest_add_secret(note, value);
+    regex = g_regex_new("\\{\\{\\s*\\$processEnv\\s+([^}[:space:]]+)\\s*\\}\\}", 0, 0, NULL);
+    g_regex_match(regex, text, 0, &match);
+    while (g_match_info_matches(match)) {
+        char *name = g_match_info_fetch(match, 1);
+        const char *secret = g_getenv(name);
+        rest_add_secret(note, secret);
+        g_free(name);
+        g_match_info_next(match, NULL);
+    }
+    g_match_info_free(match);
+    g_regex_unref(regex);
+}
+
+static void rest_history_selected(GObject *object, GParamSpec *property, gpointer data)
+{
+    Note *note = data;
+    guint index = gtk_drop_down_get_selected(GTK_DROP_DOWN(object));
+    (void)property;
+    if (index < note->history->len && note->response_view != NULL) {
+        RestRecord *record = g_ptr_array_index(note->history, index);
+        char *label = g_strdup_printf("Headers (%u)", record->header_count);
+        PreferencesState *preferences = g_object_get_data(G_OBJECT(note->session->window), "preferences-state");
+        ReqColor category = record->status < 300 ? REQ_STATUS_2XX : record->status < 400 ? REQ_STATUS_3XX :
+                    record->status < 500 ? REQ_STATUS_4XX : REQ_STATUS_5XX;
+        const char *fallback = category == REQ_STATUS_2XX ? "#83f28f" : category == REQ_STATUS_3XX ? "#70bdff" :
+                       category == REQ_STATUS_4XX ? "#ffc45e" : "#ff8189";
+        char *color = rest_color(preferences != NULL ? preferences->theme.req_colors[category] : "", fallback);
+        char *markup = g_markup_printf_escaped("<span foreground=\"%s\">%s</span>", color, record->summary);
+        gtk_source_buffer_set_language(GTK_SOURCE_BUFFER(gtk_text_view_get_buffer(GTK_TEXT_VIEW(note->response_view))),
+            record->is_json ? gtk_source_language_manager_get_language(gtk_source_language_manager_get_default(), "json") : NULL);
+        gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(note->response_view)), record->display, -1);
+        gtk_label_set_text(GTK_LABEL(note->response_request), record->request_line);
+        gtk_label_set_markup(GTK_LABEL(note->response_status), markup);
+        gtk_expander_set_label(GTK_EXPANDER(note->headers_expander), label);
+        gtk_widget_set_visible(note->headers_expander, TRUE);
+        gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(note->headers_view)),
+            gtk_check_button_get_active(GTK_CHECK_BUTTON(note->headers_reveal)) ? record->headers_visible : record->headers_hidden, -1);
+        gtk_widget_set_sensitive(note->save_binary, record->binary_body != NULL);
+        g_free(markup);
+        g_free(color);
+        g_free(label);
+    }
+}
+
+static void rest_history_activated(GtkListBox *list, GtkListBoxRow *row, gpointer data)
+{
+    Note *note = data;
+    const char *request = g_object_get_data(G_OBJECT(row), "rest-request");
+    guint index = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(row), "rest-session-index"));
+    GtkWidget *popover = gtk_widget_get_ancestor(GTK_WIDGET(list), GTK_TYPE_POPOVER);
+    if (request != NULL) {
+        GtkTextIter end;
+        gtk_text_buffer_get_end_iter(note->buffer, &end);
+        gtk_text_buffer_begin_user_action(note->buffer);
+        if (gtk_text_iter_get_offset(&end) > 0) gtk_text_buffer_insert(note->buffer, &end, "\n###\n", -1);
+        gtk_text_buffer_insert(note->buffer, &end, request, -1);
+        gtk_text_buffer_end_user_action(note->buffer);
+    } else if (index > 0) gtk_drop_down_set_selected(GTK_DROP_DOWN(note->history_selector), index - 1);
+    if (popover != NULL) gtk_popover_popdown(GTK_POPOVER(popover));
+}
+
+static void rest_rebuild_history(Note *note)
+{
+    GtkWidget *child;
+    PreferencesState *preferences = g_object_get_data(G_OBJECT(note->session->window), "preferences-state");
+    if (note->history_list == NULL) return;
+    while ((child = gtk_widget_get_first_child(note->history_list)) != NULL)
+        gtk_list_box_remove(GTK_LIST_BOX(note->history_list), child);
+    if (note->history->len > 0) {
+        GtkWidget *header = gtk_label_new("Respuestas de sesión");
+        GtkWidget *header_row = gtk_list_box_row_new();
+        gtk_label_set_xalign(GTK_LABEL(header), 0);
+        gtk_widget_set_margin_start(header, 8);
+        gtk_widget_set_margin_top(header, 8);
+        gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(header_row), header);
+        gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(header_row), FALSE);
+        gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(header_row), FALSE);
+        gtk_list_box_append(GTK_LIST_BOX(note->history_list), header_row);
+    }
+    for (guint index = note->history->len; index > 0; index--) {
+        RestRecord *record = g_ptr_array_index(note->history, index - 1);
+        GtkWidget *label = gtk_label_new(record->label);
+        GtkWidget *row = gtk_list_box_row_new();
+        g_object_set_data(G_OBJECT(row), "rest-session-index", GUINT_TO_POINTER(index));
+        gtk_label_set_xalign(GTK_LABEL(label), 0);
+        gtk_widget_set_margin_top(label, 6);
+        gtk_widget_set_margin_bottom(label, 6);
+        gtk_widget_set_margin_start(label, 8);
+        gtk_widget_set_margin_end(label, 8);
+        gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), label);
+        gtk_list_box_append(GTK_LIST_BOX(note->history_list), row);
+    }
+    if (preferences != NULL && preferences->theme.req_history) {
+        GError *error = NULL;
+        GPtrArray *entries = req_history_load(&error);
+        const char *origin = note->path != NULL ? note->path : note->cwd;
+        gboolean heading = FALSE;
+        if (entries != NULL) {
+            for (guint index = 0; index < entries->len; index++) {
+                ReqHistoryEntry *entry = g_ptr_array_index(entries, index);
+                GString *text;
+                GtkWidget *label, *row;
+                char *title;
+                if (g_strcmp0(entry->origin, origin) != 0) continue;
+                if (!heading) {
+                    GtkWidget *header = gtk_label_new("Historial de peticiones");
+                    GtkWidget *header_row = gtk_list_box_row_new();
+                    gtk_label_set_xalign(GTK_LABEL(header), 0);
+                    gtk_widget_set_margin_start(header, 8);
+                    gtk_widget_set_margin_top(header, 8);
+                    gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(header_row), header);
+                    gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(header_row), FALSE);
+                    gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(header_row), FALSE);
+                    gtk_list_box_append(GTK_LIST_BOX(note->history_list), header_row);
+                    heading = TRUE;
+                }
+                text = g_string_new(NULL);
+                if (entry->name != NULL) g_string_append_printf(text, "# @name %s\n", entry->name);
+                g_string_append_printf(text, "%s %s\n", entry->method, entry->url);
+                for (guint header = 0; header < entry->headers->len; header++)
+                    g_string_append_printf(text, "%s\n", (char *)g_ptr_array_index(entry->headers, header));
+                if (entry->body != NULL) g_string_append_printf(text, "\n%s\n", entry->body);
+                title = g_strdup_printf("%s %s · %u · ×%u%s", entry->method, entry->url, entry->status, entry->count,
+                                        entry->masked ? " · valores ocultos" : "");
+                label = gtk_label_new(title);
+                row = gtk_list_box_row_new();
+                gtk_label_set_xalign(GTK_LABEL(label), 0);
+                gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+                gtk_widget_set_margin_start(label, 8);
+                gtk_widget_set_margin_top(label, 6);
+                gtk_widget_set_margin_bottom(label, 6);
+                gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), label);
+                g_object_set_data_full(G_OBJECT(row), "rest-request", g_string_free(text, FALSE), g_free);
+                gtk_list_box_append(GTK_LIST_BOX(note->history_list), row);
+                g_free(title);
+            }
+            g_ptr_array_unref(entries);
+        }
+        g_clear_error(&error);
+    }
+}
+
+static void rest_reveal_headers(GtkCheckButton *button, gpointer data)
+{
+    Note *note = data;
+    (void)button;
+    rest_history_selected(G_OBJECT(note->history_selector), NULL, note);
+}
+
+static void rest_copy_body(GtkButton *button, gpointer data)
+{
+    Note *note = data;
+    guint index = gtk_drop_down_get_selected(GTK_DROP_DOWN(note->history_selector));
+    (void)button;
+    if (index < note->history->len) {
+        RestRecord *record = g_ptr_array_index(note->history, index);
+        gdk_clipboard_set_text(gtk_widget_get_clipboard(note->response_view), record->body);
+    }
+}
+
+static void rest_copy_curl(GtkButton *button, gpointer data)
+{
+    Note *note = data;
+    guint index = gtk_drop_down_get_selected(GTK_DROP_DOWN(note->history_selector));
+    (void)button;
+    if (index < note->history->len) {
+        RestRecord *record = g_ptr_array_index(note->history, index);
+        gdk_clipboard_set_text(gtk_widget_get_clipboard(note->response_view), record->curl);
+    }
+}
+
+static void rest_save_binary_finished(GObject *source, GAsyncResult *result, gpointer data)
+{
+    GBytes *bytes = data;
+    GError *error = NULL;
+    GFile *file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source), result, &error);
+    if (file != NULL) {
+        gsize length;
+        const char *contents = g_bytes_get_data(bytes, &length);
+        if (!g_file_replace_contents(file, contents, length, NULL, FALSE,
+                                     G_FILE_CREATE_PRIVATE | G_FILE_CREATE_REPLACE_DESTINATION,
+                                     NULL, NULL, &error))
+            g_warning("No se pudo guardar la respuesta: %s", error->message);
+        g_object_unref(file);
+    }
+    g_clear_error(&error);
+    g_bytes_unref(bytes);
+}
+
+static void rest_save_binary(GtkButton *button, gpointer data)
+{
+    Note *note = data;
+    guint index = gtk_drop_down_get_selected(GTK_DROP_DOWN(note->history_selector));
+    (void)button;
+    if (index < note->history->len) {
+        RestRecord *record = g_ptr_array_index(note->history, index);
+        if (record->binary_body != NULL) {
+            GtkFileDialog *dialog = gtk_file_dialog_new();
+            gtk_file_dialog_set_title(dialog, "Guardar respuesta");
+            gtk_file_dialog_set_initial_name(dialog, "respuesta.bin");
+            gtk_file_dialog_save(dialog, note->session->window, NULL, rest_save_binary_finished,
+                                 g_bytes_ref(record->binary_body));
+            g_object_unref(dialog);
+        }
+    }
+}
+
+static void rest_clear_responses(GtkButton *button, gpointer data)
+{
+    Note *note = data;
+    (void)button;
+    g_hash_table_remove_all(note->responses);
+    g_ptr_array_set_size(note->history, 0);
+    gtk_string_list_splice(note->history_model, 0, g_list_model_get_n_items(G_LIST_MODEL(note->history_model)), NULL);
+    gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(note->response_view)), "", -1);
+    gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(note->headers_view)), "", -1);
+    gtk_expander_set_label(GTK_EXPANDER(note->headers_expander), "Headers (0)");
+    gtk_widget_set_sensitive(note->save_binary, FALSE);
+    gtk_label_set_text(GTK_LABEL(note->response_status), "");
+    gtk_label_set_text(GTK_LABEL(note->response_request), "");
+    rest_rebuild_history(note);
+}
+
+static char *rest_color(const char *value, const char *fallback)
+{
+    GdkRGBA color;
+    if (!gdk_rgba_parse(&color, value != NULL && *value != '\0' ? value : fallback) &&
+        !gdk_rgba_parse(&color, fallback)) gdk_rgba_parse(&color, "#e8e8e8");
+    return g_strdup_printf("#%02x%02x%02x", (unsigned)(color.red * 255 + 0.5),
+                           (unsigned)(color.green * 255 + 0.5), (unsigned)(color.blue * 255 + 0.5));
+}
+
+static void rest_apply_window_theme(GtkWindow *window, const Theme *theme)
+{
+    static const char *const styles[] = {
+        "nieves-rest:method", "nieves-rest:url", "nieves-rest:variable", "nieves-rest:header",
+        "nieves-rest:comment", "nieves-rest:separator", "", "", "", "", "",
+        "json:keyname", "json:string", "json:decimal", "json:boolean"
+    };
+    char *directory = g_dir_make_tmp("nieves-rest-theme-XXXXXX", NULL);
+    char *path = directory != NULL ? g_build_filename(directory, "rest.xml", NULL) : NULL;
+    char *foreground = rest_color(theme->terminal_foreground, "#e8e8e8");
+    char *background = rest_color(theme->terminal_background, "#101010");
+    GString *xml = g_string_new("<?xml version=\"1.0\" encoding=\"UTF-8\"?><style-scheme id=\"nieves-rest-theme\" name=\"REST\" version=\"1.0\">");
+    GtkSourceStyleSchemeManager *manager = gtk_source_style_scheme_manager_new();
+    GtkSourceStyleScheme *scheme = NULL;
+    g_string_append_printf(xml, "<style name=\"text\" foreground=\"%s\" background=\"%s\"/>", foreground, background);
+    for (int index = 0; index < REQ_COLOR_COUNT; index++) {
+        char *color;
+        if (*styles[index] == '\0') continue;
+        color = rest_color(theme->req_colors[index], foreground);
+        g_string_append_printf(xml, "<style name=\"%s\" foreground=\"%s\"/>", styles[index], color);
+        if (index == REQ_JSON_NUMBER)
+            g_string_append_printf(xml, "<style name=\"json:float\" foreground=\"%s\"/>", color);
+        if (index == REQ_JSON_LITERAL)
+            g_string_append_printf(xml, "<style name=\"json:null-value\" foreground=\"%s\"/>", color);
+        g_free(color);
+    }
+    g_string_append(xml, "</style-scheme>");
+    if (path != NULL && g_file_set_contents(path, xml->str, -1, NULL)) {
+        const char *paths[] = {directory, NULL};
+        gtk_source_style_scheme_manager_set_search_path(manager, paths);
+        scheme = gtk_source_style_scheme_manager_get_scheme(manager, "nieves-rest-theme");
+    }
+    for (int group = 0; group < 2; group++) {
+        GtkNotebook *notebook = window_notebook(window, group != 0);
+        if (notebook == NULL) continue;
+        for (int index = 0; index < gtk_notebook_get_n_pages(notebook); index++) {
+            GtkWidget *page = gtk_notebook_get_nth_page(notebook, index);
+            ImageSession *session = g_object_get_data(G_OBJECT(page), "nieves-session");
+            Note *note = session != NULL ? session->note : NULL;
+            if (note != NULL && note->is_rest) {
+                char *class_name = g_strdup_printf("fnote-%p", (void *)note);
+                char *family = g_strescape(theme->font_family, NULL);
+                char *send_color = rest_color(theme->req_colors[REQ_SEND], "#83f28f");
+                char *css = g_strdup_printf("textview.%s, textview.%s text { font-family: \"%s\"; font-size: %dpt; color: %s; background-color: %s; } "
+                                            "button.%s { font-family: \"%s\"; font-size: %dpt; color: %s; }",
+                                            class_name, class_name, family, MAX(theme->font_size, 1), foreground, background,
+                                            class_name, family, MAX(theme->font_size, 1), send_color);
+                if (note->css == NULL) {
+                    note->css = gtk_css_provider_new();
+                    note->display = g_object_ref(gtk_widget_get_display(note->view));
+                    gtk_style_context_add_provider_for_display(note->display, GTK_STYLE_PROVIDER(note->css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+                }
+                gtk_widget_add_css_class(note->view, class_name);
+                if (note->response_view != NULL) gtk_widget_add_css_class(note->response_view, class_name);
+            #if GTK_CHECK_VERSION(4, 12, 0)
+                gtk_css_provider_load_from_string(note->css, css);
+            #else
+                gtk_css_provider_load_from_data(note->css, css, -1);
+            #endif
+                if (scheme != NULL) gtk_source_buffer_set_style_scheme(GTK_SOURCE_BUFFER(note->buffer), scheme);
+                gtk_widget_queue_draw(note->view);
+                if (scheme != NULL && note->response_view != NULL)
+                    gtk_source_buffer_set_style_scheme(GTK_SOURCE_BUFFER(gtk_text_view_get_buffer(GTK_TEXT_VIEW(note->response_view))), scheme);
+                if (note->response_view != NULL) {
+                    GtkTextBuffer *response_buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(note->response_view));
+                    GtkTextTag *error_tag = gtk_text_tag_table_lookup(gtk_text_buffer_get_tag_table(response_buffer), "rest-error");
+                    if (error_tag != NULL) {
+                        char *error_color = rest_color(theme->req_colors[REQ_STATUS_5XX], "#ff8189");
+                        g_object_set(error_tag, "foreground", error_color, NULL);
+                        g_free(error_color);
+                    }
+                    if (note->response_status != NULL && *gtk_label_get_text(GTK_LABEL(note->response_status)) != '\0')
+                        rest_history_selected(G_OBJECT(note->history_selector), NULL, note);
+                }
+                g_free(css);
+                g_free(send_color);
+                g_free(family);
+                g_free(class_name);
+            }
+        }
+    }
+    g_object_unref(manager);
+    if (path != NULL) g_remove(path);
+    if (directory != NULL) g_rmdir(directory);
+    g_free(path);
+    g_free(directory);
+    g_free(foreground);
+    g_free(background);
+    g_string_free(xml, TRUE);
+}
+
+static void rest_open_panel(Note *note)
+{
+    GtkWindow *window = note->session->window;
+    GtkNotebook *left = window_notebook(window, FALSE), *right = window_notebook(window, TRUE), *target;
+    ImageSession *response;
+    GtkWidget *page, *view, *scroll, *title, *toolbar, *copy, *curl, *clear, *headers_box, *history, *popover, *history_box, *history_scroll;
+    if (note->response_page != NULL) return;
+    if (right == NULL) right = create_split_group_internal(window, TRUE);
+    if (right == NULL) return;
+    target = note->session->notebook == left ? right : left;
+    response = g_new0(ImageSession, 1);
+    page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    view = gtk_source_view_new();
+    scroll = gtk_scrolled_window_new();
+    toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    copy = search_button("edit-copy-symbolic", "Copiar cuerpo");
+    curl = search_button("utilities-terminal-symbolic", "Copiar como curl");
+    clear = search_button("edit-clear-all-symbolic", "Limpiar respuestas");
+    note->save_binary = search_button("document-save-symbolic", "Guardar body");
+    gtk_widget_set_sensitive(note->save_binary, FALSE);
+    note->history_model = gtk_string_list_new(NULL);
+    for (guint index = 0; index < note->history->len; index++) {
+        RestRecord *record = g_ptr_array_index(note->history, index);
+        gtk_string_list_append(note->history_model, record->label);
+    }
+    note->history_selector = gtk_drop_down_new(G_LIST_MODEL(note->history_model), NULL);
+    history = gtk_menu_button_new();
+    gtk_menu_button_set_label(GTK_MENU_BUTTON(history), "Historial");
+    popover = gtk_popover_new();
+    history_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    note->history_list = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(note->history_list), GTK_SELECTION_NONE);
+    g_signal_connect(note->history_list, "row-activated", G_CALLBACK(rest_history_activated), note);
+    history_scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(history_scroll), 320);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(history_scroll), TRUE);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(history_scroll), note->history_list);
+    gtk_box_append(GTK_BOX(history_box), history_scroll);
+    gtk_widget_set_visible(note->history_selector, FALSE);
+    gtk_box_append(GTK_BOX(history_box), note->history_selector);
+    gtk_popover_set_child(GTK_POPOVER(popover), history_box);
+    gtk_menu_button_set_popover(GTK_MENU_BUTTON(history), popover);
+    note->response_status = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(note->response_status), 0);
+    gtk_label_set_ellipsize(GTK_LABEL(note->response_status), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_hexpand(note->response_status, TRUE);
+    gtk_box_append(GTK_BOX(toolbar), note->response_status);
+    gtk_box_append(GTK_BOX(toolbar), history);
+    gtk_box_append(GTK_BOX(toolbar), copy);
+    gtk_box_append(GTK_BOX(toolbar), curl);
+    gtk_box_append(GTK_BOX(toolbar), note->save_binary);
+    gtk_box_append(GTK_BOX(toolbar), clear);
+    g_signal_connect(note->history_selector, "notify::selected", G_CALLBACK(rest_history_selected), note);
+    g_signal_connect(copy, "clicked", G_CALLBACK(rest_copy_body), note);
+    g_signal_connect(curl, "clicked", G_CALLBACK(rest_copy_curl), note);
+    g_signal_connect(note->save_binary, "clicked", G_CALLBACK(rest_save_binary), note);
+    g_signal_connect(clear, "clicked", G_CALLBACK(rest_clear_responses), note);
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(view), FALSE);
+    gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(view), FALSE);
+    gtk_text_view_set_monospace(GTK_TEXT_VIEW(view), TRUE);
+    gtk_text_view_set_left_margin(GTK_TEXT_VIEW(view), 8);
+    gtk_text_view_set_right_margin(GTK_TEXT_VIEW(view), 8);
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), view);
+    gtk_widget_set_vexpand(scroll, TRUE);
+    gtk_box_append(GTK_BOX(page), toolbar);
+    note->response_request = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(note->response_request), 0);
+    gtk_label_set_ellipsize(GTK_LABEL(note->response_request), PANGO_ELLIPSIZE_END);
+    gtk_widget_add_css_class(note->response_request, "monospace");
+    gtk_widget_set_margin_start(note->response_request, 8);
+    gtk_widget_set_margin_end(note->response_request, 8);
+    gtk_box_append(GTK_BOX(page), note->response_request);
+    note->headers_expander = gtk_expander_new("Headers (0)");
+    headers_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    note->headers_reveal = gtk_check_button_new_with_label("Mostrar cabeceras sensibles");
+    note->headers_view = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(note->headers_view), FALSE);
+    gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(note->headers_view), FALSE);
+    gtk_text_view_set_monospace(GTK_TEXT_VIEW(note->headers_view), TRUE);
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(note->headers_view), GTK_WRAP_WORD_CHAR);
+    gtk_box_append(GTK_BOX(headers_box), note->headers_reveal);
+    gtk_box_append(GTK_BOX(headers_box), note->headers_view);
+    gtk_expander_set_child(GTK_EXPANDER(note->headers_expander), headers_box);
+    gtk_box_append(GTK_BOX(page), note->headers_expander);
+    g_signal_connect(note->headers_reveal, "toggled", G_CALLBACK(rest_reveal_headers), note);
+    gtk_box_append(GTK_BOX(page), scroll);
+    response->socket_fd = -1;
+    response->window = window;
+    response->page = page;
+    response->focus_widget = view;
+    response->rest_owner = note;
+    note->response_page = page;
+    note->response_view = view;
+    rest_rebuild_history(note);
+    {
+        PreferencesState *preferences = g_object_get_data(G_OBJECT(window), "preferences-state");
+        if (preferences != NULL) rest_apply_window_theme(window, &preferences->theme);
+    }
+    if (note->history->len > 0) {
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(note->history_selector), note->history->len - 1);
+        rest_history_selected(G_OBJECT(note->history_selector), NULL, note);
+    }
+    g_object_set_data_full(G_OBJECT(page), "nieves-session", response, free_image_session);
+    install_group_focus(response);
+    gtk_notebook_append_page(target, page, create_tab_label(response));
+    title = g_object_get_data(G_OBJECT(page), "nieves-tab-title");
+    gtk_label_set_text(GTK_LABEL(title), "Respuesta REST");
+    note_title(note);
+    gtk_notebook_set_current_page(target, gtk_notebook_page_num(target, page));
+    gtk_widget_grab_focus(note->view);
+}
+
+static void rest_show(Note *note, const char *text)
+{
+    char *safe;
+    rest_open_panel(note);
+    if (note->response_view == NULL) return;
+    safe = rest_redact(note, text);
+    gtk_source_buffer_set_language(GTK_SOURCE_BUFFER(gtk_text_view_get_buffer(GTK_TEXT_VIEW(note->response_view))), NULL);
+    gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(note->response_view)), safe, -1);
+    g_free(safe);
+}
+
+static void rest_show_error(Note *note, const char *message)
+{
+    PreferencesState *preferences = g_object_get_data(G_OBJECT(note->session->window), "preferences-state");
+    const char *configured = preferences != NULL ? preferences->theme.req_colors[REQ_STATUS_5XX] : "";
+    char *color = rest_color(configured, "#ff8189");
+    char *safe = rest_redact(note, message);
+    char *text = g_strdup_printf("⚠ %s", safe);
+    GtkTextBuffer *buffer;
+    GtkTextTag *tag;
+    GtkTextIter start, end;
+    rest_open_panel(note);
+    if (note->response_view != NULL) {
+        gtk_widget_set_visible(note->headers_expander, FALSE);
+        gtk_label_set_text(GTK_LABEL(note->response_status), "");
+        gtk_label_set_text(GTK_LABEL(note->response_request), "");
+        buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(note->response_view));
+        gtk_source_buffer_set_language(GTK_SOURCE_BUFFER(buffer), NULL);
+        gtk_text_buffer_set_text(buffer, text, -1);
+        tag = gtk_text_tag_table_lookup(gtk_text_buffer_get_tag_table(buffer), "rest-error");
+        if (tag == NULL) tag = gtk_text_buffer_create_tag(buffer, "rest-error", NULL);
+        g_object_set(tag, "foreground", color, NULL);
+        gtk_text_buffer_get_bounds(buffer, &start, &end);
+        gtk_text_buffer_apply_tag(buffer, tag, &start, &end);
+    }
+    g_free(text);
+    g_free(safe);
+    g_free(color);
+}
+
+static void rest_batch_next(Note *note);
+
+typedef struct {
+    GString *hidden;
+    GString *visible;
+    guint count;
+} RestHeaders;
+
+static void rest_header_append(const char *name, const char *value, gpointer data)
+{
+    RestHeaders *headers = data;
+    gboolean sensitive = g_ascii_strcasecmp(name, "Authorization") == 0 ||
+                         g_ascii_strcasecmp(name, "Cookie") == 0 || g_ascii_strcasecmp(name, "Set-Cookie") == 0;
+    char *valid = g_utf8_make_valid(value, -1);
+    g_string_append_printf(headers->hidden, "%s: %s\n", name, sensitive ? "[oculto]" : valid);
+    g_string_append_printf(headers->visible, "%s: %s\n", name, valid);
+    headers->count++;
+    g_free(valid);
+}
+
+static void rest_finished(GObject *source, GAsyncResult *result, gpointer data)
+{
+    RestPending *pending = data;
+    ImageSession *session = g_object_get_data(G_OBJECT(pending->page), "nieves-session");
+    GError *error = NULL;
+    ReqResponse *response = req_http_send_finish(result, &error);
+    (void)source;
+    if (response != NULL && pending->save_history) {
+        GError *history_error = NULL;
+        if (!req_history_record(&pending->request, pending->origin, "editor", FALSE, response->status, response->elapsed_us,
+                                g_bytes_get_size(response->body), &history_error)) {
+            g_warning("No se pudo guardar el historial REST: %s", history_error->message);
+            g_clear_error(&history_error);
+        }
+    }
+    if (session != NULL && !session->closing && session->note != NULL) {
+        Note *note = session->note;
+        g_clear_object(&note->request_cancel);
+        note->sending_line = 0;
+        gtk_widget_queue_draw(note->view);
+        if (response == NULL) {
+            rest_show_error(note, error != NULL ? error->message : "Error al enviar la petición");
+        } else {
+            gsize length;
+            const char *body = g_bytes_get_data(response->body, &length);
+            char *display, *body_text;
+            gboolean is_json = FALSE;
+            if (length == 0) body_text = g_strdup("");
+            else if (g_utf8_validate(body, length, NULL) && memchr(body, '\0', length) == NULL) {
+                JsonParser *parser = json_parser_new();
+                if (json_parser_load_from_data(parser, body, length, NULL)) {
+                    JsonGenerator *generator = json_generator_new();
+                    is_json = TRUE;
+                    json_generator_set_root(generator, json_parser_get_root(parser));
+                    json_generator_set_pretty(generator, TRUE);
+                    body_text = json_generator_to_data(generator, NULL);
+                    g_object_unref(generator);
+                } else body_text = g_strndup(body, length);
+                g_object_unref(parser);
+            } else {
+                const char *content_type = soup_message_headers_get_content_type(response->headers, NULL);
+                body_text = g_strdup_printf("(binario, %zu bytes, %s)", length,
+                                            content_type != NULL ? content_type : "application/octet-stream");
+            }
+            display = g_strdup_printf("%s %s · %u %s · %.1f ms · %zu bytes%s\n\n%s", pending->method, pending->url,
+                                      response->status, response->reason != NULL ? response->reason : "", response->elapsed_us / 1000.0, length,
+                                      response->truncated ? " · truncada a 2 MB" : "", body_text);
+            rest_show(note, display);
+            if (note->headers_expander != NULL) gtk_widget_set_visible(note->headers_expander, TRUE);
+            {
+                RestRecord *record = g_new0(RestRecord, 1);
+                RestHeaders headers = {g_string_new(NULL), g_string_new(NULL), 0};
+                GDateTime *now = g_date_time_new_now_local();
+                char *time = g_date_time_format(now, "%H:%M:%S");
+                soup_message_headers_foreach(response->headers, rest_header_append, &headers);
+                record->label = g_strdup_printf("%s · %s · %u · %.1f ms", time, pending->method, response->status, response->elapsed_us / 1000.0);
+                g_free(time);
+                g_date_time_unref(now);
+                record->display = rest_redact(note, body_text);
+                record->body = rest_redact(note, body_text);
+                record->request_line = g_strdup_printf("%s %s", pending->method, pending->url);
+                record->summary = g_strdup_printf("%u %s · %.1f ms · %zu bytes%s", response->status,
+                                                   response->reason != NULL ? response->reason : "",
+                                                   response->elapsed_us / 1000.0, length,
+                                                   response->truncated ? " · truncada a 2 MB" : "");
+                record->status = response->status;
+                record->is_json = is_json;
+                record->headers_hidden = rest_redact(note, headers.hidden->str);
+                record->headers_visible = rest_redact(note, headers.visible->str);
+                record->header_count = headers.count;
+                record->curl = g_strdup(pending->curl);
+                record->binary_body = g_bytes_ref(response->body);
+                g_string_free(headers.hidden, TRUE);
+                g_string_free(headers.visible, TRUE);
+                if (note->history->len == 20) {
+                    g_ptr_array_remove_index(note->history, 0);
+                    if (note->history_model != NULL) gtk_string_list_remove(note->history_model, 0);
+                }
+                g_ptr_array_add(note->history, record);
+                rest_rebuild_history(note);
+                if (note->history_model != NULL) {
+                    gtk_string_list_append(note->history_model, record->label);
+                    gtk_drop_down_set_selected(GTK_DROP_DOWN(note->history_selector), note->history->len - 1);
+                    rest_history_selected(G_OBJECT(note->history_selector), NULL, note);
+                }
+            }
+            if (pending->name != NULL && length > 0 && !response->truncated) {
+                JsonParser *parser = json_parser_new();
+                if (json_parser_load_from_data(parser, body, length, NULL))
+                    g_hash_table_replace(note->responses, g_strdup(pending->name), json_node_copy(json_parser_get_root(parser)));
+                g_object_unref(parser);
+            }
+            g_free(display);
+            g_free(body_text);
+        }
+        if (note->batch_document != NULL) {
+            if (response == NULL || response->status >= 400) {
+                g_clear_pointer(&note->batch_document, req_document_free);
+                g_clear_pointer(&note->batch_dotenv, g_hash_table_unref);
+            } else rest_batch_next(note);
+        }
+    }
+    g_clear_error(&error);
+    req_response_free(response);
+    g_free(pending->name);
+    g_free(pending->method);
+    g_free(pending->url);
+    g_free(pending->curl);
+    g_free(pending->request.name);
+    g_free(pending->request.method);
+    g_free(pending->request.url);
+    g_clear_pointer(&pending->request.headers, g_ptr_array_unref);
+    g_free(pending->request.body);
+    g_free(pending->origin);
+    g_object_unref(pending->page);
+    g_free(pending);
+}
+
+static void rest_send_request(Note *note, ReqDocument *document, ReqRequest *request, GHashTable *dotenv)
+{
+    RestPending *pending = g_new0(RestPending, 1);
+    PreferencesState *preferences = g_object_get_data(G_OBJECT(note->session->window), "preferences-state");
+    char *resolved = req_resolve(document, request->url, note->responses, dotenv, NULL);
+    GUri *uri = resolved != NULL ? g_uri_parse(resolved, G_URI_FLAGS_NONE, NULL) : NULL;
+    char *url = uri != NULL ? g_uri_to_string_partial(uri, G_URI_HIDE_USERINFO | G_URI_HIDE_QUERY | G_URI_HIDE_FRAGMENT) : g_strdup("(URL)");
+    char *safe_url = rest_redact(note, url);
+    char **pieces = g_strsplit(safe_url, "[oculto]", -1);
+    GString *curl = g_string_new("curl -X ");
+    char *quoted = g_shell_quote(request->method);
+    g_string_append_printf(curl, "%s ", quoted);
+    g_free(quoted);
+    for (guint index = 0; pieces[index] != NULL; index++) {
+        if (index > 0) g_string_append(curl, "\"${VARIABLE}\"");
+        quoted = g_shell_quote(pieces[index]);
+        g_string_append(curl, quoted);
+        g_free(quoted);
+    }
+    if (uri != NULL && g_uri_get_query(uri) != NULL) g_string_append(curl, "\"?${QUERY}\"");
+    for (guint index = 0; index < request->headers->len; index++) {
+        const char *header = g_ptr_array_index(request->headers, index);
+        const char *separator = strchr(header, ':');
+        if (separator != NULL) {
+            char *name = g_strndup(header, separator - header);
+            if (req_http_valid_token(name)) {
+                char *prefix = g_strconcat(name, ": ", NULL);
+                quoted = g_shell_quote(prefix);
+                g_string_append_printf(curl, " -H %s\"${HEADER_VALUE}\"", quoted);
+                g_free(quoted);
+                g_free(prefix);
+            }
+            g_free(name);
+        }
+    }
+    if (request->body != NULL) g_string_append(curl, " --data-raw \"${REQUEST_BODY}\"");
+    pending->url = safe_url;
+    pending->curl = g_string_free(curl, FALSE);
+    g_strfreev(pieces);
+    g_free(resolved);
+    g_free(url);
+    if (uri != NULL) g_uri_unref(uri);
+    rest_show(note, "Enviando...");
+    if (note->headers_expander != NULL) gtk_widget_set_visible(note->headers_expander, FALSE);
+    if (note->response_status != NULL) gtk_label_set_text(GTK_LABEL(note->response_status), "");
+    if (note->response_request != NULL) gtk_label_set_text(GTK_LABEL(note->response_request), "");
+    note->request_cancel = g_cancellable_new();
+    note->sending_line = request->line;
+    gtk_widget_queue_draw(note->view);
+    pending->page = g_object_ref(note->session->page);
+    pending->name = g_strdup(request->name);
+    pending->method = g_strdup(request->method);
+    pending->save_history = preferences != NULL && preferences->theme.req_history;
+    pending->origin = g_strdup(note->path != NULL ? note->path : note->cwd);
+    pending->request.name = g_strdup(request->name);
+    pending->request.method = g_strdup(request->method);
+    pending->request.url = g_strdup(request->url);
+    pending->request.body = g_strdup(request->body);
+    pending->request.headers = g_ptr_array_new_with_free_func(g_free);
+    for (guint index = 0; index < request->headers->len; index++)
+        g_ptr_array_add(pending->request.headers, g_strdup(g_ptr_array_index(request->headers, index)));
+    req_request_send_async(document, request, note->responses, dotenv, note->request_cancel, rest_finished, pending);
+}
+
+static void rest_batch_next(Note *note)
+{
+    if (note->batch_index >= note->batch_document->requests->len) {
+        g_clear_pointer(&note->batch_document, req_document_free);
+        g_clear_pointer(&note->batch_dotenv, g_hash_table_unref);
+        return;
+    }
+    rest_send_request(note, note->batch_document,
+                      g_ptr_array_index(note->batch_document->requests, note->batch_index++), note->batch_dotenv);
+}
+
+static void rest_run_all(Note *note, gboolean confirmed);
+
+static void rest_confirm_all(GtkButton *button, gpointer data)
+{
+    GtkWindow *dialog = data;
+    GtkWidget *page = g_object_get_data(G_OBJECT(dialog), "rest-page");
+    ImageSession *session = g_object_get_data(G_OBJECT(page), "nieves-session");
+    (void)button;
+    if (session != NULL && !session->closing && session->note != NULL) rest_run_all(session->note, TRUE);
+    gtk_window_close(dialog);
+}
+
+static void rest_run_all(Note *note, gboolean confirmed)
+{
+    char *text, *directory;
+    ReqDocument *document;
+    GHashTable *dotenv;
+    GError *error = NULL;
+    if (note->request_cancel != NULL || note->batch_document != NULL) return;
+    text = note_text(note);
+    document = req_document_parse(text, &error);
+    if (document == NULL) goto failed;
+    if (!confirmed) {
+        for (guint index = 0; index < document->requests->len; index++) {
+            ReqRequest *request = g_ptr_array_index(document->requests, index);
+            if (g_strcmp0(request->method, "GET") != 0 && g_strcmp0(request->method, "HEAD") != 0) {
+                GtkWidget *dialog = link_dialog(note->session->window, "Ejecutar peticiones",
+                    "Hay peticiones que pueden modificar datos. ¿Ejecutarlas en orden?", "Ejecutar", G_CALLBACK(rest_confirm_all));
+                g_object_set_data_full(G_OBJECT(dialog), "rest-page", g_object_ref(note->session->page), g_object_unref);
+                gtk_window_present(GTK_WINDOW(dialog));
+                req_document_free(document);
+                g_free(text);
+                return;
+            }
+        }
+    }
+    directory = note->path != NULL ? g_path_get_dirname(note->path) : g_strdup(note->cwd);
+    dotenv = req_dotenv_load(directory, &error);
+    g_free(directory);
+    if (dotenv == NULL) {
+        req_document_free(document);
+        goto failed;
+    }
+    rest_collect_secrets(note, dotenv, text);
+    note->batch_document = document;
+    note->batch_dotenv = dotenv;
+    note->batch_index = 0;
+    rest_batch_next(note);
+    g_free(text);
+    return;
+failed:
+    rest_show(note, error != NULL ? error->message : "No se pudo preparar el archivo");
+    g_clear_error(&error);
+    g_free(text);
+}
+
+static void rest_send_current(Note *note)
+{
+    GError *error = NULL;
+    char *text = note_text(note), *directory;
+    ReqDocument *document = req_document_parse(text, &error);
+    GHashTable *dotenv = NULL;
+    ReqRequest *request = NULL;
+    GtkTextIter cursor;
+    guint line;
+    if (note->request_cancel != NULL) goto done;
+    if (document == NULL) goto failed;
+    gtk_text_buffer_get_iter_at_mark(note->buffer, &cursor, gtk_text_buffer_get_insert(note->buffer));
+    line = gtk_text_iter_get_line(&cursor) + 1;
+    for (guint index = 0; index < document->requests->len; index++) {
+        ReqRequest *candidate = g_ptr_array_index(document->requests, index);
+        if (candidate->line > line) break;
+        request = candidate;
+    }
+    if (request == NULL) {
+        g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "No hay petición en esta línea");
+        goto failed;
+    }
+    directory = note->path != NULL ? g_path_get_dirname(note->path) : g_strdup(note->cwd);
+    dotenv = req_dotenv_load(directory, &error);
+    g_free(directory);
+    if (dotenv == NULL) goto failed;
+    rest_collect_secrets(note, dotenv, text);
+    rest_send_request(note, document, request, dotenv);
+    goto done;
+failed:
+    rest_show(note, error != NULL ? error->message : "No se pudo preparar la petición");
+done:
+    g_clear_error(&error);
+    if (dotenv != NULL) g_hash_table_unref(dotenv);
+    req_document_free(document);
+    g_free(text);
+}
+
+static void rest_link_clicked(GtkButton *button, gpointer data)
+{
+    Note *note = data;
+    guint line = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button), "rest-line"));
+    GtkTextIter iter;
+    if (line == 0) return;
+    gtk_text_buffer_get_iter_at_line(note->buffer, &iter, (int)line - 1);
+    gtk_text_buffer_place_cursor(note->buffer, &iter);
+    rest_send_current(note);
+}
+
+static gboolean rest_links_update(GtkWidget *widget, GdkFrameClock *clock, gpointer data)
+{
+    Note *note = data;
+    GtkTextIter start, end;
+    (void)widget;
+    (void)clock;
+    if (note->rest_links_dirty) {
+        char *text;
+        ReqDocument *document;
+        gtk_text_buffer_get_bounds(note->buffer, &start, &end);
+        text = gtk_text_buffer_get_text(note->buffer, &start, &end, FALSE);
+        document = req_document_parse(text, NULL);
+        g_free(text);
+        gtk_text_buffer_remove_tag(note->buffer, note->rest_link_spacing, &start, &end);
+        for (guint index = 0; index < note->rest_links->len; index++)
+            gtk_overlay_remove_overlay(GTK_OVERLAY(note->rest_overlay), g_ptr_array_index(note->rest_links, index));
+        g_ptr_array_set_size(note->rest_links, 0);
+        if (document != NULL) {
+            for (guint index = 0; index < document->requests->len; index++) {
+                ReqRequest *request = g_ptr_array_index(document->requests, index);
+                GtkWidget *button = gtk_button_new_with_label("Enviar solicitud");
+                char *class_name = g_strdup_printf("fnote-%p", (void *)note);
+                gtk_text_buffer_get_iter_at_line(note->buffer, &start, (int)request->line - 1);
+                end = start;
+                gtk_text_iter_forward_char(&end);
+                gtk_text_buffer_apply_tag(note->buffer, note->rest_link_spacing, &start, &end);
+                gtk_widget_add_css_class(button, "link");
+                gtk_widget_add_css_class(button, class_name);
+                g_free(class_name);
+                gtk_widget_set_halign(button, GTK_ALIGN_START);
+                gtk_widget_set_valign(button, GTK_ALIGN_START);
+                gtk_widget_set_tooltip_text(button, "Enviar esta petición");
+                g_object_set_data(G_OBJECT(button), "rest-line", GUINT_TO_POINTER(request->line));
+                g_signal_connect(button, "clicked", G_CALLBACK(rest_link_clicked), note);
+                gtk_overlay_add_overlay(GTK_OVERLAY(note->rest_overlay), button);
+                g_ptr_array_add(note->rest_links, button);
+            }
+        }
+        req_document_free(document);
+        note->rest_links_dirty = FALSE;
+    }
+    for (guint index = 0; index < note->rest_links->len; index++) {
+        GtkWidget *button = g_ptr_array_index(note->rest_links, index);
+        guint line = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button), "rest-line"));
+        GdkRectangle location;
+        graphene_point_t from, to;
+        int x, y, height, natural_height, spacing;
+        gtk_text_buffer_get_iter_at_line(note->buffer, &start, (int)line - 1);
+        gtk_text_view_get_iter_location(GTK_TEXT_VIEW(note->view), &start, &location);
+        gtk_text_view_buffer_to_window_coords(GTK_TEXT_VIEW(note->view), GTK_TEXT_WINDOW_WIDGET,
+                                              location.x, location.y, &x, &y);
+        graphene_point_init(&from, x, y);
+        if (!gtk_widget_compute_point(note->view, note->rest_overlay, &from, &to)) continue;
+        gtk_widget_measure(button, GTK_ORIENTATION_VERTICAL, -1, &height, &natural_height, NULL, NULL);
+        height = MAX(height, natural_height) - gtk_widget_get_margin_top(button) - gtk_widget_get_margin_bottom(button);
+        if (height > 0) g_object_set_data(G_OBJECT(button), "rest-height", GINT_TO_POINTER(height));
+        else height = MAX(1, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "rest-height")));
+        g_object_get(note->rest_link_spacing, "pixels-above-lines", &spacing, NULL);
+        if (height > spacing) g_object_set(note->rest_link_spacing, "pixels-above-lines", height, NULL);
+        x = MAX(0, (int)to.x);
+        y = (int)to.y - height;
+        gtk_widget_set_visible(button, y >= 0 && (int)to.y <= gtk_widget_get_height(note->rest_overlay));
+        if (gtk_widget_get_margin_start(button) != x) gtk_widget_set_margin_start(button, x);
+        if (gtk_widget_get_margin_top(button) != MAX(0, y)) gtk_widget_set_margin_top(button, MAX(0, y));
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static gboolean note_keys(GtkEventControllerKey *controller, guint keyval, guint keycode,
+                          GdkModifierType state, gpointer data)
+{
+    Note *note = data;
+    GdkModifierType modifiers = state & gtk_accelerator_get_default_mod_mask();
+    (void)controller;
+    (void)keycode;
+    if (note->is_rest && modifiers == (GDK_CONTROL_MASK | GDK_SHIFT_MASK) &&
+        (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter)) {
+        rest_run_all(note, FALSE);
+        return TRUE;
+    }
+    if (note->is_rest && modifiers == GDK_CONTROL_MASK && (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter)) {
+        rest_send_current(note);
+        return TRUE;
+    }
+    if (note->is_rest && keyval == GDK_KEY_Escape && note->request_cancel != NULL) {
+        g_cancellable_cancel(note->request_cancel);
+        return TRUE;
+    }
+    if (modifiers == GDK_CONTROL_MASK && gdk_keyval_to_lower(keyval) == GDK_KEY_v &&
+        gtk_widget_has_focus(note->view)) {
+        GdkClipboard *clipboard = gtk_widget_get_clipboard(note->view);
+        gdk_clipboard_read_text_async(clipboard, NULL, note_paste_received, g_object_ref(note->session->page));
+        return TRUE;
+    }
+    if (modifiers == GDK_CONTROL_MASK && gdk_keyval_to_lower(keyval) == GDK_KEY_s) {
+        GError *error = NULL;
+        if (!note_save(note, &error)) {
+            gtk_label_set_text(GTK_LABEL(note->status), error->message);
+            g_clear_error(&error);
+        } else gtk_label_set_text(GTK_LABEL(note->status), "Guardada");
+        return TRUE;
+    }
+    if (modifiers == GDK_CONTROL_MASK && gdk_keyval_to_lower(keyval) == GDK_KEY_f) {
+        gtk_widget_set_visible(note->search, TRUE);
+        gtk_widget_grab_focus(note->search);
+        return TRUE;
+    }
+    if (keyval == GDK_KEY_Escape && gtk_widget_get_visible(note->search)) {
+        gtk_widget_set_visible(note->search, FALSE);
+        gtk_widget_grab_focus(note->view);
+        return TRUE;
+    }
+    if (modifiers == (GDK_CONTROL_MASK | GDK_SHIFT_MASK) && gdk_keyval_to_lower(keyval) == GDK_KEY_t) {
+        new_tab_clicked(NULL, note->session->window);
+        return TRUE;
+    }
+    if (modifiers == (GDK_CONTROL_MASK | GDK_SHIFT_MASK) && gdk_keyval_to_lower(keyval) == GDK_KEY_n) {
+        new_window_clicked(NULL, note->session->window);
+        return TRUE;
+    }
+    if (modifiers == GDK_CONTROL_MASK && (keyval == GDK_KEY_Page_Up || keyval == GDK_KEY_Page_Down)) {
+        GtkNotebook *notebook = note->session->notebook;
+        GtkWidget *page;
+        ImageSession *active;
+        if (keyval == GDK_KEY_Page_Up) gtk_notebook_prev_page(notebook);
+        else gtk_notebook_next_page(notebook);
+        page = gtk_notebook_get_nth_page(notebook, gtk_notebook_get_current_page(notebook));
+        active = page != NULL ? g_object_get_data(G_OBJECT(page), "nieves-session") : NULL;
+        if (active != NULL && session_focus_widget(active) != NULL) gtk_widget_grab_focus(session_focus_widget(active));
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean add_note_tab_internal(GtkWindow *window, const char *cwd, const char *path, const char *text,
+                                      const char *draft, int lock_fd, gboolean is_rest)
+{
+    GtkNotebook *notebook = fnote_open_in_tab() ? active_notebook(window) : window_notebook(window, TRUE);
+    ImageSession *session = g_new0(ImageSession, 1);
+    Note *note = g_new0(Note, 1);
+    GtkWidget *content, *view, *scroll, *overlay;
+    GtkEventController *keys;
+    PreferencesState *preferences = g_object_get_data(G_OBJECT(window), "preferences-state");
+    int number;
+    if (notebook == NULL) notebook = create_split_group_internal(window, TRUE);
+    if (notebook == NULL) {
+        g_free(session);
+        g_free(note);
+        return FALSE;
+    }
+    content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    view = is_rest ? gtk_source_view_new() : gtk_text_view_new();
+    scroll = gtk_scrolled_window_new();
+    overlay = gtk_overlay_new();
+    keys = gtk_event_controller_key_new();
+    session->socket_fd = -1;
+    session->window = window;
+    session->page = content;
+    session->focus_widget = view;
+    session->note = note;
+    note->session = session;
+    note->is_rest = is_rest;
+    if (is_rest) {
+        note->responses = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)json_node_free);
+        note->secrets = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+        note->request_lines = g_hash_table_new(g_direct_hash, g_direct_equal);
+        note->request_lines_dirty = TRUE;
+        note->history = g_ptr_array_new_with_free_func(rest_record_free);
+        note->rest_links = g_ptr_array_new();
+        note->rest_links_dirty = TRUE;
+    }
+    note->cwd = g_strdup(cwd);
+    note->path = g_strdup(path);
+    note->draft = g_strdup(draft);
+    note->lock_path = draft != NULL ? g_strconcat(draft, ".lock", NULL) : NULL;
+    note->lock_fd = lock_fd;
+    note->view = view;
+    note->buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
+    if (is_rest) {
+        note->rest_overlay = overlay;
+        note->rest_link_spacing = gtk_text_buffer_create_tag(note->buffer, "rest-send-spacing", "pixels-above-lines", 36, NULL);
+    }
+    note->status = gtk_label_new("");
+    gtk_label_set_wrap(GTK_LABEL(note->status), TRUE);
+    note->search = gtk_search_entry_new();
+    gtk_widget_set_visible(note->search, FALSE);
+    gtk_text_view_set_monospace(GTK_TEXT_VIEW(view), TRUE);
+    if (is_rest) {
+        GtkSourceGutterRenderer *renderer = g_object_new(rest_gutter_get_type(), NULL);
+        GtkSourceLanguageManager *manager = gtk_source_language_manager_new();
+        const char * const *existing = gtk_source_language_manager_get_search_path(manager);
+        guint count = g_strv_length((char **)existing);
+        char **paths = g_new0(char *, count + 2);
+        for (guint index = 0; index < count; index++) paths[index] = g_strdup(existing[index]);
+        paths[count] = g_strdup("resource:///org/nieves/req/language-specs");
+        gtk_source_language_manager_set_search_path(manager, (const char * const *)paths);
+        gtk_source_buffer_set_language(GTK_SOURCE_BUFFER(note->buffer), gtk_source_language_manager_get_language(manager, "nieves-rest"));
+        g_strfreev(paths);
+        g_object_unref(manager);
+        gtk_source_view_set_show_line_numbers(GTK_SOURCE_VIEW(view), TRUE);
+        g_object_set_data(G_OBJECT(renderer), "rest-note", note);
+        gtk_widget_set_tooltip_text(GTK_WIDGET(renderer), "Enviar petición");
+        gtk_source_gutter_insert(gtk_source_view_get_gutter(GTK_SOURCE_VIEW(view), GTK_TEXT_WINDOW_LEFT), renderer, 0);
+        g_object_set_data(G_OBJECT(view), "rest-gutter", renderer);
+    }
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
+    if (preferences != NULL) {
+        GtkCssProvider *provider = gtk_css_provider_new();
+        char *family = g_strescape(preferences->theme.font_family[0] != '\0' ? preferences->theme.font_family : "monospace", NULL);
+        char *class_name = g_strdup_printf("fnote-%p", (void *)note);
+        char *css = g_strdup_printf("textview.%s { font-family: \"%s\"; font-size: %dpt; }", class_name, family,
+                                    MAX(preferences->theme.font_size, 1));
+        gtk_widget_add_css_class(view, class_name);
+    #if GTK_CHECK_VERSION(4, 12, 0)
+        gtk_css_provider_load_from_string(provider, css);
+    #else
+        gtk_css_provider_load_from_data(provider, css, -1);
+    #endif
+        note->css = provider;
+        note->display = g_object_ref(gtk_widget_get_display(view));
+        gtk_style_context_add_provider_for_display(note->display, GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+        g_free(css);
+        g_free(class_name);
+        g_free(family);
+    }
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), view);
+    gtk_overlay_set_child(GTK_OVERLAY(overlay), scroll);
+    session->layer = GTK_FIXED(gtk_fixed_new());
+    gtk_widget_set_can_target(GTK_WIDGET(session->layer), FALSE);
+    gtk_widget_set_overflow(GTK_WIDGET(session->layer), GTK_OVERFLOW_HIDDEN);
+    gtk_widget_set_halign(GTK_WIDGET(session->layer), GTK_ALIGN_FILL);
+    gtk_widget_set_valign(GTK_WIDGET(session->layer), GTK_ALIGN_FILL);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), GTK_WIDGET(session->layer));
+    setup_split_indicator(overlay);
+    setup_split_drop(overlay, session);
+    gtk_widget_set_vexpand(overlay, TRUE);
+    gtk_box_append(GTK_BOX(content), note->search);
+    gtk_box_append(GTK_BOX(content), overlay);
+    gtk_box_append(GTK_BOX(content), note->status);
+    g_object_set_data_full(G_OBJECT(content), "nieves-session", session, free_image_session);
+    if (is_rest) note->rest_links_tick = gtk_widget_add_tick_callback(content, rest_links_update, note, NULL);
+    install_group_focus(session);
+    g_signal_connect(note->buffer, "insert-text", G_CALLBACK(note_insert_text), note);
+    g_signal_connect(note->buffer, "delete-range", G_CALLBACK(note_delete_range), note);
+    g_signal_connect(note->buffer, "changed", G_CALLBACK(note_changed), note);
+    if (text != NULL) gtk_text_buffer_set_text(note->buffer, text, -1);
+    note->dirty = draft != NULL;
+    note->draft_pending = FALSE;
+    gtk_text_buffer_set_modified(note->buffer, note->dirty);
+    gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
+    g_signal_connect(keys, "key-pressed", G_CALLBACK(note_keys), note);
+    gtk_widget_add_controller(content, keys);
+    g_signal_connect(note->search, "activate", G_CALLBACK(note_search_next), note);
+    number = gtk_notebook_append_page(notebook, content, create_tab_label(session));
+    note_title(note);
+    if (is_rest && preferences != NULL) rest_apply_window_theme(window, &preferences->theme);
+    gtk_notebook_set_current_page(notebook, number);
+    set_active_group(window, notebook);
+    gtk_widget_grab_focus(view);
+    note->timer = g_timeout_add_seconds(2, note_autosave, note);
+    return TRUE;
+}
+
+static gboolean add_note_tab(GtkWindow *window, const char *cwd, const char *path, const char *text,
+                             const char *draft, int lock_fd)
+{
+    return add_note_tab_internal(window, cwd, path, text, draft, lock_fd, FALSE);
 }
 
 static gboolean move_session_to_group(ImageSession *session, gboolean dragging)
@@ -1757,7 +3978,7 @@ static gboolean move_session_to_group(ImageSession *session, gboolean dragging)
     position = gtk_notebook_append_page(target, page, label);
     gtk_notebook_set_current_page(target, position);
     set_active_group(window, target);
-    gtk_widget_grab_focus(GTK_WIDGET(session->terminal));
+    if (session_focus_widget(session) != NULL) gtk_widget_grab_focus(session_focus_widget(session));
     g_object_unref(label);
     g_object_unref(page);
     reconcile_tab_groups(window);
@@ -1779,7 +4000,7 @@ static void focus_tab_group(GtkWindow *window, gboolean right)
     session = page != NULL ? g_object_get_data(G_OBJECT(page), "nieves-session") : NULL;
     if (session == NULL) return;
     set_active_group(window, notebook);
-    gtk_widget_grab_focus(GTK_WIDGET(session->terminal));
+    if (session_focus_widget(session) != NULL) gtk_widget_grab_focus(session_focus_widget(session));
 }
 
 static void add_terminal_tab_in_group(GtkWindow *window, GtkNotebook *notebook, const char *directory)
@@ -1916,6 +4137,7 @@ static void activate(GtkApplication *application, gpointer user_data)
         strcmp(g_getenv("NIEVES_PROFILE"), "config") != 0)
         preferences_state->profile = g_strdup(g_getenv("NIEVES_PROFILE"));
     g_object_set_data_full(G_OBJECT(window), "preferences-state", preferences_state, free_preferences_state);
+    preferences_state->apply_rest_theme = rest_apply_window_theme;
     terminal_widget = vte_terminal_new();
     g_object_set_data(G_OBJECT(terminal_widget), "preferences-state", preferences_state);
     terminal = VTE_TERMINAL(terminal_widget);
@@ -1983,6 +4205,7 @@ static void activate(GtkApplication *application, gpointer user_data)
         g_warning("No se pudo iniciar el canal de imágenes de Nieves.");
     }
     gtk_window_present(GTK_WINDOW(window));
+    note_offer_recovery(GTK_WINDOW(window));
     vte_terminal_spawn_async(terminal, VTE_PTY_DEFAULT, working_directory,
                              command, environment, G_SPAWN_DEFAULT, NULL, NULL, NULL,
                              -1, NULL, on_spawn_complete, g_object_ref(content));

@@ -50,7 +50,7 @@ profile -p default
 profile -p config
 ```
 
-`profile -l` muestra `default`, los perfiles guardados y `config` cuando existe el tema de usuario y se puede leer. `default` usa el tema incluido en el proyecto; `config` usa el tema de usuario y requiere que exista. `profile -p nombre` aplica el perfil a la ventana y la shell actuales, y lo recuerda para las próximas ventanas. No modifica otras ventanas ya abiertas. Si se elimina el perfil seleccionado, Nieves avisa y vuelve a la prioridad sin selección. Si se cambia de perfil mientras Preferencias está abierta, cierra y vuelve a abrir esa ventana antes de guardar.
+`profile -l` muestra `default`, los perfiles guardados y `config` cuando existe el tema de usuario y se puede leer. `default` usa el tema incluido en el proyecto; `config` usa el tema de usuario y requiere que exista. `profile nombre` aplica el perfil a la ventana y la shell actuales, y lo recuerda para las próximas ventanas; `profile -p nombre` sigue siendo compatible. No modifica otras ventanas ya abiertas. Si se elimina el perfil seleccionado, Nieves avisa y vuelve a la prioridad sin selección. Si se cambia de perfil mientras Preferencias está abierta, cierra y vuelve a abrir esa ventana antes de guardar.
 
 Los mismos argumentos de inicio funcionan con `./build/nieves-shell`. Los perfiles se guardan en `~/.config/nieves-terminal/profiles/` o en `$XDG_CONFIG_HOME/nieves-terminal/profiles/` cuando `XDG_CONFIG_HOME` es absoluto. El nombre admite letras ASCII, números, guiones y guiones bajos; `default` y `config` están reservados. Guardar no sobrescribe un perfil existente. Eliminar borra el archivo sin confirmación y no cambia ventanas ya abiertas. Cada perfil es un archivo `.conf` editable con los mismos ajustes que `theme.conf`. Un argumento `--profile` o la variable `NIEVES_PROFILE` reemplaza la selección recordada solo para esa instancia. Si se selecciona un perfil inexistente explícitamente, Nieves muestra un error.
 
@@ -58,11 +58,15 @@ Desde el menú del botón derecho, **Preferencias** permite editar el perfil sel
 
 La pestaña **Terminal** permite ajustar **Opacidad (%)**, también disponible como `window_opacity` en `theme.conf` y los perfiles. Acepta enteros de 0 a 100; 100 es opaco y es el valor predeterminado para perfiles antiguos. El ajuste afecta a toda la ventana, incluido el texto, y solicita transparencia para la barra superior cuando el gestor de ventanas lo permite. En X11 requiere un compositor; otros entornos pueden no aplicar la transparencia a sus decoraciones. La vista previa se actualiza sin modificar la ventana hasta pulsar **Aplicar**.
 
+La pestaña **REST** permite personalizar los colores del editor y de las respuestas de `req`, y activar o desactivar el historial persistente con `req_history`. Las claves de color disponibles en el perfil son `req_method_color`, `req_url_color`, `req_variable_color`, `req_header_color`, `req_comment_color`, `req_separator_color`, `req_send_color`, `req_status_2xx_color`, `req_status_3xx_color`, `req_status_4xx_color`, `req_status_5xx_color`, `req_json_key_color`, `req_json_string_color`, `req_json_number_color` y `req_json_literal_color`. Una clave vacía conserva el valor predeterminado. Al aplicar un perfil se actualizan las pestañas REST abiertas. Consulta [Comandos](commands.md#req) para los límites de privacidad del historial.
+
 ### Colores de `ls`
 
 Para GNU `ls`, `theme.conf` permite configurar `ls_color` (archivos normales), `ls_directory_color`, `ls_symlink_color`, `ls_broken_symlink_color`, `ls_executable_color`, `ls_archive_color` (archivos comprimidos y tar) y `ls_old_color` (archivos `.old`). `ls_file_color` también se acepta como alias de `ls_color`. Los valores vacíos conservan las reglas de `LS_COLORS` existentes; `ls_font_weight` aplica `normal` o `bold` a las reglas configuradas. Los colores se aplican al iniciar Nieves y solo se muestran cuando `ls` tiene habilitado el color, por ejemplo con `ls --color=auto` o un alias equivalente.
 
 ## Uso de la terminal
+
+Al cerrar, la shell devuelve el código del último comando ejecutado, también con entrada redirigida. Las líneas vacías y `exit` sin argumentos conservan ese código; si no se ejecutó ningún comando, devuelve `0`.
 
 El prompt muestra `usuario@equipo:directorio$` (o `#` como root), y abrevia el directorio personal como `~`. `user_section_color`, `host_section_color`, `arroba_section_color`, `directory_section_color` y `symbol_section_color` configuran cada parte por separado; `prompt_color` queda como color predeterminado para las partes no especificadas. `cd` cambia el directorio actual; sin argumentos, vuelve a `HOME`. `help` muestra los comandos internos disponibles y `exit` cierra la terminal. Los demás comandos se pasan a `/bin/sh`.
 
@@ -113,7 +117,7 @@ En modo interactivo, el historial conserva los últimos 100 comandos en `~/.niev
 
 `Ctrl+Retroceso` depende de los códigos enviados por la terminal y puede coincidir con `Ctrl+H`. En otras terminales, `Ctrl+W` sigue borrando la palabra anterior; en la ventana gráfica cierra la pestaña, incluso dentro de aplicaciones interactivas.
 
-`Ctrl+V` no pega en la ventana gráfica y se deja disponible para las aplicaciones de terminal. El zoom es independiente para cada pestaña y no modifica el perfil guardado.
+`Ctrl+V` no pega en las pestañas de terminal y se deja disponible para las aplicaciones de terminal; en las notas pega texto. El zoom es independiente para cada pestaña de terminal y no modifica el perfil guardado.
 
 La búsqueda es literal y sensible a mayúsculas; recorre el contenido visible y el historial de la terminal y continúa desde el otro extremo al llegar al límite. El menú del botón derecho ofrece copiar, pegar, seleccionar todo, buscar y cerrar. En el prompt, el texto pegado no se ejecuta hasta pulsar `Enter`; los saltos de línea y tabulaciones interiores se convierten en espacios.
 
@@ -132,15 +136,15 @@ icat include/imgs/animal.jpg
 icat "mis imágenes/foto.png"
 ```
 
-Acepta una ruta por ejecución y formatos que GdkPixbuf pueda decodificar, como PNG, JPEG y WebP. En la ventana gráfica, la imagen aparece entre el comando y el siguiente prompt, ajustada al espacio disponible y a un máximo de 320 × 240 píxeles. Las imágenes se ocultan temporalmente mientras se ejecuta cualquier comando externo y se restauran al terminar, para que no cubran aplicaciones como `htop`. `clear` elimina las imágenes visibles.
+Acepta una ruta por ejecución y formatos que GdkPixbuf pueda decodificar, como PNG, JPEG y WebP. `icat -w ANCHO` o `icat --width ANCHO` ajusta el ancho; `icat -h ALTO` o `icat --height ALTO` ajusta el alto. Con solo una dimensión se conserva la proporción y con ambas se usa el tamaño indicado, limitado por el espacio disponible. Sin dimensiones, en la ventana gráfica se aplica un máximo de 320 × 240 píxeles. La imagen aparece entre el comando y el siguiente prompt. Las imágenes se ocultan temporalmente mientras se ejecuta cualquier comando externo y se restauran al terminar, para que no cubran aplicaciones como `htop`. `clear` elimina las imágenes visibles.
 
 Al ejecutar `nieves-shell` en otra terminal, `icat` utiliza una representación de color compatible con terminales de texto. La salida debe ser una terminal interactiva; no se puede redirigir a un archivo o tubería.
 
 ### Monitor del sistema
 
-`mon` muestra un resumen de CPU, RAM, GPU y sistema. `mon cpu` detalla cada hilo lógico; `mon gpu` muestra todas las GPU detectadas; `mon mm` incluye RAM, swap y VRAM AMD; y `mon -t N` o `mon --top N` muestra los procesos con más uso de CPU (10 si se omite `N`). `mon -h` muestra la ayuda. El porcentaje de un proceso se calcula respecto a un núcleo y puede superar el 100 %.
+`mon` muestra un resumen de CPU, RAM, GPU y sistema. `mon cpu` detalla cada hilo lógico; `mon gpu` muestra todas las GPU detectadas; `mon mm` incluye RAM, swap y VRAM AMD; `mon proc` abre la vista completa de procesos; y `mon -t N` o `mon --top N` muestra los procesos con más uso de CPU (10 si se omite `N`). `mon -h` muestra la ayuda. El porcentaje de un proceso se calcula respecto a un núcleo y puede superar el 100 %.
 
-La interfaz de `mon` está en inglés; sus etiquetas principales, ayuda y mensajes de acciones se mantienen en [modules/mon/lang/en.h](../modules/mon/lang/en.h). No hay selector de idioma en tiempo de ejecución.
+La interfaz de `mon` está en inglés por defecto; sus etiquetas principales, ayuda y mensajes de acciones se mantienen en [modules/mon/lang/en.h](../modules/mon/lang/en.h). Las ayudas y los textos de las vistas nuevas admiten traducciones parciales mediante un archivo INI, como se explica en [Comandos](commands.md#mon).
 
 En una terminal, `mon` usa una pantalla alternativa y actualiza cada segundo. `q` o `Ctrl+C` salen y restauran la pantalla y el modo de entrada; `Esc` primero quita la selección de columna o proceso y, si no hay selección, sale. `Espacio` pausa o reanuda; `c`, `m`, `g` y `p` abren los paneles de CPU, memoria, GPU y procesos, y la misma tecla vuelve al resumen. `d` alterna la tabla normal y detallada; `k` muestra u oculta los hilos del kernel; `+` y `-` cambian el intervalo entre 0,5 y 5 segundos. Desde 120 columnas, el resumen muestra CPU junto a memoria y GPU y reserva el resto del alto para procesos; en terminales más estrechas conserva la disposición compacta. `mon -1`, o cualquier salida redirigida, imprime una única muestra sin secuencias de control y termina.
 
@@ -155,6 +159,23 @@ En los detalles, `Ctrl+A` abre la carpeta del ejecutable en el gestor de archivo
 Los datos se leen de `/proc` y `/sys`; las métricas no disponibles se omiten. Se muestran el historial de CPU con bloques por muestra, los núcleos P/E en procesadores híbridos compatibles, la frecuencia media, el pico y el máximo de hardware, la temperatura de CPU disponible, la carga, la caché y las baterías detectadas. Los datos de GPU y batería dependen de los sensores expuestos por el sistema. El uso pasa al color de aviso por encima del 60 % y al crítico por encima del 85 %; la temperatura pasa al de aviso desde 75 °C y al crítico por encima de 85 °C. `mon_label_color`, `mon_ok_color`, `mon_warn_color` y `mon_crit_color` configuran los colores de las etiquetas y de los niveles de uso.
 
 La tabla muestra el usuario, el nombre, el uso de CPU y RAM, los hilos, los hijos y el comando con sus argumentos. En detalle incluye tiempo de CPU acumulado, prioridad, _nice_, memoria virtual, residente y compartida, estado y puertos; `R` aparece en verde, `D` en rojo y `Z` en gris. `PORTS` muestra los puertos TCP en escucha y los UDP del proceso y sus descendientes; `u` indica UDP, `*` un descendiente y `?` datos inaccesibles. Los detalles expandidos muestran cada dirección y protocolo por separado, sin repetir entradas idénticas del mismo proceso. Al ordenar por `PORTS`, se conserva el orden anterior hasta completar el primer barrido. El tiempo suma los tiempos de usuario y sistema. Si el comando está vacío se muestra el nombre entre corchetes. La barra de CPU se limita al 100 %, pero la cifra puede superarlo.
+
+### Notas del proyecto
+
+`fnote` abre una nota nueva para el directorio actual; `fnote -l` enumera las notas guardadas de ese directorio y `fnote -o N` abre el número indicado. `fnote -f "texto"` o `fnote --find "texto"` busca literalmente en las notas guardadas y muestra el número de nota, la línea y un fragmento; la búsqueda distingue mayúsculas. `fnote -h` muestra la ayuda. Las notas son texto UTF-8 de hasta 10 MB; en el editor, `Ctrl+V` pega sin ejecutar texto, `Ctrl+S` guarda y `Ctrl+F` busca. El punto en la pestaña indica cambios sin guardar.
+
+Por defecto, la nota se abre en el grupo derecho y crea la división si es necesario. Para abrirla en el grupo activo o cambiar el directorio base de guardado, se pueden configurar estas opciones en `$XDG_CONFIG_HOME/nieves-terminal/nieves.conf` (o `~/.config/nieves-terminal/nieves.conf` si `XDG_CONFIG_HOME` no es absoluto):
+
+```ini
+fnote_open = tab
+fnote_dir = /ruta/absoluta/para/notas
+```
+
+`fnote_open` acepta `split` (por defecto) o `tab`. Si no se configura `fnote_dir`, se usa el Escritorio configurado por el usuario. Al guardar se crea `<base>/<proyecto>-fnote/<fecha>.md`; un encabezado identifica la ruta completa del proyecto para que carpetas con el mismo nombre no compartan el listado. Cuando dos notas coinciden en el mismo segundo, se añade un sufijo para no sobrescribir la anterior.
+
+Los cambios se guardan automáticamente como borrador aproximadamente cada dos segundos en `$XDG_CACHE_HOME/nieves-terminal/fnote/` o `~/.cache/nieves-terminal/fnote/`. Al abrir una ventana se ofrece recuperar los borradores huérfanos; los de otras instancias activas no se tocan. Una nota recuperada se guarda como archivo nuevo. Al cerrar una nota modificada se puede guardar, descartar o cancelar; el cierre de ventana reúne las notas pendientes en un único diálogo.
+
+Fuera de la ventana de Nieves, `fnote` abre un borrador con `$EDITOR` o `nano`, y muestra su ruta al cerrar el editor. Ese borrador se puede recuperar después desde la ventana; no se convierte automáticamente en una nota definitiva. `fnote -o N` abre el archivo guardado directamente en el editor externo.
 
 ### Alias de Nieves
 

@@ -6,6 +6,7 @@
 typedef struct {
     Theme theme;
     char *profile;
+    void (*apply_rest_theme)(GtkWindow *window, const Theme *theme);
 } PreferencesState;
 
 void preferences_open(GtkWindow *parent, VteTerminal *terminal, PreferencesState *state);

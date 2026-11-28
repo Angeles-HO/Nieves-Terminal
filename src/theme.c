@@ -22,6 +22,13 @@ static const Color colors[] = {
     {"blue", "34"}, {"magenta", "35"}, {"cyan", "36"}, {"white", "37"}
 };
 
+const char *const req_color_keys[REQ_COLOR_COUNT] = {
+    "req_method_color", "req_url_color", "req_variable_color", "req_header_color",
+    "req_comment_color", "req_separator_color", "req_send_color", "req_status_2xx_color",
+    "req_status_3xx_color", "req_status_4xx_color", "req_status_5xx_color", "req_json_key_color",
+    "req_json_string_color", "req_json_number_color", "req_json_literal_color"
+};
+
 static void trim(char *text)
 {
     char *start = text;
@@ -286,6 +293,8 @@ void theme_load(Theme *theme, const char *path)
     snprintf(theme->mon_ok_color, sizeof(theme->mon_ok_color), "%s", "green");
     snprintf(theme->mon_warn_color, sizeof(theme->mon_warn_color), "%s", "yellow");
     snprintf(theme->mon_crit_color, sizeof(theme->mon_crit_color), "%s", "red");
+    memset(theme->req_colors, 0, sizeof(theme->req_colors));
+    theme->req_history = 1;
     snprintf(theme->terminal_foreground, sizeof(theme->terminal_foreground), "%s", "#e8e8e8");
     snprintf(theme->terminal_background, sizeof(theme->terminal_background), "%s", "#101010");
     snprintf(theme->font_family, sizeof(theme->font_family), "%s", "Monospace");
@@ -336,6 +345,17 @@ void theme_load(Theme *theme, const char *path)
         trim(key);
         trim(value);
 
+        {
+            int index;
+            for (index = 0; index < REQ_COLOR_COUNT; index++) {
+                if (strcmp(key, req_color_keys[index]) != 0) continue;
+                if (value[0] == '\0') theme->req_colors[index][0] = '\0';
+                else if (!set_color(theme->req_colors[index], value))
+                    fprintf(stderr, "Nieves: %s:%zu: color inválido para %s: '%s'.\n", selected_path, line_number, key, value);
+                break;
+            }
+            if (index < REQ_COLOR_COUNT) continue;
+        }
         if (strcmp(key, "terminal_foreground") != 0 && strcmp(key, "normal_text_color") != 0 &&
             strcmp(key, "terminal_background") != 0 &&
             strlen(key) >= 6 && strcmp(key + strlen(key) - 6, "_color") == 0) {
@@ -356,7 +376,7 @@ void theme_load(Theme *theme, const char *path)
 
             valid = set_integer(&ignored, value, 5, 96);
             expected = "un entero entre 5 y 96";
-        } else if (strcmp(key, "git_show_dirty") == 0 || strcmp(key, "git_show_ahead_behind") == 0 || strcmp(key, "status_show") == 0) {
+        } else if (strcmp(key, "git_show_dirty") == 0 || strcmp(key, "git_show_ahead_behind") == 0 || strcmp(key, "status_show") == 0 || strcmp(key, "req_history") == 0) {
             valid = strcmp(value, "true") == 0 || strcmp(value, "false") == 0;
             expected = "true o false";
         } else if (strcmp(key, "status_min_duration") == 0) {
@@ -416,6 +436,8 @@ void theme_load(Theme *theme, const char *path)
             set_color(theme->status_error_color, value);
         } else if (strcmp(key, "status_show") == 0) {
             theme->status_show = strcmp(value, "true") == 0;
+        } else if (strcmp(key, "req_history") == 0) {
+            theme->req_history = strcmp(value, "true") == 0;
         } else if (strcmp(key, "status_min_duration") == 0) {
             set_duration(&theme->status_min_duration, value);
         } else if (strcmp(key, "user_section_font_weight") == 0) {
@@ -576,6 +598,9 @@ static int write_profile(const Theme *theme, const char *name, int replace)
                 theme->font_family, theme->font_bold ? "bold" : "normal",
                 theme->font_size, theme->section_font_height, theme->window_width, theme->window_height,
                 theme->window_opacity);
+        for (int index = 0; index < REQ_COLOR_COUNT; index++)
+            fprintf(file, "%s=%s\n", req_color_keys[index], theme->req_colors[index]);
+        fprintf(file, "req_history=%s\n", theme->req_history ? "true" : "false");
         if (theme->arroba_section_color[0] != '\0') {
             fprintf(file, "arroba_section_color=%s\n", theme->arroba_section_color);
         }

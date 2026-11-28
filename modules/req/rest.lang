@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<language id="nieves-rest" name="REST" version="2.0" _section="Other">
+  <metadata>
+    <property name="globs">*.rest;*.http</property>
+    <property name="line-comment-start">#</property>
+  </metadata>
+  <styles>
+    <style id="comment" name="Comment" map-to="def:comment"/>
+    <style id="method" name="Method" map-to="def:keyword"/>
+    <style id="variable" name="Variable" map-to="def:special-char"/>
+    <style id="header" name="Header" map-to="def:type"/>
+    <style id="url" name="URL" map-to="def:string"/>
+    <style id="separator" name="Separator" map-to="def:preprocessor"/>
+  </styles>
+  <definitions>
+    <context id="separator" style-ref="separator" class="rest-separator"><match>^\s*###.*$</match></context>
+    <context id="comment" style-ref="comment" class="rest-comment"><match>^\s*(#|//).*$</match></context>
+    <context id="variable" style-ref="variable" class="rest-variable"><match>\{\{[^}]+\}\}|^\s*@[a-zA-Z_][\w.-]*</match></context>
+    <context id="method" style-ref="method" class="rest-method"><match>^\s*[A-Z][A-Z-]*(?=\s+)</match></context>
+    <context id="header" style-ref="header" class="rest-header"><match>^[a-zA-Z0-9!#$%&amp;'*+.^_`|~-]+(?=:)</match></context>
+    <context id="url" style-ref="url" class="rest-url"><match>https?://[^\s]+</match></context>
+    <context id="nieves-rest">
+      <include>
+        <context ref="separator"/><context ref="comment"/><context ref="variable"/>
+        <context ref="method"/><context ref="header"/><context ref="url"/>
+        <context ref="json:object"/><context ref="json:array"/>
+        <context ref="json:string"/><context ref="json:float"/><context ref="json:decimal"/>
+        <context ref="js-lit:null-value"/><context ref="js-lit:boolean"/>
+      </include>
+    </context>
+  </definitions>
+</language>

@@ -8,7 +8,13 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <linux/inet_diag.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <linux/sock_diag.h>
+#include <linux/tcp.h>
 #include <math.h>
+#include <mntent.h>
 #include <stddef.h>
 #include <poll.h>
 #include <pwd.h>
@@ -19,6 +25,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <termios.h>
@@ -53,6 +60,39 @@ typedef struct {
 } Memory;
 
 static gboolean mon_plain_output;
+static GHashTable *mon_language;
+
+static void mon_language_load(void)
+{
+    const char *path = g_getenv("NIEVES_MON_LANGUAGE_FILE");
+    GKeyFile *file;
+    GError *error = NULL;
+    char **keys;
+    g_clear_pointer(&mon_language, g_hash_table_unref);
+    if (path == NULL || *path == '\0') return;
+    file = g_key_file_new();
+    if (!g_key_file_load_from_file(file, path, G_KEY_FILE_NONE, &error)) {
+        fprintf(stderr, "mon: %s\n", error->message);
+        g_clear_error(&error);
+        g_key_file_unref(file);
+        return;
+    }
+    keys = g_key_file_get_keys(file, "mon", NULL, NULL);
+    mon_language = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    for (guint index = 0; keys != NULL && keys[index] != NULL; index++) {
+        char *value = g_key_file_get_string(file, "mon", keys[index], NULL);
+        if (value != NULL && *value != '\0') g_hash_table_insert(mon_language, g_strdup(keys[index]), value);
+        else g_free(value);
+    }
+    g_strfreev(keys);
+    g_key_file_unref(file);
+}
+
+static const char *mon_language_text(const char *key, const char *fallback)
+{
+    const char *value = mon_language != NULL ? g_hash_table_lookup(mon_language, key) : NULL;
+    return value != NULL ? value : fallback;
+}
 
 static char *read_text(const char *path)
 {
@@ -66,6 +106,94 @@ typedef struct {
     gboolean udp, ipv6;
     char address[INET6_ADDRSTRLEN];
 } MonSocket;
+
+typedef struct {
+    guint port;
+    guint64 received, acknowledged;
+} MonTcpTraffic;
+
+static gboolean read_tcp_diag_message(const struct nlmsghdr *header, GHashTable *samples)
+{
+    const struct inet_diag_msg *message;
+    struct rtattr *attribute;
+    int remaining;
+    if (header->nlmsg_len < NLMSG_LENGTH(sizeof(*message))) return FALSE;
+    message = NLMSG_DATA(header);
+    if (message->idiag_inode == 0) return TRUE;
+    remaining = (int)(header->nlmsg_len - NLMSG_LENGTH(sizeof(*message)));
+    attribute = (struct rtattr *)((char *)message + NLMSG_ALIGN(sizeof(*message)));
+    for (; RTA_OK(attribute, remaining); attribute = RTA_NEXT(attribute, remaining)) {
+        if (attribute->rta_type == INET_DIAG_INFO) {
+            MonTcpTraffic *sample;
+            char *key;
+            if (RTA_PAYLOAD(attribute) < offsetof(struct tcp_info, tcpi_bytes_received) + sizeof(((struct tcp_info *)0)->tcpi_bytes_received))
+                return FALSE;
+            sample = g_new0(MonTcpTraffic, 1);
+            sample->port = ntohs(message->id.idiag_sport);
+            memcpy(&sample->acknowledged, (char *)RTA_DATA(attribute) + offsetof(struct tcp_info, tcpi_bytes_acked), sizeof(sample->acknowledged));
+            memcpy(&sample->received, (char *)RTA_DATA(attribute) + offsetof(struct tcp_info, tcpi_bytes_received), sizeof(sample->received));
+            key = g_strdup_printf("%u:%u:%u", message->idiag_family, message->id.idiag_cookie[0], message->id.idiag_cookie[1]);
+            g_hash_table_replace(samples, key, sample);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static GHashTable *read_tcp_traffic(void)
+{
+    GHashTable *samples = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    int descriptor = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
+    struct timeval timeout = {1, 0};
+    const int families[] = {AF_INET, AF_INET6};
+    gboolean success = descriptor >= 0;
+    if (success && setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0) success = FALSE;
+    for (guint index = 0; success && index < G_N_ELEMENTS(families); index++) {
+        struct {
+            struct nlmsghdr header;
+            struct inet_diag_req_v2 request;
+        } request = {0};
+        struct sockaddr_nl kernel = {.nl_family = AF_NETLINK};
+        gboolean done = FALSE;
+        request.header.nlmsg_len = NLMSG_LENGTH(sizeof(request.request));
+        request.header.nlmsg_type = SOCK_DIAG_BY_FAMILY;
+        request.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+        request.header.nlmsg_seq = index + 1;
+        request.request.sdiag_family = families[index];
+        request.request.sdiag_protocol = IPPROTO_TCP;
+        request.request.idiag_ext = 1U << (INET_DIAG_INFO - 1);
+        request.request.idiag_states = 1U << 1;
+        if (sendto(descriptor, &request, request.header.nlmsg_len, 0, (struct sockaddr *)&kernel, sizeof(kernel)) < 0) { success = FALSE; break; }
+        while (success && !done) {
+            union { struct nlmsghdr alignment; char bytes[65536]; } buffer;
+            struct iovec iov = {buffer.bytes, sizeof(buffer.bytes)};
+            struct sockaddr_nl source = {.nl_family = AF_NETLINK};
+            struct msghdr response = {.msg_name = &source, .msg_namelen = sizeof(source), .msg_iov = &iov, .msg_iovlen = 1};
+            ssize_t received = recvmsg(descriptor, &response, 0);
+            int remaining;
+            struct nlmsghdr *header;
+            if (received < 0 && errno == EINTR) continue;
+            if (received <= 0 || (response.msg_flags & MSG_TRUNC) || source.nl_pid != 0) { success = FALSE; break; }
+            remaining = (int)received;
+            for (header = (struct nlmsghdr *)buffer.bytes; NLMSG_OK(header, remaining); header = NLMSG_NEXT(header, remaining)) {
+                if (header->nlmsg_seq != index + 1) continue;
+                if (header->nlmsg_flags & NLM_F_DUMP_INTR) { success = FALSE; break; }
+                if (header->nlmsg_type == NLMSG_DONE) {
+                    int error = 0;
+                    if (NLMSG_PAYLOAD(header, 0) >= sizeof(error)) memcpy(&error, NLMSG_DATA(header), sizeof(error));
+                    if (error != 0) success = FALSE;
+                    done = TRUE;
+                    break;
+                }
+                if (header->nlmsg_type != SOCK_DIAG_BY_FAMILY || !read_tcp_diag_message(header, samples)) { success = FALSE; break; }
+            }
+            if (remaining != 0 && !done) success = FALSE;
+        }
+    }
+    if (descriptor >= 0) close(descriptor);
+    if (!success) g_clear_pointer(&samples, g_hash_table_unref);
+    return samples;
+}
 
 typedef struct {
     guint port;
@@ -1005,7 +1133,7 @@ static void print_snapshot(const Theme *theme, gboolean summary, gboolean cpu,
     if (summary) print_system(theme);
 }
 
-typedef enum { PANEL_ALL, PANEL_CPU, PANEL_MEMORY, PANEL_GPU, PANEL_PROCESSES } MonPanel;
+typedef enum { PANEL_ALL, PANEL_CPU, PANEL_MEMORY, PANEL_GPU, PANEL_PROCESSES, PANEL_NET, PANEL_DISK, PANEL_TEMP, PANEL_PORT } MonPanel;
 
 typedef enum {
     COLUMN_CPU, COLUMN_RAM, COLUMN_PID, COLUMN_USER, COLUMN_NAME, COLUMN_THREADS,
@@ -1074,6 +1202,12 @@ typedef struct {
     gboolean selected_ended, expanded;
     gboolean sort_ascending;
     gboolean paused, detailed, show_kernel;
+    GHashTable *extra_previous;
+    GHashTable *tcp_previous;
+    GPtrArray *extra_lines;
+    gint64 extra_time;
+    gint64 tcp_time;
+    guint extra_offset;
 } MonView;
 
 static const char *process_column_name(ProcessColumn column)
@@ -1122,7 +1256,8 @@ static void finish_port_scan(MonView *view, gboolean cancel)
     if (cancel) g_atomic_int_set(&scan->cancelled, TRUE);
     if (!cancel && !g_atomic_int_get(&scan->finished)) return;
     if (scan->thread != NULL) g_thread_join(scan->thread);
-    if (!g_atomic_int_get(&scan->cancelled) && view->sort_column == COLUMN_PORTS && view->detailed) {
+    if (!g_atomic_int_get(&scan->cancelled) &&
+        (view->panel == PANEL_PORT || (view->sort_column == COLUMN_PORTS && view->detailed))) {
         GHashTableIter iterator;
         gpointer value;
         g_clear_pointer(&view->port_fds, g_hash_table_unref);
@@ -1148,7 +1283,8 @@ static void start_port_scan(MonView *view)
     MonPortScan *scan;
     gint64 now = g_get_monotonic_time();
     finish_port_scan(view, FALSE);
-    if (!view->detailed || view->sort_column != COLUMN_PORTS || view->port_scan != NULL || view->processes == NULL) return;
+    if ((view->panel != PANEL_PORT && (!view->detailed || view->sort_column != COLUMN_PORTS)) ||
+        view->port_scan != NULL || view->processes == NULL) return;
     if (view->port_sort_ready && (now - view->port_last_scan < MAX(view->port_scan_interval, 3 * G_USEC_PER_SEC) ||
         view->port_generation - view->port_last_generation < 3)) return;
     scan = g_new0(MonPortScan, 1);
@@ -1524,10 +1660,355 @@ static GPtrArray *read_gpus(void)
     return gpus;
 }
 
+typedef struct {
+    guint64 received, transmitted, receive_errors, transmit_errors;
+} MonNetCounters;
+
+static void sample_network(MonView *view)
+{
+    char *path = g_build_filename(MON_PROC_ROOT, "net", "dev", NULL);
+    char *text = read_text(path);
+    char **lines = text != NULL ? g_strsplit(text, "\n", -1) : NULL;
+    GHashTable *current = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    gint64 now = g_get_monotonic_time();
+    double seconds = (now - view->extra_time) / 1000000.0;
+    g_clear_pointer(&view->extra_lines, g_ptr_array_unref);
+    view->extra_lines = g_ptr_array_new_with_free_func(g_free);
+    g_ptr_array_add(view->extra_lines, g_strdup(MON_TEXT_NET_HEADER));
+    for (guint index = 0; lines != NULL && lines[index] != NULL; index++) {
+        char *separator = strchr(lines[index], ':');
+        char **tokens;
+        guint64 values[16];
+        guint count = 0;
+        MonNetCounters *counters, *previous;
+        char *state_path, *state, *speed_path, *speed, *receive_rate, *transmit_rate;
+        guint64 speed_value;
+        if (separator == NULL) continue;
+        *separator = '\0';
+        g_strstrip(lines[index]);
+        if (lines[index][0] == '\0' || strchr(lines[index], '/') != NULL) continue;
+        tokens = g_strsplit_set(separator + 1, " \t\r", -1);
+        for (guint token = 0; tokens[token] != NULL && count < G_N_ELEMENTS(values); token++) {
+            if (tokens[token][0] == '\0') continue;
+            if (!parse_unsigned(tokens[token], &values[count])) break;
+            count++;
+        }
+        g_strfreev(tokens);
+        if (count != G_N_ELEMENTS(values)) continue;
+        counters = g_new0(MonNetCounters, 1);
+        counters->received = values[0]; counters->receive_errors = values[2];
+        counters->transmitted = values[8]; counters->transmit_errors = values[10];
+        previous = view->extra_previous != NULL ? g_hash_table_lookup(view->extra_previous, lines[index]) : NULL;
+        receive_rate = previous != NULL && seconds > 0 && counters->received >= previous->received
+            ? g_strdup_printf("%.0f", (counters->received - previous->received) / seconds) : g_strdup("-");
+        transmit_rate = previous != NULL && seconds > 0 && counters->transmitted >= previous->transmitted
+            ? g_strdup_printf("%.0f", (counters->transmitted - previous->transmitted) / seconds) : g_strdup("-");
+        state_path = g_build_filename(MON_SYS_ROOT, "class/net", lines[index], "operstate", NULL);
+        state = read_text(state_path);
+        if (state != NULL) g_strstrip(state);
+        speed_path = g_build_filename(MON_SYS_ROOT, "class/net", lines[index], "speed", NULL);
+        speed = read_number(speed_path, &speed_value) ? g_strdup_printf("%" G_GUINT64_FORMAT, speed_value) : g_strdup("-");
+        g_ptr_array_add(view->extra_lines, g_strdup_printf("%-16s %12s %12s %12" G_GUINT64_FORMAT " %10" G_GUINT64_FORMAT " %6s %s",
+            lines[index], receive_rate, transmit_rate, counters->receive_errors, counters->transmit_errors,
+            speed, state != NULL && *state ? state : MON_TEXT_UNAVAILABLE));
+        g_hash_table_insert(current, g_strdup(lines[index]), counters);
+        g_free(state_path); g_free(state); g_free(speed_path); g_free(speed); g_free(receive_rate); g_free(transmit_rate);
+    }
+    if (view->extra_lines->len == 1) g_ptr_array_add(view->extra_lines, g_strdup(MON_TEXT_EXTRA_EMPTY));
+    g_clear_pointer(&view->extra_previous, g_hash_table_unref);
+    view->extra_previous = current;
+    view->extra_time = now;
+    {
+        static const char *tables[] = {"tcp", "tcp6"};
+        guint established = 0, available = 0;
+        for (guint table = 0; table < G_N_ELEMENTS(tables); table++) {
+            char *table_path = g_build_filename(MON_PROC_ROOT, "net", tables[table], NULL);
+            char *table_text = read_text(table_path);
+            char **table_lines = table_text != NULL ? g_strsplit(table_text, "\n", -1) : NULL;
+            if (table_text != NULL) available++;
+            for (guint line = 0; table_lines != NULL && table_lines[line] != NULL; line++) {
+                unsigned int state;
+                if (sscanf(table_lines[line], " %*u: %*s %*s %x", &state) == 1 && state == 1) established++;
+            }
+            g_strfreev(table_lines); g_free(table_text); g_free(table_path);
+        }
+        if (available == G_N_ELEMENTS(tables))
+            g_ptr_array_add(view->extra_lines, g_strdup_printf("%s: %u", MON_TEXT_NET_CONNECTIONS, established));
+        else g_ptr_array_add(view->extra_lines, g_strdup(MON_TEXT_NET_UNAVAILABLE));
+    }
+    g_strfreev(lines); g_free(text); g_free(path);
+}
+
+typedef struct {
+    guint64 reads, read_sectors, read_ms, writes, write_sectors, write_ms;
+} MonDiskCounters;
+
+static void sample_disk(MonView *view)
+{
+    char *path = g_build_filename(MON_PROC_ROOT, "diskstats", NULL);
+    char *text = read_text(path);
+    char **lines = text != NULL ? g_strsplit(text, "\n", -1) : NULL;
+    GHashTable *current = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    gint64 now = g_get_monotonic_time();
+    double seconds = (now - view->extra_time) / 1000000.0;
+    g_clear_pointer(&view->extra_lines, g_ptr_array_unref);
+    view->extra_lines = g_ptr_array_new_with_free_func(g_free);
+    g_ptr_array_add(view->extra_lines, g_strdup(MON_TEXT_DISK_HEADER));
+    for (guint index = 0; lines != NULL && lines[index] != NULL; index++) {
+        char **tokens = g_strsplit_set(lines[index], " \t\r", -1);
+        const char *fields[32];
+        guint count = 0;
+        MonDiskCounters *counters, *previous;
+        char *read_rate, *write_rate, *read_latency, *write_latency;
+        for (guint token = 0; tokens[token] != NULL && count < G_N_ELEMENTS(fields); token++)
+            if (tokens[token][0] != '\0') fields[count++] = tokens[token];
+        if (count < 11) { g_strfreev(tokens); continue; }
+        counters = g_new0(MonDiskCounters, 1);
+        if (!parse_unsigned(fields[3], &counters->reads) || !parse_unsigned(fields[5], &counters->read_sectors) ||
+            !parse_unsigned(fields[6], &counters->read_ms) || !parse_unsigned(fields[7], &counters->writes) ||
+            !parse_unsigned(fields[9], &counters->write_sectors) || !parse_unsigned(fields[10], &counters->write_ms)) {
+            g_free(counters); g_strfreev(tokens); continue;
+        }
+        previous = view->extra_previous != NULL ? g_hash_table_lookup(view->extra_previous, fields[2]) : NULL;
+        read_rate = previous != NULL && seconds > 0 && counters->read_sectors >= previous->read_sectors
+            ? g_strdup_printf("%.0f", (counters->read_sectors - previous->read_sectors) * 512.0 / seconds) : g_strdup("-");
+        write_rate = previous != NULL && seconds > 0 && counters->write_sectors >= previous->write_sectors
+            ? g_strdup_printf("%.0f", (counters->write_sectors - previous->write_sectors) * 512.0 / seconds) : g_strdup("-");
+        read_latency = previous != NULL && counters->reads > previous->reads && counters->read_ms >= previous->read_ms
+            ? g_strdup_printf("%.1f", (double)(counters->read_ms - previous->read_ms) / (counters->reads - previous->reads)) : g_strdup("-");
+        write_latency = previous != NULL && counters->writes > previous->writes && counters->write_ms >= previous->write_ms
+            ? g_strdup_printf("%.1f", (double)(counters->write_ms - previous->write_ms) / (counters->writes - previous->writes)) : g_strdup("-");
+        g_ptr_array_add(view->extra_lines, g_strdup_printf("%-16s %12s %12s %11s %11s", fields[2], read_rate, write_rate, read_latency, write_latency));
+        g_hash_table_insert(current, g_strdup(fields[2]), counters);
+        g_free(read_rate); g_free(write_rate); g_free(read_latency); g_free(write_latency); g_strfreev(tokens);
+    }
+    if (view->extra_lines->len == 1) g_ptr_array_add(view->extra_lines, g_strdup(MON_TEXT_EXTRA_EMPTY));
+    g_ptr_array_add(view->extra_lines, g_strdup(MON_TEXT_FILESYSTEM_HEADER));
+    {
+        char *mount_path = g_build_filename(MON_PROC_ROOT, "self", "mounts", NULL);
+        FILE *mounts = setmntent(mount_path, "r");
+        struct mntent *mount;
+        guint displayed = 0;
+        while (mounts != NULL && displayed < 64 && (mount = getmntent(mounts)) != NULL) {
+            struct statvfs stats;
+            if ((mount->mnt_fsname[0] != '/' && strcmp(mount->mnt_type, "overlay") != 0) ||
+                g_str_has_prefix(mount->mnt_type, "nfs") || g_str_has_prefix(mount->mnt_type, "fuse") ||
+                strcmp(mount->mnt_type, "cifs") == 0) continue;
+            if (statvfs(mount->mnt_dir, &stats) != 0) continue;
+            {
+                char *used = stats.f_blocks ? g_strdup_printf("%.1f%%", 100.0 * (stats.f_blocks - stats.f_bfree) / stats.f_blocks) : g_strdup("-");
+                char *inodes = stats.f_files ? g_strdup_printf("%.1f%%", 100.0 * (stats.f_files - stats.f_ffree) / stats.f_files) : g_strdup("-");
+                g_ptr_array_add(view->extra_lines, g_strdup_printf("%-42s %6s %8s", mount->mnt_dir, used, inodes));
+                g_free(used); g_free(inodes);
+            }
+            displayed++;
+        }
+        if (mounts != NULL) endmntent(mounts);
+        if (displayed == 0) g_ptr_array_add(view->extra_lines, g_strdup(MON_TEXT_EXTRA_EMPTY));
+        g_free(mount_path);
+    }
+    g_clear_pointer(&view->extra_previous, g_hash_table_unref);
+    view->extra_previous = current;
+    view->extra_time = now;
+    g_strfreev(lines); g_free(text); g_free(path);
+}
+
+static void sample_temperature(MonView *view)
+{
+    char *root = g_build_filename(MON_SYS_ROOT, "class/hwmon", NULL);
+    GDir *directory = g_dir_open(root, 0, NULL);
+    const char *name;
+    g_clear_pointer(&view->extra_lines, g_ptr_array_unref);
+    view->extra_lines = g_ptr_array_new_with_free_func(g_free);
+    while (directory != NULL && (name = g_dir_read_name(directory)) != NULL) {
+        char *base, *path, *driver;
+        GDir *sensors;
+        const char *sensor;
+        if (!numbered_name(name, "hwmon")) continue;
+        base = g_build_filename(root, name, NULL);
+        path = g_build_filename(base, "name", NULL);
+        driver = read_text(path); g_free(path);
+        if (driver != NULL) g_strstrip(driver);
+        sensors = g_dir_open(base, 0, NULL);
+        while (sensors != NULL && (sensor = g_dir_read_name(sensors)) != NULL) {
+            gboolean temperature = g_str_has_prefix(sensor, "temp");
+            char *stem, *label_path, *label, *input, *end;
+            gint64 value;
+            if ((!temperature && !g_str_has_prefix(sensor, "fan")) || !g_str_has_suffix(sensor, "_input")) continue;
+            stem = g_strndup(sensor, strlen(sensor) - strlen("_input"));
+            if (!numbered_name(stem, temperature ? "temp" : "fan")) { g_free(stem); continue; }
+            label_path = g_strdup_printf("%s/%s_label", base, stem);
+            label = read_text(label_path);
+            if (label != NULL) g_strstrip(label);
+            path = g_build_filename(base, sensor, NULL); input = read_text(path); g_free(path);
+            errno = 0;
+            value = input != NULL ? g_ascii_strtoll(input, &end, 10) : 0;
+            if (input != NULL && end != input && errno != ERANGE && (temperature || value >= 0)) {
+                const char *sensor_name = label != NULL && *label ? label : stem;
+                if (temperature) g_ptr_array_add(view->extra_lines, g_strdup_printf(MON_TEXT_TEMP_SENSOR, driver != NULL ? driver : name, sensor_name, value / 1000.0));
+                else g_ptr_array_add(view->extra_lines, g_strdup_printf(MON_TEXT_FAN_SENSOR, driver != NULL ? driver : name, sensor_name, (guint64)value));
+            }
+            g_free(input); g_free(label); g_free(label_path); g_free(stem);
+        }
+        if (sensors != NULL) g_dir_close(sensors);
+        g_free(driver); g_free(base);
+    }
+    if (directory != NULL) g_dir_close(directory);
+    g_free(root);
+    root = g_build_filename(MON_SYS_ROOT, "class/thermal", NULL);
+    directory = g_dir_open(root, 0, NULL);
+    while (directory != NULL && (name = g_dir_read_name(directory)) != NULL) {
+        char *base, *path, *type, *input, *end;
+        gint64 value;
+        if (!numbered_name(name, "thermal_zone")) continue;
+        base = g_build_filename(root, name, NULL);
+        path = g_build_filename(base, "type", NULL); type = read_text(path); g_free(path);
+        if (type != NULL) g_strstrip(type);
+        path = g_build_filename(base, "temp", NULL); input = read_text(path); g_free(path);
+        errno = 0; value = input != NULL ? g_ascii_strtoll(input, &end, 10) : 0;
+        if (input != NULL && end != input && errno != ERANGE)
+            g_ptr_array_add(view->extra_lines, g_strdup_printf(MON_TEXT_THERMAL_SENSOR, type != NULL && *type ? type : name, value / 1000.0));
+        g_free(input); g_free(type); g_free(base);
+    }
+    if (directory != NULL) g_dir_close(directory);
+    g_free(root);
+    {
+        GPtrArray *batteries = read_batteries();
+        for (guint index = 0; index < batteries->len; index++) {
+            Battery *battery = g_ptr_array_index(batteries, index);
+            char *capacity = battery->has_capacity ? g_strdup_printf("%" G_GUINT64_FORMAT "%%", battery->capacity) : g_strdup(MON_TEXT_UNAVAILABLE);
+            g_ptr_array_add(view->extra_lines, g_strdup_printf(MON_TEXT_BATTERY_SENSOR, battery->name, capacity,
+                battery->status != NULL ? battery->status : MON_TEXT_UNAVAILABLE));
+            g_free(capacity);
+        }
+        g_ptr_array_unref(batteries);
+    }
+    if (view->extra_lines->len == 0) g_ptr_array_add(view->extra_lines, g_strdup(MON_TEXT_EXTRA_EMPTY));
+}
+
+typedef struct {
+    double received, acknowledged;
+    guint matched;
+} MonTcpPortRate;
+
+static gint compare_tcp_port_keys(gconstpointer first, gconstpointer second)
+{
+    guint left = GPOINTER_TO_UINT(first), right = GPOINTER_TO_UINT(second);
+    return left < right ? -1 : left > right;
+}
+
+static void append_tcp_traffic(MonView *view, GHashTable *samples, gint64 now)
+{
+    GHashTable *rates;
+    GHashTableIter iterator;
+    gpointer key, value;
+    GList *ports;
+    double seconds = (now - view->tcp_time) / (double)G_USEC_PER_SEC;
+    g_ptr_array_add(view->extra_lines, g_strdup(MON_TEXT_PORT_TRAFFIC));
+    if (samples == NULL) {
+        g_ptr_array_add(view->extra_lines, g_strdup(MON_TEXT_PORT_TRAFFIC_UNAVAILABLE));
+        g_clear_pointer(&view->tcp_previous, g_hash_table_unref);
+        view->tcp_time = 0;
+        return;
+    }
+    rates = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+    g_hash_table_iter_init(&iterator, samples);
+    while (g_hash_table_iter_next(&iterator, &key, &value)) {
+        MonTcpTraffic *sample = value;
+        MonTcpTraffic *previous = view->tcp_previous != NULL ? g_hash_table_lookup(view->tcp_previous, key) : NULL;
+        gpointer port = GUINT_TO_POINTER(sample->port);
+        MonTcpPortRate *rate = g_hash_table_lookup(rates, port);
+        if (rate == NULL) {
+            rate = g_new0(MonTcpPortRate, 1);
+            g_hash_table_insert(rates, port, rate);
+        }
+        if (previous != NULL && previous->port == sample->port && seconds > 0 &&
+            sample->received >= previous->received && sample->acknowledged >= previous->acknowledged) {
+            rate->received += (sample->received - previous->received) / seconds;
+            rate->acknowledged += (sample->acknowledged - previous->acknowledged) / seconds;
+            rate->matched++;
+        }
+    }
+    g_ptr_array_add(view->extra_lines, g_strdup(MON_TEXT_PORT_TRAFFIC_HEADER));
+    ports = g_list_sort(g_hash_table_get_keys(rates), compare_tcp_port_keys);
+    for (GList *entry = ports; entry != NULL; entry = entry->next) {
+        MonTcpPortRate *rate = g_hash_table_lookup(rates, entry->data);
+        if (rate->matched)
+            g_ptr_array_add(view->extra_lines, g_strdup_printf("%-12u %14.0f %14.0f", GPOINTER_TO_UINT(entry->data), rate->received, rate->acknowledged));
+        else
+            g_ptr_array_add(view->extra_lines, g_strdup_printf("%-12u %14s %14s", GPOINTER_TO_UINT(entry->data), "-", "-"));
+    }
+    if (ports == NULL) g_ptr_array_add(view->extra_lines, g_strdup(MON_TEXT_PORT_TRAFFIC_EMPTY));
+    g_list_free(ports);
+    g_hash_table_unref(rates);
+    g_clear_pointer(&view->tcp_previous, g_hash_table_unref);
+    view->tcp_previous = samples;
+    view->tcp_time = now;
+}
+
+static void sample_ports(MonView *view)
+{
+    GPtrArray *sockets = read_mon_sockets();
+    GHashTable *traffic;
+    GHashTable *owners = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_free);
+    GHashTableIter iterator;
+    gpointer key, value;
+    g_clear_pointer(&view->processes, g_hash_table_unref);
+    view->processes = read_processes();
+    view->port_generation++;
+    start_port_scan(view);
+    if (view->port_fds != NULL) {
+        g_hash_table_iter_init(&iterator, view->port_fds);
+        while (g_hash_table_iter_next(&iterator, &key, &value)) {
+            MonFdSnapshot *snapshot = value;
+            Process *process = g_hash_table_lookup(view->processes, key);
+            GHashTable *seen;
+            if (process == NULL || process->started != snapshot->started) continue;
+            seen = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, NULL);
+            for (guint index = 0; index < snapshot->inodes->len; index++) {
+                guint64 inode = g_array_index(snapshot->inodes, guint64, index);
+                char *previous, *owner;
+                guint64 *stored, *seen_inode;
+                if (g_hash_table_contains(seen, &inode)) continue;
+                seen_inode = g_new(guint64, 1);
+                *seen_inode = inode;
+                g_hash_table_add(seen, seen_inode);
+                previous = g_hash_table_lookup(owners, &inode);
+                stored = g_new(guint64, 1);
+                owner = g_strdup_printf("%s%s%s %s", previous != NULL ? previous : "", previous != NULL ? ", " : "", process->pid, process->name);
+                *stored = inode;
+                g_hash_table_replace(owners, stored, owner);
+            }
+            g_hash_table_unref(seen);
+        }
+    }
+    g_clear_pointer(&view->extra_lines, g_ptr_array_unref);
+    view->extra_lines = g_ptr_array_new_with_free_func(g_free);
+    traffic = read_tcp_traffic();
+    append_tcp_traffic(view, traffic, g_get_monotonic_time());
+    g_ptr_array_add(view->extra_lines, g_strdup(MON_TEXT_PORT_HEADER));
+    for (guint index = 0; index < sockets->len; index++) {
+        MonSocket *socket = g_ptr_array_index(sockets, index);
+        const char *owner = g_hash_table_lookup(owners, &socket->inode);
+        char *address = g_strdup_printf(socket->ipv6 ? "[%s]:%u" : "%s:%u", socket->address, socket->port);
+        g_ptr_array_add(view->extra_lines, g_strdup_printf("%-9s %-39s %s", socket->udp ? (socket->ipv6 ? "udp6" : "udp") : (socket->ipv6 ? "tcp6" : "tcp"),
+            address, owner != NULL ? owner : "?"));
+        g_free(address);
+    }
+    if (sockets->len == 0) g_ptr_array_add(view->extra_lines, g_strdup(MON_TEXT_EXTRA_EMPTY));
+    if (view->port_scan != NULL) g_ptr_array_add(view->extra_lines, g_strdup(MON_TEXT_PORT_SCANNING));
+    g_hash_table_unref(owners);
+    g_ptr_array_unref(sockets);
+}
+
 static void view_sample(MonView *view)
 {
     double percent;
     char *path, *text;
+    if (view->panel == PANEL_NET) { sample_network(view); return; }
+    if (view->panel == PANEL_DISK) { sample_disk(view); return; }
+    if (view->panel == PANEL_TEMP) { sample_temperature(view); return; }
+    if (view->panel == PANEL_PORT) { sample_ports(view); return; }
     if (view->before_cpu != NULL) g_hash_table_unref(view->before_cpu);
     view->before_cpu = view->cpu;
     view->cpu = read_cpu_times();
@@ -1602,6 +2083,9 @@ static void view_sample(MonView *view)
 
 static void view_free(MonView *view)
 {
+    g_clear_pointer(&view->extra_previous, g_hash_table_unref);
+    g_clear_pointer(&view->tcp_previous, g_hash_table_unref);
+    g_clear_pointer(&view->extra_lines, g_ptr_array_unref);
     finish_port_scan(view, TRUE);
     reset_port_sample(view);
     g_clear_pointer(&view->port_fds, g_hash_table_unref);
@@ -2833,6 +3317,108 @@ static gboolean signal_selected_process(MonView *view, int signal_number)
     return success;
 }
 
+static GPtrArray *find_port_owners(guint port, gboolean *complete, guint *socket_count)
+{
+    GPtrArray *sockets = read_mon_sockets();
+    GPtrArray *owners = g_ptr_array_new_with_free_func(free_process);
+    GHashTable *inodes = g_hash_table_new(g_int64_hash, g_int64_equal);
+    GHashTable *processes = read_processes();
+    GHashTableIter iterator;
+    gpointer value;
+    for (guint index = 0; index < sockets->len; index++) {
+        MonSocket *socket = g_ptr_array_index(sockets, index);
+        if (socket->port == port) g_hash_table_insert(inodes, &socket->inode, NULL);
+    }
+    g_hash_table_iter_init(&iterator, processes);
+    while (g_hash_table_iter_next(&iterator, NULL, &value)) {
+        Process *process = value;
+        MonFdSnapshot *snapshot = read_process_sockets(process);
+        for (guint index = 0; index < snapshot->inodes->len; index++) {
+            guint64 inode = g_array_index(snapshot->inodes, guint64, index);
+            gpointer stored;
+            if (g_hash_table_lookup_extended(inodes, &inode, &stored, NULL) && process_identity_matches(process)) {
+                gboolean found = FALSE;
+                g_hash_table_insert(inodes, stored, GINT_TO_POINTER(1));
+                for (guint owner_index = 0; owner_index < owners->len; owner_index++) {
+                    Process *owner = g_ptr_array_index(owners, owner_index);
+                    if (strcmp(owner->pid, process->pid) == 0) found = TRUE;
+                }
+                if (!found) g_ptr_array_add(owners, copy_process(process));
+            }
+        }
+        free_fd_snapshot(snapshot);
+    }
+    *complete = TRUE;
+    *socket_count = g_hash_table_size(inodes);
+    g_hash_table_iter_init(&iterator, inodes);
+    while (g_hash_table_iter_next(&iterator, NULL, &value))
+        if (value == NULL) *complete = FALSE;
+    g_hash_table_unref(processes);
+    g_hash_table_unref(inodes);
+    g_ptr_array_unref(sockets);
+    return owners;
+}
+
+int killport_run(int argc, char **argv, const Theme *theme)
+{
+    guint64 number;
+    guint socket_count;
+    gboolean complete;
+    GPtrArray *owners, *verified;
+    Process *owner;
+    MonView view = {0};
+    char answer[32];
+    char *name;
+    int result = 1;
+    (void)theme;
+    if (argc != 2 || !parse_unsigned(argv[1], &number) || number == 0 || number > 65535) {
+        fprintf(stderr, "Uso: killport PUERTO (1-65535)\n");
+        return 2;
+    }
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+        fprintf(stderr, "killport: se requiere una terminal interactiva para confirmar\n");
+        return 1;
+    }
+    owners = find_port_owners((guint)number, &complete, &socket_count);
+    if (socket_count == 0) fprintf(stderr, "killport: no hay sockets TCP en escucha ni UDP en el puerto %" G_GUINT64_FORMAT "\n", number);
+    else if (!complete) fprintf(stderr, "killport: no se pudo identificar al dueño de todos los sockets; comprueba los permisos\n");
+    else if (owners->len != 1) fprintf(stderr, "killport: hay varios procesos dueños; no se enviará ninguna señal\n");
+    else {
+        owner = g_ptr_array_index(owners, 0);
+        if (strcmp(owner->pid, "1") == 0 || g_ascii_strtoull(owner->pid, NULL, 10) == (guint64)getpid()) {
+            fprintf(stderr, "killport: proceso protegido\n");
+            goto done;
+        }
+        name = g_strescape(owner->name, NULL);
+        printf("Puerto %" G_GUINT64_FORMAT ": PID %s (%s). Enviar SIGTERM? [s/N] ", number, owner->pid, name);
+        g_free(name);
+        fflush(stdout);
+        if (fgets(answer, sizeof(answer), stdin) == NULL ||
+            (g_ascii_strcasecmp(g_strstrip(answer), "s") != 0 && g_ascii_strcasecmp(answer, "y") != 0)) {
+            puts("Cancelado.");
+            result = 0;
+            goto done;
+        }
+        verified = find_port_owners((guint)number, &complete, &socket_count);
+        if (!complete || verified->len != 1 ||
+            strcmp(((Process *)g_ptr_array_index(verified, 0))->pid, owner->pid) != 0 ||
+            ((Process *)g_ptr_array_index(verified, 0))->started != owner->started) {
+            fprintf(stderr, "killport: el puerto o su dueño cambió; no se envió ninguna señal\n");
+        } else {
+            view.selected_pid = g_strdup(owner->pid);
+            view.selected_started = owner->started;
+            if (signal_selected_process(&view, SIGTERM)) { puts("Señal SIGTERM enviada."); result = 0; }
+            else fprintf(stderr, "killport: %s\n", view.action_message != NULL ? view.action_message : "no se pudo enviar SIGTERM");
+            g_free(view.selected_pid);
+            g_free(view.action_message);
+        }
+        g_ptr_array_unref(verified);
+    }
+done:
+    g_ptr_array_unref(owners);
+    return result;
+}
+
 typedef struct {
     GMainLoop *loop;
     GSubprocess *process;
@@ -2977,6 +3563,13 @@ static gboolean handle_mon_sequence(MonView *view, const char *sequence)
 {
     guint button, x, y;
     int consumed = 0;
+    if (view->panel >= PANEL_NET) {
+        if (strcmp(sequence, "\033[A") == 0 && view->extra_offset > 0) view->extra_offset--;
+        else if (strcmp(sequence, "\033[B") == 0 && view->extra_lines != NULL &&
+                 view->extra_offset + 1 < view->extra_lines->len) view->extra_offset++;
+        else return FALSE;
+        return TRUE;
+    }
     if (view->expanded && strcmp(sequence, "\033[5~") == 0) {
         if (view->detail_offset > 0) view->detail_offset--;
         return TRUE;
@@ -3010,6 +3603,7 @@ static gboolean handle_mon_key(MonView *view, unsigned char key, gboolean *quit,
     MonPanel panel = key == 'c' ? PANEL_CPU : key == 'm' ? PANEL_MEMORY :
                      key == 'g' ? PANEL_GPU : key == 'p' ? PANEL_PROCESSES : PANEL_ALL;
     if (key == 'q' || key == 3) { *quit = TRUE; return FALSE; }
+    if (view->panel >= PANEL_NET && key != 27 && key != ' ' && key != '+' && key != '-') return FALSE;
     if (view->pending_signal) {
         int signal_number = view->pending_signal;
         if (key == 'y' || key == 'Y' || key == 's' || key == 'S') {
@@ -3085,6 +3679,48 @@ static char *render_frame(MonView *view, const Theme *theme, guint columns, guin
     view->process_header_row = 0;
     view->process_header_x = 0;
     view->process_header_width = 0;
+    if (view->panel >= PANEL_NET) {
+        GString *frame = g_string_new("\033[H");
+        gboolean framed = columns >= 60 && rows >= 5;
+        const char *title = view->panel == PANEL_NET ? MON_TEXT_NET_TITLE :
+                            view->panel == PANEL_DISK ? MON_TEXT_DISK_TITLE :
+                            view->panel == PANEL_TEMP ? MON_TEXT_TEMP_TITLE : MON_TEXT_PORT_TITLE;
+        char clock_text[16] = "--:--:--";
+        time_t now = time(NULL);
+        struct tm local;
+        if (localtime_r(&now, &local) != NULL) strftime(clock_text, sizeof(clock_text), "%H:%M:%S", &local);
+        for (guint row = 0; row < rows; row++) {
+            const char *line = "";
+            char *owned = NULL;
+            if (framed && row == 0)
+                owned = g_strdup_printf("NIEVES MON  %-24.24s %s%s  %.1fs", g_get_user_name(), clock_text,
+                                        view->paused ? "  PAUSED" : "", view->interval);
+            else if (framed && row == 1) owned = box_border(columns, title, FALSE);
+            else if (framed && row + 1 == rows) owned = box_border(columns, NULL, TRUE);
+            else if (framed && row + 2 == rows) owned = box_content(columns, MON_TEXT_EXTRA_FOOTER);
+            else if (framed) {
+                guint index = row - 2 + view->extra_offset;
+                char *colored = NULL;
+                if (view->extra_lines != NULL && index < view->extra_lines->len)
+                    line = g_ptr_array_index(view->extra_lines, index);
+                if (index == 0) {
+                    colored = g_strdup_printf("\033[%sm%s\033[0m", theme_ansi_code(theme->mon_label_color), line);
+                    line = colored;
+                }
+                owned = box_content(columns, line);
+                g_free(colored);
+            } else if (row == 0) line = title;
+            else if (row + 1 == rows) line = MON_TEXT_EXTRA_FOOTER;
+            else if (view->extra_lines != NULL && row - 1 + view->extra_offset < view->extra_lines->len)
+                line = g_ptr_array_index(view->extra_lines, row - 1 + view->extra_offset);
+            if (owned != NULL) line = owned;
+            append_clipped(frame, line, columns);
+            g_free(owned);
+            g_string_append(frame, "\033[K");
+            if (row + 1 < rows) g_string_append(frame, "\r\n");
+        }
+        return g_string_free(frame, FALSE);
+    }
     if (columns >= 120 && rows >= 5) return render_wide_frame(view, theme, columns, rows);
     GPtrArray *lines = g_ptr_array_new_with_free_func(g_free);
     GString *frame = g_string_new("\033[H");
@@ -3282,7 +3918,12 @@ int mon_run(int argc, char **argv, const Theme *theme)
     gboolean cpu = summary || (argc == 2 && strcmp(argv[1], "cpu") == 0);
     gboolean memory = summary || (argc == 2 && strcmp(argv[1], "mm") == 0);
     gboolean gpu = summary || (argc == 2 && strcmp(argv[1], "gpu") == 0);
-    gboolean top = argc >= 2 && (strcmp(argv[1], "-t") == 0 || strcmp(argv[1], "--top") == 0);
+    gboolean proc = argc == 2 && strcmp(argv[1], "proc") == 0;
+    gboolean top = proc || (argc >= 2 && (strcmp(argv[1], "-t") == 0 || strcmp(argv[1], "--top") == 0));
+    gboolean net = argc == 2 && strcmp(argv[1], "net") == 0;
+    gboolean disk = argc == 2 && strcmp(argv[1], "disk") == 0;
+    gboolean temp = argc == 2 && strcmp(argv[1], "temp") == 0;
+    gboolean port = argc == 2 && strcmp(argv[1], "port") == 0;
     guint64 limit = 10;
     gboolean interactive = isatty(STDOUT_FILENO) && isatty(STDIN_FILENO) && !once;
     struct sigaction action = {0}, previous[4];
@@ -3290,11 +3931,14 @@ int mon_run(int argc, char **argv, const Theme *theme)
     size_t installed = 0;
     gboolean quit = FALSE;
     MonView view = {0};
-    if (argc == 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
-           puts(MON_TEXT_HELP);
+    mon_language_load();
+    if (proc) limit = G_MAXUINT;
+    if ((argc == 2 || (argc == 3 && strcmp(argv[2], "-n") == 0)) &&
+        (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
+        puts(argc == 3 ? MON_TEXT_NAVIGATION_HELP : MON_TEXT_HELP);
         return 0;
     }
-    if ((!cpu && !memory && !gpu && !top) ||
+    if ((!cpu && !memory && !gpu && !top && !net && !disk && !temp && !port) ||
         (top && (argc > 3 || (argc == 3 && (!parse_unsigned(argv[2], &limit) || limit == 0 || limit > G_MAXUINT))))) {
         fputs(MON_TEXT_INVALID_ARGUMENT, stderr);
         return 2;
@@ -3329,15 +3973,33 @@ int mon_run(int argc, char **argv, const Theme *theme)
             quit = TRUE;
     }
     if (!interactive) {
-        print_snapshot(theme, summary, cpu, memory, gpu, top, (guint)limit);
-        if (!mon_interrupted && (cpu || memory)) print_plain_details(theme, summary, cpu, memory);
+        if (net || disk || temp || port) {
+            gint64 next_sample;
+            view.panel = net ? PANEL_NET : disk ? PANEL_DISK : temp ? PANEL_TEMP : PANEL_PORT;
+            view_sample(&view);
+            next_sample = g_get_monotonic_time() + 200000;
+            if (port && view.port_scan != NULL && view.port_scan->thread != NULL) {
+                g_thread_join(view.port_scan->thread);
+                view.port_scan->thread = NULL;
+                finish_port_scan(&view, FALSE);
+            }
+            wait_until(next_sample);
+            if (!mon_interrupted) view_sample(&view);
+            puts(net ? MON_TEXT_NET_TITLE : disk ? MON_TEXT_DISK_TITLE : temp ? MON_TEXT_TEMP_TITLE : MON_TEXT_PORT_TITLE);
+            for (guint index = 0; view.extra_lines != NULL && index < view.extra_lines->len; index++)
+                puts(g_ptr_array_index(view.extra_lines, index));
+            view_free(&view);
+        } else {
+            print_snapshot(theme, summary, cpu, memory, gpu, top, (guint)limit);
+            if (!mon_interrupted && (cpu || memory)) print_plain_details(theme, summary, cpu, memory);
+        }
         fflush(stdout);
     } else {
         gint64 next_update;
         gint64 escape_deadline = 0;
         GString *sequence = g_string_new(NULL);
         gboolean redraw = TRUE;
-        view.panel = top ? PANEL_PROCESSES : !summary && cpu ? PANEL_CPU :
+        view.panel = net ? PANEL_NET : disk ? PANEL_DISK : temp ? PANEL_TEMP : port ? PANEL_PORT : top ? PANEL_PROCESSES : !summary && cpu ? PANEL_CPU :
                      !summary && memory ? PANEL_MEMORY : !summary && gpu ? PANEL_GPU : PANEL_ALL;
         view.interval = 1.0;
         view.limit = top ? (guint)limit : G_MAXUINT;
