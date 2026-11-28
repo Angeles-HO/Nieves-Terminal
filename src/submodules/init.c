@@ -31,6 +31,21 @@ void app_apply_terminal_theme(VteTerminal *terminal, const Theme *theme)
 	GdkRGBA foreground;
 	GdkRGBA background;
 	PangoFontDescription *font;
+	GtkCssProvider *provider;
+	GdkDisplay *display = gtk_widget_get_display(GTK_WIDGET(terminal));
+
+	provider = g_object_get_data(G_OBJECT(display), "nieves-transparent-css");
+	if (provider == NULL) {
+		provider = gtk_css_provider_new();
+#if GTK_CHECK_VERSION(4, 12, 0)
+		gtk_css_provider_load_from_string(provider, "vte-terminal.nieves-terminal-vte { background-color: transparent; }");
+#else
+		gtk_css_provider_load_from_data(provider, "vte-terminal.nieves-terminal-vte { background-color: transparent; }", -1);
+#endif
+		gtk_style_context_add_provider_for_display(display, GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+		g_object_set_data_full(G_OBJECT(display), "nieves-transparent-css", provider, g_object_unref);
+	}
+	gtk_widget_add_css_class(GTK_WIDGET(terminal), "nieves-terminal-vte");
 
 	if (!gdk_rgba_parse(&foreground, theme->terminal_foreground)) {
 		g_printerr("Nieves: color de texto GTK inválido '%s'; se usará #e8e8e8.\n", theme->terminal_foreground);
@@ -40,6 +55,9 @@ void app_apply_terminal_theme(VteTerminal *terminal, const Theme *theme)
 		g_printerr("Nieves: color de fondo GTK inválido '%s'; se usará #101010.\n", theme->terminal_background);
 		gdk_rgba_parse(&background, "#101010");
 	}
+	gtk_widget_set_opacity(GTK_WIDGET(terminal), 1.0);
+	background.alpha = (theme->tab_opacity >= 0 ? theme->tab_opacity :
+		(g_object_get_data(G_OBJECT(terminal), "nieves-wallpaper-active") != NULL ? 0 : 100)) / 100.0;
 	vte_terminal_set_colors(terminal, &foreground, &background, NULL, 0);
 	font = pango_font_description_new();
 	pango_font_description_set_family(font, theme->font_family);
@@ -53,19 +71,18 @@ void app_apply_terminal_theme(VteTerminal *terminal, const Theme *theme)
 void app_apply_window_opacity(GtkWindow *window, const Theme *theme)
 {
 	GdkDisplay *display = gtk_widget_get_display(GTK_WIDGET(window));
+	GtkWidget *background = g_object_get_data(G_OBJECT(window), "nieves-window-wallpaper");
+	gtk_widget_set_opacity(GTK_WIDGET(window), 1.0);
+	if (background != NULL) gtk_widget_set_opacity(background, theme->window_opacity / 100.0);
 
 #if defined(GDK_WINDOWING_X11)
 	if (GDK_IS_X11_DISPLAY(display)) {
 		GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
 
-		gtk_widget_set_opacity(GTK_WIDGET(window), 1.0);
 		if (surface != NULL) {
 			Display *xdisplay = gdk_x11_display_get_xdisplay(display);
 			Atom opacity = XInternAtom(xdisplay, "_NET_WM_WINDOW_OPACITY", False);
-			unsigned long value = (unsigned long)((double)theme->window_opacity * 4294967295.0 / 100.0 + 0.5);
-
-			XChangeProperty(xdisplay, gdk_x11_surface_get_xid(surface), opacity, XA_CARDINAL,
-							32, PropModeReplace, (unsigned char *)&value, 1);
+			XDeleteProperty(xdisplay, gdk_x11_surface_get_xid(surface), opacity);
 			XFlush(xdisplay);
 		}
 		return;
@@ -73,7 +90,6 @@ void app_apply_window_opacity(GtkWindow *window, const Theme *theme)
 #else
 	(void)display;
 #endif
-	gtk_widget_set_opacity(GTK_WIDGET(window), (double)theme->window_opacity / 100.0);
 }
 
 void app_initialize_terminal(GtkWindow *window, VteTerminal *terminal, Theme *theme)

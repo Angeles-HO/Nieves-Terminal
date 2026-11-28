@@ -9,7 +9,10 @@ static const InternalCommand commands[] = {
     {"mon", "Mostrar métricas del sistema", mon_run},
     {"killport", "Finalizar el dueño de un puerto con confirmación", killport_run},
     {"fnote", "Administrar notas del proyecto", fnote_run},
-    {"req", "Solicitudes HTTP y archivos REST", req_run}
+    {"req", "Solicitudes HTTP y archivos REST", req_run},
+    {"ts", "Convertir timestamps en milisegundos", ts_run},
+    {"todo", "Buscar tareas del proyecto", todo_run},
+    {"wallpaper", "Cambiar el fondo de la pestaña", wallpaper_run}
 };
 static const char *shell_commands[] = {"cd", "exit", "help", "profile", "reload", "nt"};
 

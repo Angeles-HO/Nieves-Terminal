@@ -183,11 +183,11 @@ static int run_external_command(const char *command, const Theme *theme, pid_t *
     return 1;
 }
 
-static void notify_profile_changed(const char *name)
+static void notify_profile_changed(const char *name, int refresh_only)
 {
     const char *socket_path = getenv("NIEVES_IMAGE_SOCKET");
     struct sockaddr_un address = {0};
-    char request[80];
+    char request[96];
     int descriptor;
 
     if (socket_path == NULL || socket_path[0] == '\0') return;
@@ -198,12 +198,97 @@ static void notify_profile_changed(const char *name)
     descriptor = socket(AF_UNIX, SOCK_DGRAM, 0);
     address.sun_family = AF_UNIX;
     snprintf(address.sun_path, sizeof(address.sun_path), "%s", socket_path);
-    snprintf(request, sizeof(request), "PROFILE_%s", name);
+    snprintf(request, sizeof(request), refresh_only ? "PROFILE_REFRESH %s" : "PROFILE_%s", name);
     if (descriptor < 0 || sendto(descriptor, request, strlen(request) + 1, MSG_DONTWAIT,
                                  (struct sockaddr *)&address, sizeof(address)) < 0) {
         fprintf(stderr, "Nieves: no se pudo actualizar la ventana; el perfil se guardó para la próxima.\n");
     }
     if (descriptor >= 0) close(descriptor);
+}
+
+static int create_profile(const char *name, Theme *theme)
+{
+    const char *socket_path = getenv("NIEVES_IMAGE_SOCKET");
+    int saved = 0;
+    if (socket_path != NULL && *socket_path != '\0') {
+        struct sockaddr_un destination = {0}, local = {0};
+        struct pollfd input = {0};
+        char *request = g_strconcat("PROFILE_CREATE ", name, NULL);
+        int descriptor = -1;
+        if (strlen(socket_path) < sizeof(destination.sun_path) && strlen(request) < 4096) {
+            descriptor = socket(AF_UNIX, SOCK_DGRAM, 0);
+            local.sun_family = AF_UNIX;
+            destination.sun_family = AF_UNIX;
+            snprintf(destination.sun_path, sizeof(destination.sun_path), "%s", socket_path);
+            if (descriptor >= 0 && bind(descriptor, (struct sockaddr *)&local, offsetof(struct sockaddr_un, sun_path)) == 0 &&
+                connect(descriptor, (struct sockaddr *)&destination, sizeof(destination)) == 0 &&
+                send(descriptor, request, strlen(request), MSG_DONTWAIT) == (ssize_t)strlen(request)) {
+                input.fd = descriptor;
+                input.events = POLLIN;
+                if (poll(&input, 1, 2000) <= 0 || recv(descriptor, &saved, sizeof(saved), 0) != sizeof(saved)) saved = 0;
+            }
+        }
+        if (descriptor >= 0) close(descriptor);
+        g_free(request);
+        if (saved == 1 && theme_activate_profile(name)) {
+            theme_load(theme, "theme.conf");
+            return 0;
+        }
+        fprintf(stderr, saved == 2 ? "profile: perfil creado, pero no se pudo seleccionar\n" :
+                                   "profile: no se pudo crear el perfil en la ventana\n");
+        return 1;
+    }
+    if (!theme_save_profile(theme, name)) return 1;
+    if (!theme_select_profile(name)) {
+        fprintf(stderr, "profile: perfil creado, pero no se pudo seleccionar\n");
+        return 1;
+    }
+    theme_load(theme, "theme.conf");
+    return 0;
+}
+
+static int edit_profile(const char *name, Theme *theme, int *term_signal)
+{
+    const char *editor = getenv("VISUAL");
+    char *path = theme_profile_edit_path(name), **arguments = NULL;
+    char *quoted;
+    GString *command;
+    GError *error = NULL;
+    pid_t hidden_child = 0;
+    int count = 0, result;
+    if (path == NULL) return 1;
+    if (editor == NULL || *editor == '\0') editor = getenv("EDITOR");
+    if (editor == NULL || *editor == '\0') editor = "vi";
+    if (!g_shell_parse_argv(editor, &count, &arguments, &error) || count == 0) {
+        fprintf(stderr, "profile: editor inválido: %s\n", error != NULL ? error->message : editor);
+        g_clear_error(&error);
+        free(path);
+        return 1;
+    }
+    command = g_string_new(NULL);
+    for (int index = 0; index < count; index++) {
+        quoted = g_shell_quote(arguments[index]);
+        if (index != 0) g_string_append_c(command, ' ');
+        g_string_append(command, quoted);
+        g_free(quoted);
+    }
+    quoted = g_shell_quote(path);
+    g_string_append_c(command, ' ');
+    g_string_append(command, quoted);
+    result = run_external_command(command->str, theme, &hidden_child, term_signal);
+    if (hidden_child != 0) notify_image_visibility(getenv("NIEVES_IMAGE_SOCKET"), hidden_child, 1);
+    if (result == 0) {
+        if (g_strcmp0(getenv("NIEVES_PROFILE"), name) == 0) {
+            if (theme_activate_profile(name)) theme_load(theme, "theme.conf");
+            else result = 1;
+        }
+        if (result == 0) notify_profile_changed(name, 1);
+    }
+    g_free(quoted);
+    g_string_free(command, TRUE);
+    g_strfreev(arguments);
+    free(path);
+    return result;
 }
 
 static int reload_terminal(void)
@@ -378,20 +463,31 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_
     }
     if (strcmp(arguments[0], "profile") == 0) {
         *exit_status = 0;
-        if (argument_count == 2 && strcmp(arguments[1], "-l") == 0) {
+        if (argument_count == 2 && (strcmp(arguments[1], "-h") == 0 || strcmp(arguments[1], "--help") == 0)) {
+            puts("Uso: profile -l | profile -c NOMBRE | profile -e NOMBRE | profile [-p] NOMBRE\n"
+                 "  -l          Listar perfiles\n"
+                 "  -c NOMBRE   Crear y seleccionar un perfil con la configuración actual\n"
+                 "  -e NOMBRE   Editar un perfil guardado con VISUAL o EDITOR\n"
+                 "  -p NOMBRE   Seleccionar un perfil existente");
+        } else if (argument_count == 2 && strcmp(arguments[1], "-l") == 0) {
             puts("default");
             if (theme_config_profile_available()) puts("config");
             if (!theme_list_profiles()) *exit_status = 1;
+        } else if (argument_count == 3 && strcmp(arguments[1], "-c") == 0) {
+            *exit_status = create_profile(arguments[2], theme);
+            if (*exit_status == 0) printf("Perfil creado y seleccionado: %s\n", arguments[2]);
+        } else if (argument_count == 3 && strcmp(arguments[1], "-e") == 0) {
+            *exit_status = edit_profile(arguments[2], theme, term_signal);
         } else if ((argument_count == 2 && strcmp(arguments[1], "-p") != 0) ||
                    (argument_count == 3 && strcmp(arguments[1], "-p") == 0)) {
             const char *name = arguments[argument_count - 1];
             if (theme_select_profile(name)) {
                 theme_load(theme, "theme.conf");
-                notify_profile_changed(name);
+                notify_profile_changed(name, 0);
                 printf("Perfil seleccionado: %s\n", name);
             } else *exit_status = 1;
         } else {
-            fprintf(stderr, "Uso: profile -l | profile [-p] NOMBRE\n");
+            fprintf(stderr, "Uso: profile -l | profile -c NOMBRE | profile -e NOMBRE | profile [-p] NOMBRE\n");
             *exit_status = 2;
         }
         fflush(stdout);

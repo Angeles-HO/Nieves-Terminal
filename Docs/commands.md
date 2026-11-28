@@ -2,6 +2,23 @@
 
 Esta guía recoge los comandos propios de la shell de Nieves Terminal. Los demás comandos, como `ls` o `git`, se ejecutan mediante `/bin/sh` o, si está configurado, Bash con `~/.bashrc_nt`; sus opciones dependen de cada programa.
 
+## Propuestas para implementar
+
+### Monitoreo
+
+- [`mon port`](#mon) - puertos, proceso dueño y tráfico TCP aproximado por puerto; contadores UDP no disponibles [x]
+- [`mon net`](#mon) - interfaces, ancho de banda, conexiones TCP establecidas y errores [x]
+- [`mon disk`](#mon) - I/O por disco, uso, inodos y latencia [x]
+- [`mon temp`](#mon) - sensores, temperatura, batería y ventiladores [x]
+
+### Seguridad y protección
+
+- [`killport`](#killport) - envía SIGTERM al dueño identificable de un puerto, con confirmación [x]
+
+### Comandos existentes
+
+- [`alias -e`](#alias) - edita el comando de un alias en `$EDITOR` [x]
+
 ## Comandos básicos
 
 | Comando                  | Descripción                                            |
@@ -40,6 +57,26 @@ Los alias de Nieves son independientes de los de Bash y se guardan en la configu
 
 `alias -e NOMBRE` abre el comando actual en `$EDITOR` (o `vi` si no está definido). Guarda una sola línea no vacía; la descripción se conserva. Si el editor falla o el comando cambia mientras se edita, la edición no se guarda.
 
+## todo
+
+`todo` escanea el directorio actual y muestra progresivamente las palabras clave `TODO:`, `FIX:`, `ERROR:` y `BUG:`, con tipo, archivo, línea y texto. Los dos puntos y al menos un espacio literal después son obligatorios; por ahora se buscan las palabras clave sin interpretar comentarios de cada lenguaje. `todo -l` consulta la última instantánea sin escanear; `todo -d N` elimina una entrada guardada, sin modificar el archivo original. Un nuevo escaneo puede volver a encontrarla.
+
+En una terminal interactiva, cuando hay más de 20 resultados, el menú permite navegar con `<`, `>`, un número de página o `q`. Se omiten enlaces simbólicos, archivos binarios o mayores de 1 MiB y directorios habituales de dependencias y compilación. El escaneo se limita a 10.000 resultados y 64 niveles de profundidad; los errores de lectura se muestran como advertencias.
+
+Las instantáneas son independientes por directorio y se guardan en `$XDG_STATE_HOME/nieves-terminal/todo`, o en `~/.local/state/nieves-terminal/todo`.
+
+## ts
+
+`ts [MILISEGUNDOS]` muestra un timestamp Unix en milisegundos, su fecha local y una distancia aproximada respecto al presente. Sin argumento usa la hora actual. Acepta valores negativos, por ejemplo `ts -1`.
+
+## wallpaper
+
+`wallpaper RUTA` aplica una imagen compartida por toda la ventana y copia el archivo a `$XDG_CONFIG_HOME/nieves-terminal/wallpapers/` (o `~/.config/nieves-terminal/wallpapers/`). Con un perfil seleccionado se guarda en él; sin perfil permanece durante la sesión y se muestra un aviso. Las pestañas, notas y respuestas pueden mostrar la imagen según sus opacidades.
+
+`wallpaper` muestra la configuración; `wallpaper -m fill|fit|center|tile` cambia el ajuste (también `-fill`, `-fit`, `-center` y `-tile`), `wallpaper -d N` establece el oscurecimiento y `wallpaper -o N` la opacidad de la imagen, ambos entre 0 y 100. `wallpaper -a focus|always|never` cambia la política de animación y `wallpaper -b true|false` activa o desactiva su pausa con batería. `wallpaper -rm` (también `--clear` o `-c`) quita el fondo sin borrar la copia. Estas opciones también se guardan en el perfil activo. Preferencias permite seleccionar la imagen y ajustar y previsualizar estos valores.
+
+Requiere una ventana de Nieves y una imagen legible de hasta 32 MiB y 64 millones de píxeles. Los GIF animados se reproducen hasta a 30 fps con una instancia por ventana; el perfil permite elegir `wallpaper_animate=focus|always|never` y `wallpaper_pause_on_battery=true|false`. El soporte de otros formatos animados depende del decodificador GdkPixbuf instalado. Los vídeos aún no están implementados. La opacidad de las pestañas y el oscurecimiento afectan a sus fondos, no al texto.
+
 ## killport
 
 `killport PUERTO` busca sockets TCP en escucha y sockets UDP locales para el número de puerto indicado. Si identifica un único proceso dueño, muestra su PID y nombre y pide confirmación; `s` o `y` envía `SIGTERM`, y cualquier otra respuesta cancela. Requiere una terminal interactiva y no usa `SIGKILL`.
@@ -53,12 +90,14 @@ Gestiona la selección de perfiles visuales desde la shell:
 | Comando             | Descripción                                                                          |
 | ------------------- | ------------------------------------------------------------------------------------ |
 | `profile -l`        | Lista `default`, los perfiles guardados y `config` cuando está disponible.           |
+| `profile -c NOMBRE` | Crea y selecciona un perfil con la configuración actual, sin sobrescribir otro.     |
+| `profile -e NOMBRE` | Edita un perfil guardado con `$VISUAL`, `$EDITOR` o `vi`.                           |
 | `profile NOMBRE`    | Aplica el perfil a la ventana y shell actuales y lo recuerda para próximas ventanas. |
 | `profile -p NOMBRE` | Forma compatible de `profile NOMBRE`.                                                |
 
-`NOMBRE` puede ser un perfil guardado, `default` o `config` si existe la configuración de usuario. Para guardar o eliminar perfiles, consulta las opciones de inicio más abajo.
+`NOMBRE` puede ser un perfil guardado, `default` o `config` si existe la configuración de usuario. `-c` conserva también el fondo temporal y sus ajustes; `-e` requiere un perfil guardado y recarga los cambios si está seleccionado. `default` y `config` no se pueden editar con `-e`. Para eliminar perfiles, consulta las opciones de inicio más abajo.
 
-Para perfiles llamados `-l` o `-p`, usa `profile -p NOMBRE`, ya que esos argumentos tienen significado especial.
+Para perfiles llamados `-l`, `-p`, `-c` o `-e`, usa `profile -p NOMBRE`, ya que esos argumentos tienen significado especial.
 
 ## icat
 
@@ -129,77 +168,26 @@ Dentro de Nieves Terminal, la nota se abre en el editor gráfico. Fuera de la ve
 
 ## req
 
-Envía peticiones HTTP o trabaja con archivos de peticiones REST.
+Envía peticiones HTTP y trabaja con archivos REST.
 
 ```text
 req [-s] MÉTODO URL [-H CABECERA] [-d CUERPO]
 req -r ARCHIVO [--list | --all | --request NOMBRE]
 req -e [ARCHIVO]
 req -l [-n N | ID [-s] | --clear]
-req --history [-n N | ID [-s] | --clear]
 req -h | --help
 ```
 
-| Comando                                    | Descripción                                                                                         |
-| ------------------------------------------ | --------------------------------------------------------------------------------------------------- |
-| `req [-s] MÉTODO URL`                      | Envía una petición HTTP directamente; `-s` se acepta, pero no cambia la salida.                     |
-| `-H CABECERA`                              | Añade una cabecera a una petición directa; puede repetirse.                                         |
-| `-d CUERPO`                                | Añade un cuerpo a una petición directa.                                                             |
-| `req -r ARCHIVO` o `req -r ARCHIVO --list` | Lista las peticiones del archivo sin enviarlas.                                                     |
-| `req -r ARCHIVO --all`                     | Ejecuta todas las peticiones en orden; se detiene ante un error o un estado HTTP de 400 o superior. |
-| `req -r ARCHIVO --request NOMBRE`          | Ejecuta únicamente la petición nombrada, sin ejecutar sus dependencias.                             |
-| `req -e [ARCHIVO]`                         | Abre el editor REST; sin archivo, abre una petición nueva.                                          |
-| `req -l [-n N]` o `req --history [-n N]`   | Lista el historial persistente; muestra 20 entradas por defecto, hasta un máximo de 200.            |
-| `req -l ID`                                | Muestra una petición guardada y sus metadatos.                                                      |
-| `req -l ID -s`                             | Pide confirmación y reenvía la petición si no contiene valores ocultados.                           |
-| `req -l --clear`                           | Pide confirmación y borra el historial persistente.                                                 |
-| `req -h` o `req --help`                    | Muestra la ayuda.                                                                                   |
-
-`--history` admite las mismas opciones que `-l`. `N` debe estar entre 1 y 200; `ID` puede ser un prefijo inequívoco de al menos ocho caracteres. En una petición directa, `-s` solo se admite antes del método; no suprime los metadatos de respuesta. En `req -l ID -s`, en cambio, solicita el reenvío de la entrada.
-
-Por ejemplo, usa comillas para cabeceras y cuerpos con espacios:
+`-H` añade cabeceras y `-d` un cuerpo. `-r` lista las peticiones de un archivo; `--all` las ejecuta en orden y `--request` ejecuta solo la nombrada, sin sus dependencias. `-e` abre el editor REST. `-l` o `--history` consulta el historial; `ID -s` reenvía una entrada y `--clear` lo borra, ambos con confirmación. En peticiones directas, `-s` no cambia la salida.
 
 ```sh
 req GET https://api.example.com/users
 req POST https://api.example.com/users -H 'Content-Type: application/json' -d '{"name":"Ana"}'
-req -r api.rest --list
 req -r api.rest --all
-req -r api.rest --request perfil
 req -e api.rest
 ```
 
-En un archivo `.rest`, separa las peticiones con `###`. Las variables se definen con `@nombre = valor` y se usan como `{{nombre}}`. Una petición nombrada con `# @name nombre` puede proporcionar campos de texto de su respuesta JSON a una petición posterior:
-
-```http
-@base = https://api.example.com
-
-# @name login
-POST {{base}}/login
-Content-Type: application/json
-
-{"user":"demo","password":"{{$dotenv PASSWORD}}"}
-
-###
-# @name perfil
-GET {{base}}/profile
-Authorization: Bearer {{login.response.body.token}}
-```
-
-`{{$dotenv NOMBRE}}` lee el archivo `.env` del directorio del archivo REST; `{{$processEnv NOMBRE}}` lee el entorno del proceso. Una dependencia no resuelta produce un error: usa `--all` para ejecutarlas en orden o ejecútalas primero en el editor. Las respuestas nombradas permanecen en memoria durante una ejecución de la CLI o la vida de la pestaña del editor; el historial persistente guarda peticiones sin resolver y metadatos, no cuerpos de respuesta.
-
-En la ventana de Nieves, `req -e` abre el editor gráfico: `Ctrl+Enter`, el margen o el enlace sobre cada petición la envían; `Ctrl+Shift+Enter` ejecuta todas y `Esc` cancela el envío. El editor pide confirmación antes de ejecutar todas si alguna usa un método distinto de GET o HEAD. Fuera de la ventana se usa `$EDITOR` o `nano`; sin archivo, se crea uno temporal y se muestra su ruta.
-
-La respuesta se limita a 2 MB. La CLI muestra el cuerpo de texto sin ocultar secretos, y `--list` muestra las URL del archivo. El panel gráfico intenta ocultar valores conocidos de `.env` y `$processEnv`, pero no detecta todas sus transformaciones ni los secretos escritos directamente: revisa las salidas antes de compartirlas.
-
-El panel ofrece un historial de respuestas de la sesión y permite guardar el cuerpo recibido, también si es binario. El archivo guardado contiene los bytes originales, sin ocultar secretos. La shell guarda además los comandos literales en su propio historial: evita escribir credenciales directamente en la línea de comandos.
-
-El historial de peticiones está activado por defecto y se puede desactivar con `req_history=false` en el perfil o en Preferencias. Se guarda con permisos `0600` en `$XDG_STATE_HOME/nieves-terminal/req-history`, o en `~/.local/state/nieves-terminal/req-history`. Agrupa peticiones idénticas y conserva hasta 200. El panel permite insertar entradas del archivo actual sin enviarlas. Al reenviar una entrada de archivo se vuelven a leer sus variables actuales; las dependencias de respuestas anteriores no se ejecutan automáticamente.
-
-En peticiones directas se ocultan cabeceras y campos de nombre sensible; los cuerpos de formato desconocido se ocultan por completo. Una entrada con valores ocultos no se puede reenviar. El filtrado no identifica todos los secretos posibles, y las peticiones de archivos y del editor se guardan tal como están escritas, sin resolver variables: no incluyas credenciales literales en ellas. Los identificadores son hashes de la petición original, incluidos los valores ocultados.
-
-El cuerpo de la CLI va a la salida estándar y el estado a la salida de errores, por lo que `req GET URL | jq .` puede procesar JSON. El color solo se emite en una terminal y se desactiva cuando está definida `NO_COLOR`, incluso si está vacía. Sin color también se eliminan del cuerpo las secuencias de escape recibidas del servidor.
-
-Los colores del editor y del panel pueden configurarse en la pestaña **REST** de Preferencias o mediante las claves `req_*_color` de `theme.conf` y los perfiles. Una clave vacía usa el valor predeterminado del tema.
+La respuesta se limita a 2 MB. La CLI y los archivos de respuesta guardados pueden revelar secretos; el filtrado del panel y del historial no es completo. Evita credenciales literales y revisa las salidas antes de compartirlas. Consulta la [referencia de req](req-reference.md) para el formato REST, historial, editor y detalles de seguridad.
 
 ## Opciones de inicio
 

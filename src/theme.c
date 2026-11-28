@@ -252,7 +252,7 @@ static FILE *open_theme(const char *local_path, char **user_path, const char **s
 
 void theme_load(Theme *theme, const char *path)
 {
-    char line[512];
+    char line[THEME_WALLPAPER_PATH_LENGTH + 32];
     char *user_path;
     const char *selected_path;
     size_t line_number = 0;
@@ -304,6 +304,15 @@ void theme_load(Theme *theme, const char *path)
     theme->window_width = 1000;
     theme->window_height = 650;
     theme->window_opacity = 100;
+    theme->tab_opacity = -1;
+    theme->tabbar_opacity = 60;
+    theme->editor_opacity = 70;
+    theme->wallpaper_path[0] = '\0';
+    snprintf(theme->wallpaper_mode, sizeof(theme->wallpaper_mode), "%s", "fill");
+    theme->wallpaper_dim = 30;
+    theme->wallpaper_opacity = 100;
+    snprintf(theme->wallpaper_animate, sizeof(theme->wallpaper_animate), "%s", "focus");
+    theme->wallpaper_pause_on_battery = 1;
 
     file = open_theme(path, &user_path, &selected_path);
     if (file == NULL) {
@@ -376,7 +385,7 @@ void theme_load(Theme *theme, const char *path)
 
             valid = set_integer(&ignored, value, 5, 96);
             expected = "un entero entre 5 y 96";
-        } else if (strcmp(key, "git_show_dirty") == 0 || strcmp(key, "git_show_ahead_behind") == 0 || strcmp(key, "status_show") == 0 || strcmp(key, "req_history") == 0) {
+        } else if (strcmp(key, "git_show_dirty") == 0 || strcmp(key, "git_show_ahead_behind") == 0 || strcmp(key, "status_show") == 0 || strcmp(key, "req_history") == 0 || strcmp(key, "wallpaper_pause_on_battery") == 0) {
             valid = strcmp(value, "true") == 0 || strcmp(value, "false") == 0;
             expected = "true o false";
         } else if (strcmp(key, "status_min_duration") == 0) {
@@ -384,11 +393,21 @@ void theme_load(Theme *theme, const char *path)
 
             valid = set_duration(&ignored, value);
             expected = "un número entre 0 y 1000000000";
-        } else if (strcmp(key, "window_opacity") == 0) {
+        } else if (strcmp(key, "window_opacity") == 0 || strcmp(key, "wallpaper_dim") == 0 || strcmp(key, "wallpaper_opacity") == 0 ||
+               strcmp(key, "tab_opacity") == 0 || strcmp(key, "tabbar_opacity") == 0 || strcmp(key, "editor_opacity") == 0) {
             int ignored;
 
             valid = set_integer(&ignored, value, 0, 100);
             expected = "un entero entre 0 y 100";
+        } else if (strcmp(key, "wallpaper_path") == 0) {
+            valid = strlen(value) < sizeof(theme->wallpaper_path) && g_utf8_validate(value, -1, NULL);
+            expected = "una ruta UTF-8 de menos de 4096 bytes";
+        } else if (strcmp(key, "wallpaper_mode") == 0) {
+            valid = strcmp(value, "fill") == 0 || strcmp(value, "fit") == 0 || strcmp(value, "center") == 0 || strcmp(value, "tile") == 0;
+            expected = "fill, fit, center o tile";
+        } else if (strcmp(key, "wallpaper_animate") == 0) {
+            valid = strcmp(value, "focus") == 0 || strcmp(value, "always") == 0 || strcmp(value, "never") == 0;
+            expected = "focus, always o never";
         } else if (strcmp(key, "window_width") == 0 || strcmp(key, "window_height") == 0) {
             int ignored;
 
@@ -508,6 +527,24 @@ void theme_load(Theme *theme, const char *path)
             set_integer(&theme->window_height, value, 240, 16384);
         } else if (strcmp(key, "window_opacity") == 0) {
             set_integer(&theme->window_opacity, value, 0, 100);
+        } else if (strcmp(key, "tab_opacity") == 0) {
+            set_integer(&theme->tab_opacity, value, 0, 100);
+        } else if (strcmp(key, "tabbar_opacity") == 0) {
+            set_integer(&theme->tabbar_opacity, value, 0, 100);
+        } else if (strcmp(key, "editor_opacity") == 0) {
+            set_integer(&theme->editor_opacity, value, 0, 100);
+        } else if (strcmp(key, "wallpaper_path") == 0) {
+            g_strlcpy(theme->wallpaper_path, value, sizeof(theme->wallpaper_path));
+        } else if (strcmp(key, "wallpaper_mode") == 0) {
+            g_strlcpy(theme->wallpaper_mode, value, sizeof(theme->wallpaper_mode));
+        } else if (strcmp(key, "wallpaper_dim") == 0) {
+            set_integer(&theme->wallpaper_dim, value, 0, 100);
+        } else if (strcmp(key, "wallpaper_opacity") == 0) {
+            set_integer(&theme->wallpaper_opacity, value, 0, 100);
+        } else if (strcmp(key, "wallpaper_animate") == 0) {
+            g_strlcpy(theme->wallpaper_animate, value, sizeof(theme->wallpaper_animate));
+        } else if (strcmp(key, "wallpaper_pause_on_battery") == 0) {
+            theme->wallpaper_pause_on_battery = strcmp(value, "true") == 0;
         } else {
             fprintf(stderr, "Nieves: %s:%zu: opción desconocida: %s.\n", selected_path, line_number, key);
         }
@@ -601,6 +638,11 @@ static int write_profile(const Theme *theme, const char *name, int replace)
         for (int index = 0; index < REQ_COLOR_COUNT; index++)
             fprintf(file, "%s=%s\n", req_color_keys[index], theme->req_colors[index]);
         fprintf(file, "req_history=%s\n", theme->req_history ? "true" : "false");
+        if (theme->tab_opacity >= 0) fprintf(file, "tab_opacity=%d\n", theme->tab_opacity);
+        fprintf(file, "tabbar_opacity=%d\neditor_opacity=%d\n", theme->tabbar_opacity, theme->editor_opacity);
+        fprintf(file, "wallpaper_path=%s\nwallpaper_mode=%s\nwallpaper_dim=%d\nwallpaper_opacity=%d\nwallpaper_animate=%s\nwallpaper_pause_on_battery=%s\n",
+            theme->wallpaper_path, theme->wallpaper_mode, theme->wallpaper_dim, theme->wallpaper_opacity,
+            theme->wallpaper_animate, theme->wallpaper_pause_on_battery ? "true" : "false");
         if (theme->arroba_section_color[0] != '\0') {
             fprintf(file, "arroba_section_color=%s\n", theme->arroba_section_color);
         }
@@ -643,6 +685,25 @@ int theme_save_profile(const Theme *theme, const char *name)
 int theme_update_profile(const Theme *theme, const char *name)
 {
     return write_profile(theme, name, 1);
+}
+
+char *theme_profile_edit_path(const char *name)
+{
+    char suffix[80];
+    char *path;
+    struct stat status;
+    if (!valid_profile_name(name) || strcmp(name, "default") == 0 || strcmp(name, "config") == 0) {
+        fprintf(stderr, "profile: nombre de perfil editable inválido: %s\n", name);
+        return NULL;
+    }
+    snprintf(suffix, sizeof(suffix), "profiles/%s.conf", name);
+    path = user_config_path(suffix);
+    if (path == NULL || lstat(path, &status) != 0 || !S_ISREG(status.st_mode)) {
+        fprintf(stderr, "profile: el perfil no existe o no es un archivo regular: %s (crea uno con profile -c)\n", name);
+        free(path);
+        return NULL;
+    }
+    return path;
 }
 
 static int selected_profile_available(void)

@@ -38,6 +38,548 @@ static guint count_descriptors(void)
     return count;
 }
 
+static int send_wallpaper_test(ImageSession *current, int sender, const char *request)
+{
+    int acknowledged = -1;
+    if (send(sender, request, strlen(request), 0) != (ssize_t)strlen(request) ||
+        !receive_image(current->socket_fd, G_IO_IN, current) ||
+        recv(sender, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT) != (ssize_t)sizeof(acknowledged)) return -1;
+    return acknowledged;
+}
+
+static gboolean wallpaper_pixels_visible(ImageSession *current)
+{
+    GtkWidget *window = gtk_window_new(), *overlay = gtk_overlay_new();
+    GtkWidget *notebook = gtk_notebook_new();
+    PreferencesState *state = g_object_get_data(G_OBJECT(current->terminal), "preferences-state");
+    GMainLoop *loop = g_main_loop_new(NULL, FALSE);
+    GdkPaintable *paintable;
+    GtkSnapshot *snapshot;
+    GskRenderNode *node;
+    GdkTexture *texture = NULL;
+    gboolean visible = FALSE;
+    gboolean opaque_text = FALSE;
+    gtk_window_set_default_size(GTK_WINDOW(window), 480, 240);
+    gtk_widget_add_css_class(GTK_WIDGET(current->wallpaper), "nieves-window-background");
+    gtk_picture_set_can_shrink(current->wallpaper, TRUE);
+    gtk_overlay_set_child(GTK_OVERLAY(overlay), GTK_WIDGET(current->wallpaper));
+    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), GTK_WIDGET(current->terminal), NULL);
+    gtk_notebook_set_show_tabs(GTK_NOTEBOOK(notebook), FALSE);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), notebook);
+    gtk_overlay_set_measure_overlay(GTK_OVERLAY(overlay), notebook, TRUE);
+    gtk_window_set_child(GTK_WINDOW(window), overlay);
+    window_apply_background_css(GTK_WINDOW(window), &state->theme);
+    vte_terminal_feed(current->terminal, "\033[?25l\033[38;2;0;255;0mMMMMMMMM", -1);
+    gtk_window_present(GTK_WINDOW(window));
+    g_timeout_add(200, stop_loop, loop);
+    g_main_loop_run(loop);
+    paintable = gtk_widget_paintable_new(overlay);
+    snapshot = gtk_snapshot_new();
+    gdk_paintable_snapshot(paintable, GDK_SNAPSHOT(snapshot), gtk_widget_get_width(overlay), gtk_widget_get_height(overlay));
+    node = gtk_snapshot_free_to_node(snapshot);
+    if (node != NULL) {
+        texture = gsk_renderer_render_texture(gtk_native_get_renderer(GTK_NATIVE(window)), node, NULL);
+        if (texture != NULL) {
+            int width = gdk_texture_get_width(texture), height = gdk_texture_get_height(texture);
+            gsize stride = (gsize)width * 4;
+            guchar *pixels = g_malloc(stride * height);
+            const guchar *pixel;
+            guint red, green, blue;
+            GdkRGBA base;
+            double opacity = state->theme.wallpaper_opacity / 100.0;
+            gdk_texture_download(texture, pixels, stride);
+            pixel = pixels + (height / 2) * stride + (width / 2) * 4;
+#if G_BYTE_ORDER == G_LITTLE_ENDIAN
+            red = pixel[2]; green = pixel[1]; blue = pixel[0];
+#else
+            red = pixel[1]; green = pixel[2]; blue = pixel[3];
+#endif
+            if (!gdk_rgba_parse(&base, state->theme.terminal_background)) gdk_rgba_parse(&base, "#101010");
+            visible = abs((int)red - (int)(255 * (opacity + base.red * (1 - opacity)))) <= 5 &&
+                      abs((int)green - (int)(255 * base.green * (1 - opacity))) <= 5 &&
+                      abs((int)blue - (int)(255 * base.blue * (1 - opacity))) <= 5;
+            for (gsize index = 0; index < (gsize)width * height; index++) {
+                const guchar *sample = pixels + index * 4;
+#if G_BYTE_ORDER == G_LITTLE_ENDIAN
+                if (sample[1] > 245 && sample[2] < 10 && sample[0] < 10) opaque_text = TRUE;
+#else
+                if (sample[2] > 245 && sample[1] < 10 && sample[3] < 10) opaque_text = TRUE;
+#endif
+            }
+            if (!visible) g_printerr("Píxel del fondo: %u,%u,%u (%dx%d)\n", red, green, blue, width, height);
+            g_free(pixels);
+        }
+        gsk_render_node_unref(node);
+    }
+    else g_printerr("No se pudo capturar el fondo: %dx%d\n", gtk_widget_get_width(overlay), gtk_widget_get_height(overlay));
+    g_clear_object(&texture);
+    g_object_unref(paintable);
+    gtk_window_destroy(GTK_WINDOW(window));
+    g_main_loop_unref(loop);
+    return visible && opaque_text;
+}
+
+typedef struct {
+    GMainLoop *loop;
+    gboolean completed;
+    gboolean success;
+    char *output;
+} WallpaperCommandTest;
+
+static void wallpaper_command_finished(GObject *source, GAsyncResult *result, gpointer data)
+{
+    WallpaperCommandTest *test = data;
+    GError *error = NULL;
+    test->success = g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result, &test->output, NULL, &error) &&
+                    g_subprocess_get_successful(G_SUBPROCESS(source));
+    g_clear_error(&error);
+    test->completed = TRUE;
+    g_main_loop_quit(test->loop);
+}
+
+static gboolean shell_command_test(ImageSession *current, const char *prefix, const char *command, const char *expected, gboolean successful)
+{
+    GSubprocessLauncher *launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDIN_PIPE |
+        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+    GSubprocess *process;
+    WallpaperCommandTest test = {0};
+    char *input = g_strdup_printf("%s %s\n", prefix, command);
+    guint timeout;
+    gboolean passed;
+    if (current != NULL) g_subprocess_launcher_setenv(launcher, "NIEVES_IMAGE_SOCKET", current->socket_path, TRUE);
+    else g_subprocess_launcher_unsetenv(launcher, "NIEVES_IMAGE_SOCKET");
+    g_subprocess_launcher_setenv(launcher, "HOME", "/nonexistent-nieves-test-home", TRUE);
+    g_subprocess_launcher_unsetenv(launcher, "NIEVES_PROFILE");
+    process = g_subprocess_launcher_spawn(launcher, NULL, "./build/nieves-shell", NULL);
+    g_object_unref(launcher);
+    if (process == NULL) { g_free(input); return FALSE; }
+    test.loop = g_main_loop_new(NULL, FALSE);
+    g_subprocess_communicate_utf8_async(process, input, NULL, wallpaper_command_finished, &test);
+    timeout = g_timeout_add(5000, stop_loop, test.loop);
+    g_main_loop_run(test.loop);
+    if (!test.completed) {
+        g_subprocess_force_exit(process);
+        g_main_loop_run(test.loop);
+    } else g_source_remove(timeout);
+    g_main_loop_unref(test.loop);
+    g_object_unref(process);
+    g_free(input);
+    passed = test.completed && test.success == successful && (expected == NULL ||
+             (test.output != NULL && strstr(test.output, expected) != NULL));
+    g_free(test.output);
+    return passed;
+}
+
+static gboolean wallpaper_shell_command(ImageSession *current, const char *command, const char *expected, gboolean successful)
+{
+    return shell_command_test(current, "wallpaper", command, expected, successful);
+}
+
+static gboolean wallpaper_window_test(const Theme *theme)
+{
+    GtkWidget *window = gtk_window_new(), *notebook = gtk_notebook_new();
+    GtkWidget *terminal_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0), *note_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    Note note = {0};
+    ImageSession terminal = {0}, editor = {.note = &note};
+    Theme missing = *theme;
+    gboolean passed;
+    g_object_ref_sink(window);
+    terminal.terminal = VTE_TERMINAL(g_object_ref_sink(vte_terminal_new()));
+    terminal.wallpaper = GTK_PICTURE(g_object_ref_sink(gtk_picture_new()));
+    editor.terminal = VTE_TERMINAL(g_object_ref_sink(vte_terminal_new()));
+    editor.wallpaper = GTK_PICTURE(g_object_ref_sink(gtk_picture_new()));
+    g_object_set_data(G_OBJECT(terminal_page), "nieves-session", &terminal);
+    g_object_set_data(G_OBJECT(note_page), "nieves-session", &editor);
+    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), terminal_page, NULL);
+    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), note_page, NULL);
+    gtk_window_set_child(GTK_WINDOW(window), notebook);
+    wallpaper_apply_window(GTK_WINDOW(window), theme);
+    passed = gtk_picture_get_paintable(terminal.wallpaper) != NULL && gtk_picture_get_paintable(editor.wallpaper) == NULL;
+    g_strlcpy(missing.wallpaper_path, "/no-such-nieves-image", sizeof(missing.wallpaper_path));
+    wallpaper_apply_window(GTK_WINDOW(window), &missing);
+    passed = passed && gtk_picture_get_paintable(terminal.wallpaper) == NULL;
+    gtk_window_destroy(GTK_WINDOW(window));
+    g_object_unref(window);
+    g_object_unref(terminal.terminal); g_object_unref(terminal.wallpaper);
+    g_object_unref(editor.terminal); g_object_unref(editor.wallpaper);
+    return passed;
+}
+
+static gboolean wallpaper_render_test(void)
+{
+    static const char *const modes[] = {"fill", "fit", "center", "tile"};
+    GtkWidget *window = gtk_window_new();
+    GdkPixbuf *pixbuf = gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, 4, 4);
+    GdkTexture *source;
+    Theme theme = {0};
+    gboolean passed = TRUE;
+    theme.wallpaper_opacity = 100;
+    g_object_ref_sink(window);
+    gtk_widget_realize(window);
+    gdk_pixbuf_fill(pixbuf, 0xff0000ff);
+    source = gdk_texture_new_for_pixbuf(pixbuf);
+    for (guint index = 0; index < G_N_ELEMENTS(modes) + 3; index++) {
+        GtkSnapshot *snapshot = gtk_snapshot_new();
+        GskRenderNode *node;
+        GdkTexture *rendered;
+        GdkPaintable *background;
+        guchar pixels[16 * 8 * 4];
+        g_strlcpy(theme.wallpaper_mode, index < G_N_ELEMENTS(modes) ? modes[index] : "fill", sizeof(theme.wallpaper_mode));
+        theme.wallpaper_dim = index == G_N_ELEMENTS(modes) ? 100 : 0;
+        theme.wallpaper_opacity = index == G_N_ELEMENTS(modes) + 1 ? 50 : index == G_N_ELEMENTS(modes) + 2 ? 0 : 100;
+        background = wallpaper_paintable_new(GDK_PAINTABLE(source), &theme, NULL, NULL);
+        gdk_paintable_snapshot(background, GDK_SNAPSHOT(snapshot), 16, 8);
+        node = gtk_snapshot_free_to_node(snapshot);
+        rendered = node != NULL ? gsk_renderer_render_texture(gtk_native_get_renderer(GTK_NATIVE(window)), node,
+                        &GRAPHENE_RECT_INIT(0, 0, 16, 8)) : NULL;
+        if (rendered == NULL) passed = FALSE;
+        else {
+            guint edge, center;
+            gdk_texture_download(rendered, pixels, 16 * 4);
+#if G_BYTE_ORDER == G_LITTLE_ENDIAN
+            edge = pixels[2]; center = pixels[(4 * 16 + 8) * 4 + 2];
+#else
+            edge = pixels[1]; center = pixels[(4 * 16 + 8) * 4 + 1];
+#endif
+            if (index == G_N_ELEMENTS(modes) + 1) passed = passed && center >= 120 && center <= 135;
+            else if (index == G_N_ELEMENTS(modes) + 2) passed = passed && center == 0;
+            else if (index == 1 || index == 2) passed = passed && edge == 0 && center > 200;
+            else if (index == G_N_ELEMENTS(modes)) passed = passed && edge == 0 && center == 0;
+            else passed = passed && edge > 200 && center > 200;
+            g_object_unref(rendered);
+        }
+        if (node != NULL) gsk_render_node_unref(node);
+        g_object_unref(background);
+    }
+    g_object_unref(source); g_object_unref(pixbuf);
+    gtk_window_destroy(GTK_WINDOW(window)); g_object_unref(window);
+    return passed;
+}
+
+static gboolean editor_opacity_pixels_test(const Theme *base)
+{
+    gboolean passed = TRUE;
+    for (int kind = 0; kind < 3 && passed; kind++) {
+        Theme theme = *base;
+        Note note = {0};
+        ImageSession session = {.note = &note};
+        GtkWidget *window = gtk_window_new(), *overlay = gtk_overlay_new(), *notebook = gtk_notebook_new();
+        GtkWidget *view = kind == 0 ? gtk_text_view_new() : gtk_source_view_new();
+        GtkWidget *picture = gtk_picture_new();
+        GdkPixbuf *pixbuf = gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, 4, 4);
+        GdkTexture *image, *rendered = NULL;
+        GdkPaintable *widget_paintable;
+        GtkSnapshot *snapshot;
+        GskRenderNode *node;
+        GMainLoop *loop = g_main_loop_new(NULL, FALSE);
+        g_object_ref_sink(window);
+        gdk_pixbuf_fill(pixbuf, 0xff0000ff);
+        image = gdk_texture_new_for_pixbuf(pixbuf);
+        gtk_picture_set_paintable(GTK_PICTURE(picture), GDK_PAINTABLE(image));
+        gtk_picture_set_can_shrink(GTK_PICTURE(picture), TRUE);
+        gtk_overlay_set_child(GTK_OVERLAY(overlay), picture);
+        gtk_window_set_child(GTK_WINDOW(window), overlay);
+        g_object_set_data(G_OBJECT(window), "nieves-window-overlay", overlay);
+        window_set_content(GTK_WINDOW(window), notebook);
+        note.is_rest = kind != 0;
+        note.view = kind == 2 ? gtk_source_view_new() : view;
+        if (kind == 2) g_object_ref_sink(note.view);
+        note.buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(note.view));
+        if (kind == 2) note.response_view = view;
+        g_object_set_data(G_OBJECT(view), "nieves-session", &session);
+        gtk_notebook_append_page(GTK_NOTEBOOK(notebook), view, NULL);
+        gtk_notebook_set_show_tabs(GTK_NOTEBOOK(notebook), FALSE);
+        gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view)), "MMMMMMMM", -1);
+        g_strlcpy(theme.terminal_background, "#000000", sizeof(theme.terminal_background));
+        g_strlcpy(theme.terminal_foreground, "#00ff00", sizeof(theme.terminal_foreground));
+        theme.editor_opacity = 50;
+        theme.font_size = 24;
+        window_apply_background_css(GTK_WINDOW(window), &theme);
+        rest_apply_window_theme(GTK_WINDOW(window), &theme);
+        gtk_window_set_default_size(GTK_WINDOW(window), 480, 240);
+        gtk_window_present(GTK_WINDOW(window));
+        g_timeout_add(200, stop_loop, loop);
+        g_main_loop_run(loop);
+        widget_paintable = gtk_widget_paintable_new(overlay);
+        snapshot = gtk_snapshot_new();
+        gdk_paintable_snapshot(widget_paintable, GDK_SNAPSHOT(snapshot), gtk_widget_get_width(overlay), gtk_widget_get_height(overlay));
+        node = gtk_snapshot_free_to_node(snapshot);
+        if (node != NULL) rendered = gsk_renderer_render_texture(gtk_native_get_renderer(GTK_NATIVE(window)), node, NULL);
+        if (rendered != NULL) {
+            int width = gdk_texture_get_width(rendered), height = gdk_texture_get_height(rendered);
+            gsize stride = (gsize)width * 4;
+            guchar *pixels = g_malloc(stride * height);
+            gboolean green_text = FALSE;
+            guint red;
+            gdk_texture_download(rendered, pixels, stride);
+#if G_BYTE_ORDER == G_LITTLE_ENDIAN
+            red = pixels[(height / 2) * stride + (width / 2) * 4 + 2];
+            for (gsize index = 0; index < (gsize)width * height; index++)
+                if (pixels[index * 4 + 1] > 245 && pixels[index * 4 + 2] < 10 && pixels[index * 4] < 10) green_text = TRUE;
+#else
+            red = pixels[(height / 2) * stride + (width / 2) * 4 + 1];
+            for (gsize index = 0; index < (gsize)width * height; index++)
+                if (pixels[index * 4 + 2] > 245 && pixels[index * 4 + 1] < 10 && pixels[index * 4 + 3] < 10) green_text = TRUE;
+#endif
+            passed = red >= 115 && red <= 140 && green_text;
+            if (!passed) g_printerr("Editor %d: fondo rojo=%u, texto opaco=%d\n", kind, red, green_text);
+            g_free(pixels);
+        } else passed = FALSE;
+        g_clear_object(&rendered);
+        if (node != NULL) gsk_render_node_unref(node);
+        g_object_unref(widget_paintable);
+        gtk_window_destroy(GTK_WINDOW(window));
+        g_object_unref(window);
+        if (note.css != NULL) {
+            gtk_style_context_remove_provider_for_display(note.display, GTK_STYLE_PROVIDER(note.css));
+            g_object_unref(note.css);
+            g_object_unref(note.display);
+        }
+        if (kind == 2) g_object_unref(note.view);
+        g_object_unref(image);
+        g_object_unref(pixbuf);
+        g_main_loop_unref(loop);
+    }
+    return passed;
+}
+
+static void wallpaper_frame_changed(GdkPaintable *paintable, gpointer data)
+{
+    guint *count = data;
+    (void)paintable;
+    (*count)++;
+}
+
+static gboolean wallpaper_battery_test(void)
+{
+    char *root = g_dir_make_tmp("nieves-power-XXXXXX", NULL);
+    char *battery = g_build_filename(root, "BAT0", NULL);
+    char *type = g_build_filename(battery, "type", NULL);
+    char *status = g_build_filename(battery, "status", NULL);
+    gboolean passed = g_mkdir(battery, 0700) == 0 && g_file_set_contents(type, "Battery\n", -1, NULL) &&
+        g_file_set_contents(status, "Charging\n", -1, NULL) && !wallpaper_detect_battery(root) &&
+        g_file_set_contents(status, "Discharging\n", -1, NULL) && wallpaper_detect_battery(root);
+    g_remove(status); g_remove(type); g_rmdir(battery); g_rmdir(root);
+    g_free(status); g_free(type); g_free(battery); g_free(root);
+    return passed;
+}
+
+static gboolean wallpaper_animation_test(const Theme *base)
+{
+    static const guint8 gif[] = {
+        'G','I','F','8','9','a', 1,0,1,0,0x80,0,0, 0,0,0, 255,0,0,
+        0x21,0xff,11,'N','E','T','S','C','A','P','E','2','.','0',3,1,0,0,0,
+        0x21,0xf9,4,0,5,0,0,0, 0x2c,0,0,0,0,1,0,1,0,0, 2,2,0x44,1,0,
+        0x21,0xf9,4,0,5,0,0,0, 0x2c,0,0,0,0,1,0,1,0,0, 2,2,0x4c,1,0, 0x3b
+    };
+    const char *modes[] = {"always", "focus", "never"};
+    ImageSession sessions[3] = {0};
+    guint counts[3] = {0};
+    Theme theme = *base;
+    GMainLoop *loop = g_main_loop_new(NULL, FALSE);
+    char *path = NULL;
+    int descriptor = g_file_open_tmp("nieves-animated-XXXXXX.gif", &path, NULL);
+    gboolean passed = descriptor >= 0;
+    if (descriptor >= 0) close(descriptor);
+    if (passed) passed = g_file_set_contents(path, (const char *)gif, sizeof(gif), NULL);
+    theme.wallpaper_pause_on_battery = FALSE;
+    for (guint index = 0; index < G_N_ELEMENTS(sessions) && passed; index++) {
+        WallpaperPaintable *paintable;
+        sessions[index].terminal = VTE_TERMINAL(g_object_ref_sink(vte_terminal_new()));
+        sessions[index].wallpaper = GTK_PICTURE(g_object_ref_sink(gtk_picture_new()));
+        g_strlcpy(theme.wallpaper_animate, modes[index], sizeof(theme.wallpaper_animate));
+        passed = wallpaper_apply_static(&sessions[index], path, &theme);
+        if (!passed) break;
+        paintable = (WallpaperPaintable *)gtk_picture_get_paintable(sessions[index].wallpaper);
+        passed = paintable->iterator != NULL && (index != 2 || paintable->timer == 0);
+        g_signal_connect(paintable, "invalidate-contents", G_CALLBACK(wallpaper_frame_changed), &counts[index]);
+    }
+    if (passed) {
+        g_timeout_add(260, stop_loop, loop);
+        g_main_loop_run(loop);
+        passed = counts[0] > 0 && counts[0] <= 7 && counts[1] == 0 && counts[2] == 0;
+    }
+    for (guint index = 0; index < G_N_ELEMENTS(sessions); index++) {
+        g_clear_object(&sessions[index].wallpaper);
+        g_clear_object(&sessions[index].terminal);
+    }
+    if (path != NULL) g_remove(path);
+    g_free(path);
+    g_main_loop_unref(loop);
+    return passed;
+}
+
+static int test_wallpaper(void)
+{
+    ImageSession current = {.socket_fd = -1};
+    PreferencesState state = {0};
+    struct sockaddr_un destination = {0}, local = {0};
+    GdkPixbuf *pixbuf = NULL;
+    char *path = NULL, *request = NULL, *quoted = NULL, *config = g_dir_make_tmp("nieves-wallpaper-config-XXXXXX", NULL);
+    char *previous_config = g_strdup(g_getenv("XDG_CONFIG_HOME"));
+    char *wallpaper_dir, *config_parent, *profiles, *profile_path, *copied = NULL;
+    char *previous_profile = g_strdup(g_getenv("NIEVES_PROFILE"));
+    char *previous_editor = g_strdup(g_getenv("EDITOR"));
+    char *previous_visual = g_strdup(g_getenv("VISUAL"));
+    Theme reloaded;
+    int sender = -1, temporary = -1, result = 1;
+    current.terminal = VTE_TERMINAL(g_object_ref_sink(vte_terminal_new()));
+    current.wallpaper = GTK_PICTURE(g_object_ref_sink(gtk_picture_new()));
+    theme_load(&state.theme, "theme.conf");
+    state.theme.wallpaper_dim = 0;
+    state.theme.tab_opacity = 0;
+    state.theme.tabbar_opacity = 45;
+    state.theme.editor_opacity = 85;
+    g_object_set_data(G_OBJECT(current.terminal), "preferences-state", &state);
+    if (config == NULL) goto done;
+    g_setenv("XDG_CONFIG_HOME", config, TRUE);
+    temporary = g_file_open_tmp("nieves-wallpaper-XXXXXX.png", &path, NULL);
+    if (temporary < 0) goto done;
+    close(temporary);
+    temporary = -1;
+    pixbuf = gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, 4, 4);
+    gdk_pixbuf_fill(pixbuf, 0xff0000ff);
+    if (!gdk_pixbuf_save(pixbuf, path, "png", NULL, NULL) || !setup_image_socket(&current)) goto done;
+    sender = socket(AF_UNIX, SOCK_DGRAM, 0);
+    local.sun_family = AF_UNIX;
+    destination.sun_family = AF_UNIX;
+    g_strlcpy(destination.sun_path, current.socket_path, sizeof(destination.sun_path));
+    if (sender < 0 || bind(sender, (struct sockaddr *)&local, offsetof(struct sockaddr_un, sun_path)) != 0 ||
+        connect(sender, (struct sockaddr *)&destination, sizeof(destination)) != 0) goto done;
+    request = g_strconcat("WALLPAPER ", path, NULL);
+    quoted = g_shell_quote(path);
+    if (!wallpaper_shell_command(&current, quoted, NULL, TRUE) ||
+        !wallpaper_shell_command(&current, "-center", NULL, TRUE) ||
+        !wallpaper_shell_command(&current, "", "wallpaper_mode=center", TRUE) ||
+        !wallpaper_shell_command(&current, "-a never", NULL, TRUE) ||
+        !wallpaper_shell_command(&current, "-b false", NULL, TRUE) ||
+        !wallpaper_shell_command(&current, "", "wallpaper_animate=never\nwallpaper_pause_on_battery=false", TRUE) ||
+        !wallpaper_shell_command(&current, "-a invalid", NULL, FALSE) ||
+        !wallpaper_shell_command(&current, "-b invalid", NULL, FALSE) ||
+        !wallpaper_shell_command(&current, "-m fit", NULL, TRUE) ||
+        !wallpaper_shell_command(&current, "-d 42", NULL, TRUE) ||
+        !wallpaper_shell_command(&current, "-o 45", NULL, TRUE) ||
+        !wallpaper_shell_command(&current, "-o 101", NULL, FALSE) ||
+        !wallpaper_shell_command(&current, "-o 100", NULL, TRUE) ||
+        !wallpaper_shell_command(&current, "", "wallpaper_mode=fit\nwallpaper_dim=42", TRUE) ||
+        !wallpaper_shell_command(&current, "-d 101", NULL, FALSE) ||
+        !wallpaper_shell_command(&current, "-d 0", NULL, TRUE) ||
+        !wallpaper_shell_command(&current, "-rm", NULL, TRUE)) goto done;
+    if (send_wallpaper_test(&current, sender, request) != 2 ||
+        gtk_picture_get_paintable(current.wallpaper) == NULL ||
+        g_object_get_data(G_OBJECT(current.terminal), "nieves-wallpaper-active") == NULL) goto done;
+    copied = g_strdup(state.theme.wallpaper_path);
+    if (!g_file_test(copied, G_FILE_TEST_IS_REGULAR) || !wallpaper_render_test() || !editor_opacity_pixels_test(&state.theme) || !wallpaper_window_test(&state.theme) ||
+        !wallpaper_animation_test(&state.theme) || !wallpaper_battery_test()) goto done;
+    if (!wallpaper_pixels_visible(&current) ||
+        send_wallpaper_test(&current, sender, "WALLPAPER_OPTION opacity 50") != 2 ||
+        !wallpaper_pixels_visible(&current) ||
+        send_wallpaper_test(&current, sender, "WALLPAPER_OPTION opacity 100") != 2) goto done;
+    if (send_wallpaper_test(&current, sender, "WALLPAPER /no-such-nieves-image") != 0 ||
+        send_wallpaper_test(&current, sender, "WALLPAPER /no-such-nieves-video.mp4") != 3 ||
+        gtk_picture_get_paintable(current.wallpaper) == NULL) goto done;
+    app_apply_terminal_theme(current.terminal, &state.theme);
+    if (g_object_get_data(G_OBJECT(current.terminal), "nieves-wallpaper-active") == NULL ||
+        send_wallpaper_test(&current, sender, "WALLPAPER ") != 2 ||
+        gtk_picture_get_paintable(current.wallpaper) != NULL ||
+        g_object_get_data(G_OBJECT(current.terminal), "nieves-wallpaper-active") != NULL) goto done;
+    if (send_wallpaper_test(&current, sender, request) != 2 ||
+        !shell_command_test(&current, "profile", "-c wallpaper-test", "Perfil creado y seleccionado", TRUE) ||
+        g_strcmp0(state.profile, "wallpaper-test") != 0 ||
+        !shell_command_test(&current, "profile", "-c wallpaper-test", NULL, FALSE)) goto done;
+    g_setenv("NIEVES_PROFILE", "wallpaper-test", TRUE);
+    theme_load(&reloaded, "theme.conf");
+    if (strcmp(reloaded.wallpaper_path, copied) != 0 || reloaded.wallpaper_opacity != 100 ||
+        strcmp(reloaded.wallpaper_animate, "never") != 0 || reloaded.wallpaper_pause_on_battery != 0) goto done;
+    if (!theme_save_profile(&state.theme, "other")) goto done;
+    g_setenv("EDITOR", "/usr/bin/sed -i s/^wallpaper_opacity=.*/wallpaper_opacity=31/", TRUE);
+    g_unsetenv("VISUAL");
+    if (!shell_command_test(&current, "profile", "-e wallpaper-test", NULL, TRUE)) goto done;
+    while (g_main_context_iteration(NULL, FALSE)) {}
+    if (state.theme.wallpaper_opacity != 31 ||
+        !shell_command_test(&current, "profile", "-e other", NULL, TRUE) ||
+        !shell_command_test(&current, "profile", "-e missing", NULL, FALSE) ||
+        !shell_command_test(&current, "profile", "-e ../outside", NULL, FALSE) ||
+        !shell_command_test(&current, "profile", "-e default", NULL, FALSE)) goto done;
+    while (g_main_context_iteration(NULL, FALSE)) {}
+    if (g_strcmp0(state.profile, "wallpaper-test") != 0 || state.theme.wallpaper_opacity != 31) goto done;
+    g_setenv("EDITOR", "/bin/false", TRUE);
+    if (!shell_command_test(&current, "profile", "-e wallpaper-test", NULL, FALSE) ||
+        state.theme.wallpaper_opacity != 31) goto done;
+    if (send_wallpaper_test(&current, sender, request) != 1 || g_remove(path) != 0) goto done;
+    if (send_wallpaper_test(&current, sender, "WALLPAPER_OPTION mode tile") != 1 ||
+        send_wallpaper_test(&current, sender, "WALLPAPER_OPTION dim 42") != 1 ||
+        send_wallpaper_test(&current, sender, "WALLPAPER_OPTION opacity 67") != 1 ||
+        send_wallpaper_test(&current, sender, "WALLPAPER_OPTION animate always") != 1 ||
+        send_wallpaper_test(&current, sender, "WALLPAPER_OPTION battery true") != 1 ||
+        send_wallpaper_test(&current, sender, "WALLPAPER_OPTION dim 101") != 0 ||
+        send_wallpaper_test(&current, sender, "WALLPAPER_OPTION mode invalid") != 0) goto done;
+    g_setenv("NIEVES_PROFILE", "wallpaper-test", TRUE);
+    theme_load(&reloaded, "theme.conf");
+    if (strcmp(reloaded.wallpaper_path, copied) != 0 || strcmp(reloaded.wallpaper_mode, "tile") != 0 ||
+        reloaded.wallpaper_dim != 42 || reloaded.tab_opacity != 0 || reloaded.tabbar_opacity != 45 ||
+        reloaded.editor_opacity != 85 || reloaded.wallpaper_opacity != 67 ||
+        strcmp(reloaded.wallpaper_animate, "always") != 0 || !reloaded.wallpaper_pause_on_battery ||
+        !wallpaper_apply_static(&current, reloaded.wallpaper_path, &reloaded) ||
+        gtk_picture_get_paintable(current.wallpaper) == NULL) goto done;
+    if (send_wallpaper_test(&current, sender, "WALLPAPER ") != 1 || !g_file_test(copied, G_FILE_TEST_IS_REGULAR)) goto done;
+    {
+        char *copied_request = g_strconcat("WALLPAPER ", copied, NULL);
+        char *missing_profile = g_build_filename(config, "nieves-terminal", "profiles", "wallpaper-test.conf", NULL);
+        GdkPaintable *previous;
+        if (send_wallpaper_test(&current, sender, copied_request) != 1) { g_free(copied_request); g_free(missing_profile); goto done; }
+        previous = gtk_picture_get_paintable(current.wallpaper);
+        g_object_ref(previous);
+        if (g_remove(missing_profile) != 0 || send_wallpaper_test(&current, sender, "WALLPAPER ") != 0 ||
+            gtk_picture_get_paintable(current.wallpaper) != previous || strcmp(state.theme.wallpaper_path, copied) != 0) {
+            g_object_unref(previous); g_free(copied_request); g_free(missing_profile); goto done;
+        }
+        g_object_unref(previous); g_free(copied_request); g_free(missing_profile);
+    }
+    if (!shell_command_test(NULL, "profile", "-c standalone", "Perfil creado y seleccionado", TRUE) ||
+        !shell_command_test(NULL, "profile", "-c standalone", NULL, FALSE)) goto done;
+    result = 0;
+done:
+    if (result != 0) g_printerr("La aplicación del fondo falló\n");
+    if (temporary >= 0) close(temporary);
+    if (sender >= 0) close(sender);
+    release_image_channel(&current);
+    if (pixbuf != NULL) g_object_unref(pixbuf);
+    if (path != NULL) g_remove(path);
+    if (previous_config != NULL) g_setenv("XDG_CONFIG_HOME", previous_config, TRUE); else g_unsetenv("XDG_CONFIG_HOME");
+    if (previous_profile != NULL) g_setenv("NIEVES_PROFILE", previous_profile, TRUE); else g_unsetenv("NIEVES_PROFILE");
+    if (previous_editor != NULL) g_setenv("EDITOR", previous_editor, TRUE); else g_unsetenv("EDITOR");
+    if (previous_visual != NULL) g_setenv("VISUAL", previous_visual, TRUE); else g_unsetenv("VISUAL");
+    if (copied != NULL) g_remove(copied);
+    if (config != NULL) {
+        wallpaper_dir = g_build_filename(config, "nieves-terminal", "wallpapers", NULL);
+        config_parent = g_build_filename(config, "nieves-terminal", NULL);
+        profiles = g_build_filename(config_parent, "profiles", NULL);
+        profile_path = g_build_filename(profiles, "wallpaper-test.conf", NULL);
+        g_remove(profile_path);
+        g_free(profile_path);
+        profile_path = g_build_filename(profiles, "other.conf", NULL);
+        g_remove(profile_path);
+        g_free(profile_path);
+        profile_path = g_build_filename(profiles, "standalone.conf", NULL);
+        g_remove(profile_path); g_rmdir(profiles);
+        g_free(profile_path);
+        profile_path = g_build_filename(config_parent, "selected-profile", NULL);
+        g_remove(profile_path);
+        g_rmdir(wallpaper_dir); g_rmdir(config_parent); g_rmdir(config);
+        g_free(profile_path); g_free(profiles);
+        g_free(wallpaper_dir); g_free(config_parent);
+    }
+    g_free(state.profile); g_free(copied); g_free(config); g_free(previous_config); g_free(previous_profile);
+    g_free(previous_editor); g_free(previous_visual);
+    g_free(path);
+    g_free(quoted);
+    g_free(request);
+    g_object_unref(current.wallpaper);
+    g_object_unref(current.terminal);
+    return result;
+}
+
 static int test_native_clipboard(void)
 {
     const char expected[] = "'program' 'argument with spaces'\nsegunda línea";
@@ -353,11 +895,21 @@ done:
 
 static int test_tab_sessions(void)
 {
+    static const guint8 gif[] = {
+        'G','I','F','8','9','a', 1,0,1,0,0x80,0,0, 0,0,0, 255,0,0,
+        0x21,0xff,11,'N','E','T','S','C','A','P','E','2','.','0',3,1,0,0,0,
+        0x21,0xf9,4,0,5,0,0,0, 0x2c,0,0,0,0,1,0,1,0,0, 2,2,0x44,1,0,
+        0x21,0xf9,4,0,5,0,0,0, 0x2c,0,0,0,0,1,0,1,0,0, 2,2,0x4c,1,0, 0x3b
+    };
     GtkApplication *application = gtk_application_new("dev.nieves.terminal.test", G_APPLICATION_NON_UNIQUE);
     GtkWindow *window;
     GtkNotebook *notebook;
     GtkWidget *first_page, *second_page;
     ImageSession *first, *second;
+    GdkPaintable *animation = NULL;
+    guint frames = 0;
+    char *gif_path = NULL;
+    int gif_fd;
     char *directory = g_dir_make_tmp("nieves tab-XXXXXX", NULL);
     char *first_socket, *second_socket, *actual;
     GtkWidget *dialog;
@@ -370,14 +922,43 @@ static int test_tab_sessions(void)
     window = gtk_application_get_active_window(application);
     if (window == NULL) goto done;
     g_object_ref(window);
-    notebook = GTK_NOTEBOOK(gtk_window_get_child(window));
+    notebook = window_notebook(window, FALSE);
     if (gtk_notebook_get_show_tabs(notebook)) goto cleanup_window;
     first_page = gtk_notebook_get_nth_page(notebook, 0);
     first = g_object_get_data(G_OBJECT(first_page), "nieves-session");
+    gif_fd = g_file_open_tmp("nieves-shared-XXXXXX.gif", &gif_path, NULL);
+    if (gif_fd < 0) goto cleanup_window;
+    close(gif_fd);
+    if (!g_file_set_contents(gif_path, (const char *)gif, sizeof(gif), NULL)) goto cleanup_window;
+    {
+        PreferencesState *state = g_object_get_data(G_OBJECT(window), "preferences-state");
+        g_strlcpy(state->theme.wallpaper_animate, "always", sizeof(state->theme.wallpaper_animate));
+        state->theme.wallpaper_pause_on_battery = FALSE;
+        if (!wallpaper_apply_static(first, gif_path, &state->theme)) goto cleanup_window;
+        animation = gtk_picture_get_paintable(first->wallpaper);
+        g_signal_connect(animation, "invalidate-contents", G_CALLBACK(wallpaper_frame_changed), &frames);
+        if (wallpaper_change_option(first, state, "opacity 55") != 2 ||
+            gtk_picture_get_paintable(first->wallpaper) != animation ||
+            ((WallpaperPaintable *)animation)->opacity != 55) goto cleanup_window;
+        if (wallpaper_change_option(first, state, "animate never") != 2 ||
+            ((WallpaperPaintable *)animation)->timer != 0 ||
+            wallpaper_change_option(first, state, "animate always") != 2 ||
+            ((WallpaperPaintable *)animation)->timer == 0 ||
+            wallpaper_change_option(first, state, "battery true") != 2 ||
+            !((WallpaperPaintable *)animation)->pause_on_battery ||
+            wallpaper_change_option(first, state, "battery false") != 2 ||
+            ((WallpaperPaintable *)animation)->pause_on_battery ||
+            gtk_picture_get_paintable(first->wallpaper) != animation) goto cleanup_window;
+    }
     add_terminal_tab(window, directory);
     if (!gtk_notebook_get_show_tabs(notebook)) goto cleanup_window;
     second_page = gtk_notebook_get_nth_page(notebook, 1);
     second = g_object_get_data(G_OBJECT(second_page), "nieves-session");
+    if (first->wallpaper != second->wallpaper || gtk_picture_get_paintable(second->wallpaper) != animation ||
+        !((WallpaperPaintable *)animation)->timer) goto cleanup_window;
+    gtk_notebook_set_current_page(notebook, 0);
+    gtk_notebook_set_current_page(notebook, 1);
+    if (gtk_picture_get_paintable(first->wallpaper) != animation) goto cleanup_window;
     deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
     while ((first->child_pid <= 0 || second->child_pid <= 0) && g_get_monotonic_time() < deadline) {
         while (g_main_context_iteration(NULL, FALSE)) {}
@@ -404,6 +985,11 @@ static int test_tab_sessions(void)
         g_usleep(1000);
     }
     if (!session_has_active_process(second)) goto cleanup;
+    deadline = g_get_monotonic_time() + G_USEC_PER_SEC;
+    while (frames == 0 && g_get_monotonic_time() < deadline) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+    }
     {
         GPid original_pid = second->child_pid;
         GtkNotebook *right;
@@ -411,7 +997,8 @@ static int test_tab_sessions(void)
         right = window_notebook(window, TRUE);
         if (right == NULL || second->notebook != right || second->child_pid != original_pid ||
             !session_has_active_process(second) || !gtk_notebook_get_show_tabs(notebook) ||
-            !gtk_notebook_get_show_tabs(right)) goto cleanup;
+            !gtk_notebook_get_show_tabs(right) || first->wallpaper != second->wallpaper ||
+            gtk_picture_get_paintable(first->wallpaper) != animation || frames == 0) goto cleanup;
         stage = 20;
         if (!on_window_key_pressed(NULL, GDK_KEY_Left, 0, GDK_CONTROL_MASK | GDK_SHIFT_MASK, window) ||
             active_notebook(window) != notebook || !gtk_widget_has_focus(GTK_WIDGET(first->terminal))) goto cleanup;
@@ -599,7 +1186,7 @@ static int test_tab_sessions(void)
             if (item->data != window) other = item->data;
         if (other == NULL) goto cleanup;
         g_object_ref(other);
-        other_notebook = GTK_NOTEBOOK(gtk_window_get_child(other));
+        other_notebook = window_notebook(other, FALSE);
         other_first = active_session(other);
         add_terminal_tab(other, directory);
         other_second = active_session(other);
@@ -698,6 +1285,8 @@ cleanup_window:
     if (gtk_application_get_windows(application) != NULL) gtk_window_destroy(window);
     g_object_unref(window);
 done:
+    if (gif_path != NULL) g_remove(gif_path);
+    g_free(gif_path);
     if (directory != NULL) g_rmdir(directory);
     g_free(directory);
     g_object_unref(application);
@@ -707,6 +1296,7 @@ done:
 
 static gboolean window_opacity_matches(GtkWidget *window, double opacity)
 {
+    GtkWidget *background = g_object_get_data(G_OBJECT(window), "nieves-window-wallpaper");
 #if defined(GDK_WINDOWING_X11)
     GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
     GdkDisplay *display = gtk_widget_get_display(window);
@@ -725,13 +1315,13 @@ static gboolean window_opacity_matches(GtkWidget *window, double opacity)
         status = XGetWindowProperty(xdisplay, gdk_x11_surface_get_xid(surface), property,
                                     0, 1, False, XA_CARDINAL, &type, &format,
                                     &count, &remaining, &data);
-        valid = status == Success && type == XA_CARDINAL && format == 32 && count == 1 &&
-            fabs((double)(*(unsigned long *)data & 0xffffffffUL) / 4294967295.0 - opacity) < 0.01;
+        valid = status == Success && type == None && count == 0;
         if (data != NULL) XFree(data);
-        return valid;
+        if (!valid) return FALSE;
     }
 #endif
-    return fabs(gtk_widget_get_opacity(window) - opacity) < 0.005;
+    return fabs(gtk_widget_get_opacity(window) - 1.0) < 0.005 &&
+        (background == NULL || fabs(gtk_widget_get_opacity(background) - opacity) < 0.005);
 }
 
 static int test_opacity_config(void)
@@ -751,7 +1341,10 @@ static int test_opacity_config(void)
     if (theme.window_opacity != 100) goto done;
     if (!g_file_set_contents(path, "window_width=1000\n", -1, NULL)) goto done;
     theme_load(&theme, path);
-    if (theme.window_opacity != 100) goto done;
+    if (theme.window_opacity != 100 || theme.tab_opacity != -1 || theme.tabbar_opacity != 60 || theme.editor_opacity != 70) goto done;
+    if (!g_file_set_contents(path, "tab_opacity=25\ntabbar_opacity=60\neditor_opacity=70\ntab_opacity=101\n", -1, NULL)) goto done;
+    theme_load(&theme, path);
+    if (theme.tab_opacity != 25 || theme.tabbar_opacity != 60 || theme.editor_opacity != 70) goto done;
     result = 0;
 done:
     if (previous_profile != NULL) g_setenv("NIEVES_PROFILE", previous_profile, TRUE);
@@ -1137,6 +1730,8 @@ static int test_preferences_draft(void)
     char *directory = g_build_filename(root, "nieves-terminal", "profiles", NULL);
     char *path = g_build_filename(directory, "work.conf", NULL);
     char *other = g_build_filename(directory, "other.conf", NULL);
+    char *image = g_build_filename(root, "preview.png", NULL);
+    char *copied = NULL;
     GtkWidget *window = gtk_window_new();
     GtkWidget *terminal = vte_terminal_new();
     PreferencesState state = {0};
@@ -1144,8 +1739,9 @@ static int test_preferences_draft(void)
     Theme loaded;
     char *contents = NULL;
     GdkRGBA color;
-    int original_size;
+    int original_size, original_opacity;
     int result = 1;
+    GdkPixbuf *pixbuf = gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, 8, 8);
 
     g_object_ref_sink(window);
     gtk_window_set_child(GTK_WINDOW(window), terminal);
@@ -1154,13 +1750,29 @@ static int test_preferences_draft(void)
     app_initialize_terminal(GTK_WINDOW(window), VTE_TERMINAL(terminal), &state.theme);
     gtk_widget_realize(window);
     app_apply_window_opacity(GTK_WINDOW(window), &state.theme);
+    state.preview_wallpaper = wallpaper_preview;
+    state.prepare_wallpaper = wallpaper_prepare_profile;
+    gdk_pixbuf_fill(pixbuf, 0xff0000ff);
+    if (!gdk_pixbuf_save(pixbuf, image, "png", NULL, NULL)) goto done;
     original_size = state.theme.font_size;
+    original_opacity = state.theme.window_opacity;
     preferences_open(GTK_WINDOW(window), VTE_TERMINAL(terminal), &state);
     preferences = g_object_get_data(G_OBJECT(g_object_get_data(G_OBJECT(window), "preferences-window")), "preferences");
+    {
+        GFile *file = g_file_new_for_path(image);
+        wallpaper_file_selected(preferences->window, file);
+        g_object_unref(file);
+    }
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(preferences->wallpaper_mode), 3);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(preferences->values[3].widget), 43);
+    if (strcmp(preferences->draft.wallpaper_path, image) != 0 || strcmp(preferences->draft.wallpaper_mode, "tile") != 0 ||
+        preferences->draft.wallpaper_dim != 43 || gtk_picture_get_paintable(preferences->wallpaper_preview) == NULL ||
+        *state.theme.wallpaper_path != '\0') goto done;
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(preferences->values[2].widget), 60);
-    if (state.theme.window_opacity != 100 || preferences->draft.window_opacity != 60 ||
+    if (state.theme.window_opacity != original_opacity || preferences->draft.window_opacity != 60 ||
         fabs(gtk_widget_get_opacity(window) - 1.0) > 0.005 ||
-        fabs(gtk_widget_get_opacity(GTK_WIDGET(preferences->preview)) - 0.60) > 0.005) goto done;
+        fabs(gtk_widget_get_opacity(GTK_WIDGET(preferences->preview)) - 1.0) > 0.005 ||
+        fabs(gtk_widget_get_opacity(GTK_WIDGET(preferences->wallpaper_preview)) - 0.60) > 0.005) goto done;
     gdk_rgba_parse(&color, "#123456");
 #if GTK_CHECK_VERSION(4, 10, 0)
     gtk_color_dialog_button_set_rgba(GTK_COLOR_DIALOG_BUTTON(preferences->colors[1].color), &color);
@@ -1175,8 +1787,13 @@ static int test_preferences_draft(void)
         pango_font_description_get_size(vte_terminal_get_font(VTE_TERMINAL(terminal))) != original_size * PANGO_SCALE ||
         pango_font_description_get_size(vte_terminal_get_font(preferences->preview)) != 17 * PANGO_SCALE) goto done;
     restore_clicked(NULL, preferences);
-    if (preferences->draft.font_size != original_size || preferences->draft.window_opacity != 100 ||
+    if (preferences->draft.font_size != original_size || preferences->draft.window_opacity != original_opacity ||
         strcmp(preferences->draft.terminal_background, state.theme.terminal_background) != 0) goto done;
+    {
+        GFile *file = g_file_new_for_path(image);
+        wallpaper_file_selected(preferences->window, file);
+        g_object_unref(file);
+    }
     set_preview_font(preferences, 18);
     apply_clicked(NULL, preferences);
     if (state.theme.font_size != original_size || g_file_test(path, G_FILE_TEST_EXISTS)) goto done;
@@ -1191,6 +1808,8 @@ static int test_preferences_draft(void)
     if (state.profile == NULL || strcmp(state.profile, "work") != 0 || state.theme.font_size != 18 ||
         state.theme.window_opacity != 70 || !window_opacity_matches(window, 0.70) ||
         pango_font_description_get_size(vte_terminal_get_font(VTE_TERMINAL(terminal))) != 18 * PANGO_SCALE) goto done;
+    copied = g_strdup(state.theme.wallpaper_path);
+    if (!g_file_test(copied, G_FILE_TEST_IS_REGULAR) || strcmp(copied, image) == 0) goto done;
     set_preview_font(preferences, 19);
     apply_clicked(NULL, preferences);
     if (state.theme.font_size != 19) goto done;
@@ -1222,12 +1841,20 @@ static int test_preferences_draft(void)
 done:
     if (result != 0) g_printerr("La vista previa o la aplicación del perfil falló\n");
     g_free(contents);
+    g_object_unref(pixbuf);
     gtk_window_destroy(GTK_WINDOW(window));
     g_object_unref(window);
     g_free(state.profile);
     g_unsetenv("NIEVES_PROFILE");
     g_remove(path);
     g_remove(other);
+    g_remove(image);
+    if (copied != NULL) {
+        char *wallpapers = g_path_get_dirname(copied);
+        g_remove(copied);
+        g_rmdir(wallpapers);
+        g_free(wallpapers);
+    }
     g_rmdir(directory);
     {
         char *parent = g_path_get_dirname(directory);
@@ -1236,6 +1863,8 @@ done:
     }
     g_rmdir(root);
     g_free(other);
+    g_free(copied);
+    g_free(image);
     g_free(path);
     g_free(directory);
     g_free(root);
@@ -1755,12 +2384,15 @@ int main(void)
     if (g_getenv("NIEVES_TEST_SHORTCUTS_ONLY") != NULL) return test_terminal_shortcuts();
     if (g_getenv("NIEVES_TEST_CLIPBOARD_ONLY") != NULL) return test_native_clipboard();
     if (g_getenv("NIEVES_TEST_SESSIONS_ONLY") != NULL) return test_session_image_isolation();
+    if (g_getenv("NIEVES_TEST_WALLPAPER_ONLY") != NULL) return test_wallpaper();
+    if (g_getenv("NIEVES_TEST_PREFERENCES_ONLY") != NULL) return test_preferences_draft();
     if (g_getenv("NIEVES_TEST_TABS_ONLY") != NULL) return test_tab_sessions();
     if (g_getenv("NIEVES_TEST_RELOAD_ONLY") != NULL) return test_terminal_reload();
     if (g_getenv("NIEVES_TEST_IMAGES_ONLY") != NULL || g_getenv("NIEVES_TEST_IMAGE_SIZES_ONLY") != NULL)
         return test_real_image_commands();
     if (test_tab_sessions() != 0) return 1;
     if (test_session_image_isolation() != 0) return 1;
+    if (test_wallpaper() != 0) return 1;
     if (test_native_clipboard() != 0) return 1;
     if (test_opacity_config() != 0) return 1;
     if (test_clear_and_image_ordering() != 0) return 1;

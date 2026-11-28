@@ -1,12 +1,19 @@
 *
 !Docs/
 !Docs/commands.md
+!Docs/req-reference.md
 !modules/
 !modules/mon/
 !modules/mon/mon.c
 !modules/mon/lang/
 !modules/mon/lang/en.h
 !modules/mon/lang/es.ini
+!modules/ts/
+!modules/ts/ts.c
+!modules/todo/
+!modules/todo/todo.c
+!modules/wallpaper/
+!modules/wallpaper/wallpaper.c
 !modules/fnote/
 !modules/fnote/fnote.c
 !modules/req/
@@ -29,3 +36,5 @@
 !tests/test_fnote.c
 !tests/test_fnote_gui.c
 !tests/test_req.c
+!tests/test_todo.c
+!tests/test_ts.c

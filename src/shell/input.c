@@ -346,7 +346,7 @@ static void complete_input(const Theme *theme, char *buffer, size_t capacity,
             memcpy(buffer + *cursor, escaped, added);
             *cursor += added;
             *length += added;
-            *tab_streak = 0;
+            *tab_streak = matches->len > 1 ? 1 : 0;
             redraw_input(theme, buffer, *length, *cursor, 1);
         }
         g_free(escaped);

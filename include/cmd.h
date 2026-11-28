@@ -23,6 +23,9 @@ int mon_run(int argc, char **argv, const Theme *theme);
 int killport_run(int argc, char **argv, const Theme *theme);
 int fnote_run(int argc, char **argv, const Theme *theme);
 int req_run(int argc, char **argv, const Theme *theme);
+int ts_run(int argc, char **argv, const Theme *theme);
+int todo_run(int argc, char **argv, const Theme *theme);
+int wallpaper_run(int argc, char **argv, const Theme *theme);
 int icat_clear_images(const char *socket_path);
 
 #endif

@@ -13,10 +13,10 @@ GUI_SOURCES := src/gui.c src/fnote.c src/preferences.c src/submodules/init.c src
 SHELL_PACKAGES := gdk-pixbuf-2.0 gio-2.0 libsoup-3.0 json-glib-1.0
 SHELL_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(SHELL_PACKAGES) 2>/dev/null)
 SHELL_LIBS := $(shell $(PKG_CONFIG) --libs $(SHELL_PACKAGES) 2>/dev/null) -lm
-SHELL_SOURCES := src/main.c src/theme.c src/fnote.c src/shell/prompt.c src/shell/history.c src/shell/input.c src/shell/commands.c src/shell/aliases.c modules/registry.c modules/fnote/fnote.c modules/icat/icat.c modules/icat/sixel.c modules/mon/mon.c modules/req/req.c modules/req/core/http.c modules/req/core/rest.c modules/req/core/history.c
+SHELL_SOURCES := src/main.c src/theme.c src/fnote.c src/shell/prompt.c src/shell/history.c src/shell/input.c src/shell/commands.c src/shell/aliases.c modules/registry.c modules/fnote/fnote.c modules/icat/icat.c modules/icat/sixel.c modules/mon/mon.c modules/ts/ts.c modules/todo/todo.c modules/wallpaper/wallpaper.c modules/req/req.c modules/req/core/http.c modules/req/core/rest.c modules/req/core/history.c
 SHELL_OBJECTS := $(SHELL_SOURCES:%.c=$(BUILD_DIR)/%.o)
 
-.PHONY: all gui shell run run-shell test-image-overlay test-prompt test-mon test-fnote test-fnote-gui test-req clean
+.PHONY: all gui shell run run-shell test-image-overlay test-prompt test-mon test-fnote test-fnote-gui test-req test-todo test-ts clean
 
 all: gui shell
 
@@ -82,6 +82,14 @@ test-req: $(SHELL_TARGET)
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) $$(pkg-config --cflags libsoup-3.0 json-glib-1.0) tests/test_req.c modules/req/req.c $(REQ_CORE) src/theme.c $$(pkg-config --libs libsoup-3.0 json-glib-1.0) -lutil -o $(BUILD_DIR)/test-req
 	./$(BUILD_DIR)/test-req
+
+test-todo: $(SHELL_TARGET)
+	$(CC) $(CFLAGS) $(SHELL_CFLAGS) tests/test_todo.c $(SHELL_LIBS) -lutil -o $(BUILD_DIR)/test-todo
+	./$(BUILD_DIR)/test-todo
+
+test-ts: $(SHELL_TARGET)
+	$(CC) $(CFLAGS) $(SHELL_CFLAGS) tests/test_ts.c $(SHELL_LIBS) -o $(BUILD_DIR)/test-ts
+	./$(BUILD_DIR)/test-ts
 
 clean:
 	rm -rf $(BUILD_DIR)

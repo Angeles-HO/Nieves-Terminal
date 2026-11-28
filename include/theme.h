@@ -3,6 +3,7 @@
 
 #define THEME_COLOR_LENGTH 16
 #define THEME_TEXT_LENGTH 128
+#define THEME_WALLPAPER_PATH_LENGTH 4096
 
 typedef enum {
     REQ_METHOD, REQ_URL, REQ_VARIABLE, REQ_HEADER, REQ_COMMENT, REQ_SEPARATOR, REQ_SEND,
@@ -59,11 +60,21 @@ typedef struct {
     int window_width;
     int window_height;
     int window_opacity;
+    int tab_opacity;
+    int tabbar_opacity;
+    int editor_opacity;
+    char wallpaper_path[THEME_WALLPAPER_PATH_LENGTH];
+    char wallpaper_mode[8];
+    int wallpaper_dim;
+    int wallpaper_opacity;
+    char wallpaper_animate[8];
+    int wallpaper_pause_on_battery;
 } Theme;
 
 void theme_load(Theme *theme, const char *path);
 int theme_save_profile(const Theme *theme, const char *name);
 int theme_update_profile(const Theme *theme, const char *name);
+char *theme_profile_edit_path(const char *name);
 int theme_activate_profile(const char *name);
 int theme_select_profile(const char *name);
 int theme_config_profile_available(void);

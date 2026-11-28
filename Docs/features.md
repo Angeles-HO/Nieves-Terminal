@@ -45,6 +45,8 @@ Dentro de Nieves, usa:
 
 ```sh
 profile -l
+profile -c trabajo
+profile -e trabajo
 profile -p main
 profile -p default
 profile -p config
@@ -52,11 +54,15 @@ profile -p config
 
 `profile -l` muestra `default`, los perfiles guardados y `config` cuando existe el tema de usuario y se puede leer. `default` usa el tema incluido en el proyecto; `config` usa el tema de usuario y requiere que exista. `profile nombre` aplica el perfil a la ventana y la shell actuales, y lo recuerda para las próximas ventanas; `profile -p nombre` sigue siendo compatible. No modifica otras ventanas ya abiertas. Si se elimina el perfil seleccionado, Nieves avisa y vuelve a la prioridad sin selección. Si se cambia de perfil mientras Preferencias está abierta, cierra y vuelve a abrir esa ventana antes de guardar.
 
+`profile -c nombre` crea y selecciona un perfil con la configuración actual de la ventana, incluido el fondo temporal, sin sobrescribir perfiles existentes. `profile -e nombre` abre un perfil guardado con `$VISUAL`, `$EDITOR` o `vi` y recarga el perfil si está seleccionado; no edita `default` ni `config`.
+
 Los mismos argumentos de inicio funcionan con `./build/nieves-shell`. Los perfiles se guardan en `~/.config/nieves-terminal/profiles/` o en `$XDG_CONFIG_HOME/nieves-terminal/profiles/` cuando `XDG_CONFIG_HOME` es absoluto. El nombre admite letras ASCII, números, guiones y guiones bajos; `default` y `config` están reservados. Guardar no sobrescribe un perfil existente. Eliminar borra el archivo sin confirmación y no cambia ventanas ya abiertas. Cada perfil es un archivo `.conf` editable con los mismos ajustes que `theme.conf`. Un argumento `--profile` o la variable `NIEVES_PROFILE` reemplaza la selección recordada solo para esa instancia. Si se selecciona un perfil inexistente explícitamente, Nieves muestra un error.
 
 Desde el menú del botón derecho, **Preferencias** permite editar el perfil seleccionado con una vista previa independiente. Si la ventana se abrió sin perfil, indica un nombre nuevo para crearlo. **Aplicar** guarda los ajustes y cambia la fuente y los colores de la terminal actual; **Restaurar** recupera los últimos valores aplicados y **Cancelar** descarta los cambios pendientes. El perfil se reescribe con las opciones admitidas, sin conservar comentarios. Los colores del prompt, sugerencias, módulos y `ls` se cargan al iniciar la shell, por lo que requieren abrir otra instancia con el perfil guardado; el tamaño configurado es el tamaño inicial de la ventana. No cambia la selección predeterminada de otras ventanas.
 
-La pestaña **Terminal** permite ajustar **Opacidad (%)**, también disponible como `window_opacity` en `theme.conf` y los perfiles. Acepta enteros de 0 a 100; 100 es opaco y es el valor predeterminado para perfiles antiguos. El ajuste afecta a toda la ventana, incluido el texto, y solicita transparencia para la barra superior cuando el gestor de ventanas lo permite. En X11 requiere un compositor; otros entornos pueden no aplicar la transparencia a sus decoraciones. La vista previa se actualiza sin modificar la ventana hasta pulsar **Aplicar**.
+La pestaña **Terminal** permite ajustar `window_opacity`, `tab_opacity`, `tabbar_opacity` y `editor_opacity` entre 0 y 100. `window_opacity` afecta solo a la capa de fondo, nunca al texto ni a las decoraciones. Si no se especifica `tab_opacity`, se usa 0 con imagen y 100 sin ella; `tabbar_opacity` y `editor_opacity` predeterminan 60 y 70. Para recuperar el valor automático de `tab_opacity`, elimina esa clave del perfil. La vista previa se actualiza sin modificar la ventana hasta pulsar **Aplicar**.
+
+`wallpaper_opacity` controla independientemente la opacidad de la imagen sobre el color de fondo, de 0 a 100; por defecto es 100. No modifica la opacidad del texto ni la del color de fondo. `wallpaper_dim` aplica un oscurecimiento adicional.
 
 La pestaña **REST** permite personalizar los colores del editor y de las respuestas de `req`, y activar o desactivar el historial persistente con `req_history`. Las claves de color disponibles en el perfil son `req_method_color`, `req_url_color`, `req_variable_color`, `req_header_color`, `req_comment_color`, `req_separator_color`, `req_send_color`, `req_status_2xx_color`, `req_status_3xx_color`, `req_status_4xx_color`, `req_status_5xx_color`, `req_json_key_color`, `req_json_string_color`, `req_json_number_color` y `req_json_literal_color`. Una clave vacía conserva el valor predeterminado. Al aplicar un perfil se actualizan las pestañas REST abiertas. Consulta [Comandos](commands.md#req) para los límites de privacidad del historial.
 

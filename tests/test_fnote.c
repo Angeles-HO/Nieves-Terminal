@@ -10,6 +10,9 @@ int alias_run(int argc, char **argv, const Theme *theme) { (void)argc; (void)arg
 int killport_run(int argc, char **argv, const Theme *theme) { (void)argc; (void)argv; (void)theme; return 0; }
 int mon_run(int argc, char **argv, const Theme *theme) { (void)argc; (void)argv; (void)theme; return 0; }
 int req_run(int argc, char **argv, const Theme *theme) { (void)argc; (void)argv; (void)theme; return 0; }
+int ts_run(int argc, char **argv, const Theme *theme) { (void)argc; (void)argv; (void)theme; return 0; }
+int todo_run(int argc, char **argv, const Theme *theme) { (void)argc; (void)argv; (void)theme; return 0; }
+int wallpaper_run(int argc, char **argv, const Theme *theme) { (void)argc; (void)argv; (void)theme; return 0; }
 
 static void test_note_registry(void)
 {
