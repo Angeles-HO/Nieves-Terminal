@@ -195,6 +195,162 @@ static gboolean test_process_running(GPid pid)
     return running;
 }
 
+static GPid find_reload_process(const char *marker, const char *executable)
+{
+    GDir *directory = g_dir_open("/proc", 0, NULL);
+    const char *name;
+    GPid found = 0;
+    if (directory == NULL) return 0;
+    while ((name = g_dir_read_name(directory)) != NULL) {
+        char *path, *actual, *environment = NULL;
+        gsize length = 0;
+        if (!g_ascii_isdigit(name[0]) || strspn(name, "0123456789") != strlen(name)) continue;
+        path = g_build_filename("/proc", name, "exe", NULL);
+        actual = g_file_read_link(path, NULL);
+        g_free(path);
+        if (g_strcmp0(actual, executable) != 0) { g_free(actual); continue; }
+        g_free(actual);
+        path = g_build_filename("/proc", name, "environ", NULL);
+        if (g_file_get_contents(path, &environment, &length, NULL)) {
+            for (gsize offset = 0; offset < length;) {
+                gsize size = strnlen(environment + offset, length - offset);
+                if (size == strlen(marker) && memcmp(environment + offset, marker, size) == 0) {
+                    found = (GPid)g_ascii_strtoll(name, NULL, 10);
+                    break;
+                }
+                offset += size + 1;
+            }
+        }
+        g_free(environment);
+        g_free(path);
+        if (found != 0) break;
+    }
+    g_dir_close(directory);
+    return found;
+}
+
+static int test_terminal_reload(void)
+{
+    GtkApplication *application = gtk_application_new("dev.nieves.terminal.reloadtest", G_APPLICATION_NON_UNIQUE);
+    GtkWindow *window = NULL;
+    ImageSession *session;
+    GtkNotebook *notebook;
+    char *directory = g_dir_make_tmp("nieves reload-XXXXXX", NULL);
+    char *token = g_uuid_string_random();
+    char *marker = g_strdup_printf("NIEVES_TEST_RELOAD_MARKER=%s", token);
+    char *executable = app_project_file("build/nieves-terminal");
+    char *cwd_path = NULL, *actual = NULL, *children_path = NULL, *children = NULL;
+    GPid original = 0, replacement = 0, new_shell = 0;
+    gint64 deadline;
+    int result = 1, stage = 0;
+    if (directory == NULL || executable == NULL || !g_application_register(G_APPLICATION(application), NULL, NULL)) goto done;
+    g_setenv("NIEVES_TEST_RELOAD_MARKER", token, TRUE);
+    activate(application, NULL);
+    window = gtk_application_get_active_window(application);
+    if (window == NULL) goto done;
+    g_object_ref(window);
+    notebook = window_notebook(window, FALSE);
+    session = g_object_get_data(G_OBJECT(gtk_notebook_get_nth_page(notebook, 0)), "nieves-session");
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while ((session->child_pid <= 0 || session_has_active_process(session)) && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_usleep(1000);
+    }
+    if (session->child_pid <= 0 || session_has_active_process(session)) goto done;
+    original = session->child_pid;
+    stage = 1;
+    if (request_terminal_reload(session, getuid() + 1, original) ||
+        request_terminal_reload(session, getuid(), getpid()) ||
+        send_test_tab_request(session, "RELOAD", strlen("RELOAD")) != 0) goto done;
+    {
+        char *quoted = g_shell_quote(directory);
+        char *command = g_strdup_printf("cd %s\n", quoted);
+        vte_terminal_feed_child(session->terminal, command, -1);
+        g_free(command);
+        g_free(quoted);
+    }
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_clear_pointer(&actual, g_free);
+        actual = session_directory(session);
+        if (g_strcmp0(actual, directory) == 0) break;
+        g_usleep(1000);
+    }
+    if (g_strcmp0(actual, directory) != 0) goto done;
+    stage = 2;
+    vte_terminal_feed_child(session->terminal, "sleep 30\n", -1);
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (g_get_monotonic_time() < deadline) {
+        char *text;
+        gboolean started;
+        while (g_main_context_iteration(NULL, FALSE)) {}
+    #if VTE_CHECK_VERSION(0, 76, 0)
+        text = vte_terminal_get_text_format(session->terminal, VTE_FORMAT_TEXT);
+    #else
+        text = vte_terminal_get_text(session->terminal, NULL, NULL, NULL);
+    #endif
+        started = text != NULL && strstr(text, "sleep 30") != NULL && session_has_active_process(session);
+        g_free(text);
+        if (started) break;
+        g_usleep(1000);
+    }
+    if (!session_has_active_process(session) || request_terminal_reload(session, getuid(), original)) goto done;
+    stage = 3;
+    vte_terminal_feed_child(session->terminal, "\003", 1);
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (session_has_active_process(session) && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_usleep(1000);
+    }
+    if (session_has_active_process(session)) goto done;
+    stage = 4;
+    vte_terminal_feed_child(session->terminal, "nt --reload\n", -1);
+    deadline = g_get_monotonic_time() + 8 * G_USEC_PER_SEC;
+    while (g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        if (replacement == 0) replacement = find_reload_process(marker, executable);
+        if (replacement != 0 && !test_process_running(original)) {
+            g_free(children_path);
+            children_path = g_strdup_printf("/proc/%ld/task/%ld/children", (long)replacement, (long)replacement);
+            g_clear_pointer(&children, g_free);
+            if (g_file_get_contents(children_path, &children, NULL, NULL))
+                new_shell = (GPid)g_ascii_strtoll(children, NULL, 10);
+            if (new_shell > 0) {
+                g_free(cwd_path);
+                cwd_path = g_strdup_printf("/proc/%ld/cwd", (long)new_shell);
+                g_clear_pointer(&actual, g_free);
+                actual = g_file_read_link(cwd_path, NULL);
+                if (g_strcmp0(actual, directory) == 0) { result = 0; break; }
+            }
+        }
+        g_usleep(1000);
+    }
+done:
+    if (result != 0) g_printerr("La recarga falló (etapa %d, original %ld vivo %d, reemplazo %ld, shell %ld, ruta %s)\n",
+                                stage, (long)original, test_process_running(original), (long)replacement,
+                                (long)new_shell, actual != NULL ? actual : "-");
+    if (replacement == 0 && executable != NULL) replacement = find_reload_process(marker, executable);
+    if (replacement > 0) kill(replacement, SIGTERM);
+    if (new_shell > 0) kill(new_shell, SIGHUP);
+    if (window != NULL) {
+        gtk_window_destroy(window);
+        g_object_unref(window);
+    }
+    g_unsetenv("NIEVES_TEST_RELOAD_MARKER");
+    g_clear_object(&application);
+    if (directory != NULL) g_rmdir(directory);
+    g_free(directory);
+    g_free(token);
+    g_free(marker);
+    g_free(executable);
+    g_free(cwd_path);
+    g_free(actual);
+    g_free(children_path);
+    g_free(children);
+    return result;
+}
+
 static int test_tab_sessions(void)
 {
     GtkApplication *application = gtk_application_new("dev.nieves.terminal.test", G_APPLICATION_NON_UNIQUE);
@@ -240,6 +396,7 @@ static int test_tab_sessions(void)
         g_usleep(1000);
     }
     if (session_has_active_process(second)) goto cleanup;
+    if (request_terminal_reload(second, getuid(), second->child_pid)) goto cleanup;
     vte_terminal_feed_child(second->terminal, "sleep 30\n", -1);
     deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
     while (!session_has_active_process(second) && g_get_monotonic_time() < deadline) {
@@ -1129,6 +1286,15 @@ static gboolean image_test_ready(gpointer data)
         TerminalImage *image = terminal_images->data;
         ready = row > image->row && column > 0;
     }
+    if (test->stage == 15 && g_list_length(terminal_images) >= (guint)test->target_row) {
+        TerminalImage *image = g_list_last(terminal_images)->data;
+        ready = row > image->row && column > 0;
+    }
+    if (test->stage == 16) {
+        PreferencesState *state = g_object_get_data(G_OBJECT(test->terminal), "preferences-state");
+        ready = state != NULL && (test->target_row == 0 ? state->profile == NULL :
+                                 g_strcmp0(state->profile, "work") == 0);
+    }
         if (test->stage == 2 && terminal_images == NULL && column > 0) {
     #if VTE_CHECK_VERSION(0, 76, 0)
         char *text = vte_terminal_get_text_format(test->terminal, VTE_FORMAT_TEXT);
@@ -1291,6 +1457,37 @@ static int test_real_image_commands(void)
     vte_terminal_feed_child(test.terminal, "profile -p work\r", -1);
     if (!wait_for_image_test(&test, 5) || g_strcmp0(profile_state.profile, "work") != 0 ||
         !g_file_test(selection_path, G_FILE_TEST_EXISTS) || !window_opacity_matches(window, 0.45)) goto done;
+    if (g_getenv("NIEVES_TEST_IMAGE_SIZES_ONLY") != NULL) {
+        const char *commands[] = {"icat -w 30 first.png\r", "icat --height 80 ~/first.png\r",
+                                  "icat --width 42 -h 31 first.png\r", "icat --width 2147483647 first.png\r"};
+        const int widths[] = {30, 30, 42, 0};
+        const int heights[] = {80, 80, 31, 0};
+        test.target_row = 0;
+        vte_terminal_feed_child(test.terminal, "profile default\r", -1);
+        if (!wait_for_image_test(&test, 16)) goto done;
+        test.target_row = 1;
+        vte_terminal_feed_child(test.terminal, "profile work\r", -1);
+        if (!wait_for_image_test(&test, 16)) goto done;
+        for (guint size_index = 0; size_index < G_N_ELEMENTS(commands); size_index++) {
+            GdkPaintable *paintable;
+            test.target_row = size_index + 1;
+            vte_terminal_feed_child(test.terminal, commands[size_index], -1);
+            if (!wait_for_image_test(&test, 15)) goto done;
+            image = g_list_last(terminal_images)->data;
+            paintable = gtk_picture_get_paintable(GTK_PICTURE(image->picture));
+            int width = gdk_paintable_get_intrinsic_width(paintable);
+            int height = gdk_paintable_get_intrinsic_height(paintable);
+            if ((widths[size_index] != 0 && (width != widths[size_index] || height != heights[size_index])) ||
+                (widths[size_index] == 0 && abs(width * 160 - height * 60) > 160)) {
+                g_printerr("La imagen no respetó las dimensiones solicitadas\n");
+                goto done;
+            }
+        }
+        vte_terminal_feed_child(test.terminal, "clear\rprintf '\\103LEAR_DONE\\n'\r", -1);
+        if (!wait_for_image_test(&test, 2)) goto done;
+        result = 0;
+        goto done;
+    }
     vte_terminal_feed_child(test.terminal,
                             "/bin/echo XWRAPSTART abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
                             "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz XWRAPEND"
@@ -1559,6 +1756,9 @@ int main(void)
     if (g_getenv("NIEVES_TEST_CLIPBOARD_ONLY") != NULL) return test_native_clipboard();
     if (g_getenv("NIEVES_TEST_SESSIONS_ONLY") != NULL) return test_session_image_isolation();
     if (g_getenv("NIEVES_TEST_TABS_ONLY") != NULL) return test_tab_sessions();
+    if (g_getenv("NIEVES_TEST_RELOAD_ONLY") != NULL) return test_terminal_reload();
+    if (g_getenv("NIEVES_TEST_IMAGES_ONLY") != NULL || g_getenv("NIEVES_TEST_IMAGE_SIZES_ONLY") != NULL)
+        return test_real_image_commands();
     if (test_tab_sessions() != 0) return 1;
     if (test_session_image_isolation() != 0) return 1;
     if (test_native_clipboard() != 0) return 1;

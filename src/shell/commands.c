@@ -8,7 +8,9 @@
 #include <glib.h>
 #include <ctype.h>
 #include <errno.h>
+#include <poll.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -204,6 +206,33 @@ static void notify_profile_changed(const char *name)
     if (descriptor >= 0) close(descriptor);
 }
 
+static int reload_terminal(void)
+{
+    const char *socket_path = getenv("NIEVES_IMAGE_SOCKET");
+    struct sockaddr_un destination = {0}, local = {0};
+    struct pollfd input = {0};
+    int descriptor = -1, result = 0;
+    if (socket_path == NULL || socket_path[0] == '\0' || strlen(socket_path) >= sizeof(destination.sun_path)) {
+        fprintf(stderr, "reload: disponible solo dentro de Nieves Terminal\n");
+        return 1;
+    }
+    descriptor = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (descriptor < 0) goto done;
+    local.sun_family = AF_UNIX;
+    destination.sun_family = AF_UNIX;
+    snprintf(destination.sun_path, sizeof(destination.sun_path), "%s", socket_path);
+    if (bind(descriptor, (struct sockaddr *)&local, offsetof(struct sockaddr_un, sun_path)) != 0 ||
+        connect(descriptor, (struct sockaddr *)&destination, sizeof(destination)) != 0 ||
+        send(descriptor, "RELOAD", sizeof("RELOAD") - 1, MSG_DONTWAIT) != sizeof("RELOAD") - 1) goto done;
+    input.fd = descriptor;
+    input.events = POLLIN;
+    if (poll(&input, 1, 2000) <= 0 || recv(descriptor, &result, sizeof(result), 0) != sizeof(result)) result = 0;
+done:
+    if (descriptor >= 0) close(descriptor);
+    if (result != 1) fprintf(stderr, "reload: no se pudo reiniciar; cierra otras pestañas y procesos activos\n");
+    return result == 1 ? 0 : 1;
+}
+
 static int notify_image_visibility(const char *socket_path, pid_t process, int visible)
 {
     struct sockaddr_un address = {0};
@@ -222,6 +251,20 @@ static int notify_image_visibility(const char *socket_path, pid_t process, int v
                   (struct sockaddr *)&address, sizeof(address)) >= 0;
     close(descriptor);
     return sent;
+}
+
+static int has_shell_operator(const char *text)
+{
+    char quote = '\0';
+    for (const char *cursor = text; *cursor != '\0'; cursor++) {
+        if (*cursor == '\\' && quote != '\'' && cursor[1] != '\0') {
+            cursor++;
+        } else if (quote != '\0') {
+            if (*cursor == quote) quote = '\0';
+        } else if (*cursor == '\'' || *cursor == '"') quote = *cursor;
+        else if (strchr("|<>;&", *cursor) != NULL) return 1;
+    }
+    return 0;
 }
 
 int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_signal)
@@ -254,6 +297,25 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_
             internal = 1;
             break;
         }
+    }
+    if (internal && strcmp(token, "req") == 0 && has_shell_operator(command)) {
+        char *executable = g_file_read_link("/proc/self/exe", NULL);
+        if (executable != NULL) {
+            char *quoted = g_shell_quote(executable);
+            char *wrapped = g_strdup_printf("req() { %s --req \"$@\"; }; %s", quoted, command);
+            pid_t hidden_child = 0;
+            *exit_status = run_external_command(wrapped, theme, &hidden_child, term_signal);
+            if (hidden_child != 0) notify_image_visibility(getenv("NIEVES_IMAGE_SOCKET"), hidden_child, 1);
+            g_free(wrapped);
+            g_free(quoted);
+            g_free(executable);
+        } else {
+            fprintf(stderr, "req: no se pudo localizar la shell para la tubería\n");
+            *exit_status = 1;
+        }
+        free(command);
+        g_free(line);
+        return 1;
     }
     if (!internal) {
         int is_clear = strcmp(token, "clear") == 0 &&
@@ -301,20 +363,35 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_
         g_free(line);
         return 0;
     }
+    if (strcmp(arguments[0], "reload") == 0 || strcmp(arguments[0], "nt") == 0) {
+        if ((strcmp(arguments[0], "reload") == 0 && argument_count == 1) ||
+            (strcmp(arguments[0], "nt") == 0 && argument_count == 2 && strcmp(arguments[1], "--reload") == 0))
+            *exit_status = reload_terminal();
+        else {
+            fprintf(stderr, "Uso: reload | nt --reload\n");
+            *exit_status = 2;
+        }
+        g_strfreev(arguments);
+        free(command);
+        g_free(line);
+        return 1;
+    }
     if (strcmp(arguments[0], "profile") == 0) {
         *exit_status = 0;
         if (argument_count == 2 && strcmp(arguments[1], "-l") == 0) {
             puts("default");
             if (theme_config_profile_available()) puts("config");
             if (!theme_list_profiles()) *exit_status = 1;
-        } else if (argument_count == 3 && strcmp(arguments[1], "-p") == 0) {
-            if (theme_select_profile(arguments[2])) {
+        } else if ((argument_count == 2 && strcmp(arguments[1], "-p") != 0) ||
+                   (argument_count == 3 && strcmp(arguments[1], "-p") == 0)) {
+            const char *name = arguments[argument_count - 1];
+            if (theme_select_profile(name)) {
                 theme_load(theme, "theme.conf");
-                notify_profile_changed(arguments[2]);
-                printf("Perfil seleccionado: %s\n", arguments[2]);
+                notify_profile_changed(name);
+                printf("Perfil seleccionado: %s\n", name);
             } else *exit_status = 1;
         } else {
-            fprintf(stderr, "Uso: profile -l | profile -p NOMBRE\n");
+            fprintf(stderr, "Uso: profile -l | profile [-p] NOMBRE\n");
             *exit_status = 2;
         }
         fflush(stdout);
@@ -325,19 +402,35 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_
     }
     if (strcmp(arguments[0], "cd") == 0 || strcmp(arguments[0], "icat") == 0) {
         const char *path = command;
+        int path_index = 1;
 
         path += strspn(path, " \t\r\n");
         path += strcspn(path, " \t\r\n");
         path += strspn(path, " \t\r\n");
-        if (argument_count >= 2 && path[0] == '~' &&
+        if (strcmp(arguments[0], "icat") == 0) {
+            while (path_index < argument_count &&
+                   (strcmp(arguments[path_index], "-w") == 0 || strcmp(arguments[path_index], "--width") == 0 ||
+                    strcmp(arguments[path_index], "-h") == 0 || strcmp(arguments[path_index], "--height") == 0)) {
+                for (int skipped = 0; skipped < 2 && path_index < argument_count; skipped++, path_index++) {
+                    path += strcspn(path, " \t\r\n");
+                    path += strspn(path, " \t\r\n");
+                }
+            }
+            if (path_index < argument_count && strcmp(arguments[path_index], "--") == 0) {
+                path += strcspn(path, " \t\r\n");
+                path += strspn(path, " \t\r\n");
+                path_index++;
+            }
+        }
+        if (argument_count > path_index && path[0] == '~' &&
             (path[1] == '/' || path[1] == '\0' || isspace((unsigned char)path[1]))) {
             const char *home = getenv("HOME");
 
             if (home != NULL && home[0] != '\0') {
-                char *expanded = arguments[1][1] == '/'
-                    ? g_build_filename(home, arguments[1] + 2, NULL) : g_strdup(home);
-                g_free(arguments[1]);
-                arguments[1] = expanded;
+                char *expanded = arguments[path_index][1] == '/'
+                    ? g_build_filename(home, arguments[path_index] + 2, NULL) : g_strdup(home);
+                g_free(arguments[path_index]);
+                arguments[path_index] = expanded;
             }
         }
     }

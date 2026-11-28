@@ -154,6 +154,20 @@ static void test_live_ports(void)
     g_assert_cmpint(getsockname(udp, (struct sockaddr *)&address, &address_length), ==, 0);
     udp_detail = g_strdup_printf("udp 127.0.0.1:%u", ntohs(address.sin_port));
     test_proc_root = "/proc";
+    {
+        gboolean complete;
+        guint socket_count;
+        GPtrArray *owners = find_port_owners(ntohs(address.sin_port), &complete, &socket_count);
+        gboolean found = FALSE;
+        for (guint index = 0; index < owners->len; index++) {
+            Process *owner = g_ptr_array_index(owners, index);
+            if (strcmp(owner->pid, pid) == 0) found = TRUE;
+        }
+        g_assert_true(found);
+        g_assert_true(complete);
+        g_assert_cmpuint(socket_count, >, 0);
+        g_ptr_array_unref(owners);
+    }
     process = read_process(pid);
     g_assert_nonnull(process);
     view.processes = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, free_process);
@@ -168,6 +182,116 @@ static void test_live_ports(void)
     g_free(tcp_detail);
     g_free(udp_detail);
     g_free(pid);
+}
+
+static void test_live_tcp_traffic(void)
+{
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t address_length = sizeof(address);
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    int server;
+    char buffer[8];
+    GHashTable *samples;
+    GHashTableIter iterator;
+    gpointer value;
+    gboolean found = FALSE;
+    MonView view = {.panel = PANEL_PORT};
+    g_assert_cmpint(listener, >=, 0);
+    g_assert_cmpint(client, >=, 0);
+    g_assert_cmpint(bind(listener, (struct sockaddr *)&address, sizeof(address)), ==, 0);
+    g_assert_cmpint(listen(listener, 1), ==, 0);
+    g_assert_cmpint(getsockname(listener, (struct sockaddr *)&address, &address_length), ==, 0);
+    g_assert_cmpint(connect(client, (struct sockaddr *)&address, sizeof(address)), ==, 0);
+    server = accept(listener, NULL, NULL);
+    g_assert_cmpint(server, >=, 0);
+    sample_ports(&view);
+    g_assert_cmpint(write(client, "traffic", 7), ==, 7);
+    g_assert_cmpint(read(server, buffer, sizeof(buffer)), ==, 7);
+    samples = read_tcp_traffic();
+    g_assert_nonnull(samples);
+    g_hash_table_iter_init(&iterator, samples);
+    while (g_hash_table_iter_next(&iterator, NULL, &value)) {
+        MonTcpTraffic *sample = value;
+        if (sample->port == ntohs(address.sin_port) && sample->received >= 7) found = TRUE;
+    }
+    g_assert_true(found);
+    g_hash_table_unref(samples);
+    sample_ports(&view);
+    found = FALSE;
+    for (guint index = 0; index < view.extra_lines->len; index++) {
+        guint port;
+        double received, acknowledged;
+        const char *line = g_ptr_array_index(view.extra_lines, index);
+        if (sscanf(line, "%u %lf %lf", &port, &received, &acknowledged) == 3 &&
+            port == ntohs(address.sin_port) && received > 0) found = TRUE;
+    }
+    g_assert_true(found);
+    view_free(&view);
+    close(server);
+    close(client);
+    close(listener);
+}
+
+static void add_tcp_traffic_fixture(GHashTable *samples, const char *identity, guint port, guint64 received, guint64 acknowledged)
+{
+    MonTcpTraffic *sample = g_new0(MonTcpTraffic, 1);
+    sample->port = port;
+    sample->received = received;
+    sample->acknowledged = acknowledged;
+    g_hash_table_insert(samples, g_strdup(identity), sample);
+}
+
+static GHashTable *tcp_traffic_fixture(void)
+{
+    return g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+}
+
+static void test_tcp_traffic_rates(void)
+{
+    MonView view = {0};
+    GHashTable *samples = tcp_traffic_fixture();
+    char *expected;
+    view.extra_lines = g_ptr_array_new_with_free_func(g_free);
+    add_tcp_traffic_fixture(samples, "first", 8080, 100, 200);
+    add_tcp_traffic_fixture(samples, "second", 8080, 50, 20);
+    add_tcp_traffic_fixture(samples, "closed", 8080, 5000, 5000);
+    append_tcp_traffic(&view, samples, G_USEC_PER_SEC);
+    expected = g_strdup_printf("%-12u %14s %14s", 8080, "-", "-");
+    g_assert_cmpstr(g_ptr_array_index(view.extra_lines, 2), ==, expected);
+    g_free(expected);
+    g_ptr_array_set_size(view.extra_lines, 0);
+    samples = tcp_traffic_fixture();
+    add_tcp_traffic_fixture(samples, "first", 8080, 140, 280);
+    add_tcp_traffic_fixture(samples, "second", 8080, 90, 80);
+    add_tcp_traffic_fixture(samples, "new", 8080, 900, 900);
+    add_tcp_traffic_fixture(samples, "fresh", 9000, 500, 500);
+    append_tcp_traffic(&view, samples, 3 * G_USEC_PER_SEC);
+    expected = g_strdup_printf("%-12u %14.0f %14.0f", 8080, 40.0, 70.0);
+    g_assert_cmpstr(g_ptr_array_index(view.extra_lines, 2), ==, expected);
+    g_free(expected);
+    expected = g_strdup_printf("%-12u %14s %14s", 9000, "-", "-");
+    g_assert_cmpstr(g_ptr_array_index(view.extra_lines, 3), ==, expected);
+    g_free(expected);
+    g_ptr_array_set_size(view.extra_lines, 0);
+    samples = tcp_traffic_fixture();
+    add_tcp_traffic_fixture(samples, "first", 8080, 1, 1);
+    append_tcp_traffic(&view, samples, 4 * G_USEC_PER_SEC);
+    expected = g_strdup_printf("%-12u %14s %14s", 8080, "-", "-");
+    g_assert_cmpstr(g_ptr_array_index(view.extra_lines, 2), ==, expected);
+    g_free(expected);
+    g_ptr_array_set_size(view.extra_lines, 0);
+    append_tcp_traffic(&view, NULL, 4 * G_USEC_PER_SEC);
+    g_assert_nonnull(strstr(g_ptr_array_index(view.extra_lines, 1), "unavailable"));
+    g_assert_null(view.tcp_previous);
+    g_ptr_array_set_size(view.extra_lines, 0);
+    samples = tcp_traffic_fixture();
+    add_tcp_traffic_fixture(samples, "first", 8080, 150, 300);
+    append_tcp_traffic(&view, samples, 5 * G_USEC_PER_SEC);
+    expected = g_strdup_printf("%-12u %14s %14s", 8080, "-", "-");
+    g_assert_cmpstr(g_ptr_array_index(view.extra_lines, 2), ==, expected);
+    g_free(expected);
+    view_free(&view);
 }
 
 static void test_process_ports(void)
@@ -1174,7 +1298,9 @@ static void test_arguments(void)
     char *unknown[] = {"mon", "unknown", NULL};
     char *invalid[] = {"mon", "-t", "-1", NULL};
     char *extra[] = {"mon", "cpu", "extra", NULL};
+    char *proc_extra[] = {"mon", "proc", "extra", NULL};
     char *help[] = {"mon", "-h", NULL};
+    char *navigation[] = {"mon", "-h", "-n", NULL};
     char *once[] = {"mon", "-1", NULL};
     FILE *output;
     int saved;
@@ -1182,10 +1308,19 @@ static void test_arguments(void)
     g_assert_cmpint(mon_run(2, unknown, &theme), ==, 2);
     g_assert_cmpint(mon_run(3, invalid, &theme), ==, 2);
     g_assert_cmpint(mon_run(3, extra, &theme), ==, 2);
+    g_assert_cmpint(mon_run(3, proc_extra, &theme), ==, 2);
     output = capture_start(&saved);
     g_assert_cmpint(mon_run(2, help, &theme), ==, 0);
     text = capture_end(output, saved);
     g_assert_nonnull(strstr(text, "mon cpu"));
+    g_assert_nonnull(strstr(text, "mon -h -n"));
+    g_assert_nonnull(strstr(text, "proc"));
+    g_assert_null(strstr(text, "Ctrl+T"));
+    g_free(text);
+    output = capture_start(&saved);
+    g_assert_cmpint(mon_run(3, navigation, &theme), ==, 0);
+    text = capture_end(output, saved);
+    g_assert_nonnull(strstr(text, "Ctrl+T"));
     g_free(text);
     output = capture_start(&saved);
     g_assert_cmpint(mon_run(2, once, &theme), ==, 0);
@@ -1194,16 +1329,162 @@ static void test_arguments(void)
     g_free(text);
 }
 
+static void test_network(void)
+{
+    MonView view = {.panel = PANEL_NET};
+    char *arguments[] = {"mon", "net", NULL};
+    FILE *output;
+    int saved;
+    char *text;
+    fixture(test_proc_root, "net/dev", "Inter-| Receive | Transmit\n eth0: 1000 2 3 0 0 0 0 0 2000 4 5 0 0 0 0 0\n");
+    fixture(test_proc_root, "net/tcp", " 0: 0100007F:1F90 0100007F:0035 01\n");
+    fixture(test_proc_root, "net/tcp6", "");
+    fixture(test_sys_root, "class/net/eth0/operstate", "up\n");
+    sample_network(&view);
+    g_assert_cmpuint(view.extra_lines->len, ==, 3);
+    g_assert_nonnull(strstr(g_ptr_array_index(view.extra_lines, 1), "eth0"));
+    g_assert_nonnull(strstr(g_ptr_array_index(view.extra_lines, 1), "up"));
+    g_assert_nonnull(strstr(g_ptr_array_index(view.extra_lines, 2), "TCP established: 1"));
+    view.extra_time -= G_USEC_PER_SEC;
+    fixture(test_proc_root, "net/dev", "eth0: 2000 2 3 0 0 0 0 0 4000 4 5 0 0 0 0 0\n");
+    sample_network(&view);
+    text = g_ptr_array_index(view.extra_lines, 1);
+    g_assert_null(strstr(text, "          -"));
+    view_free(&view);
+    output = capture_start(&saved);
+    g_assert_cmpint(mon_run(2, arguments, &theme), ==, 0);
+    text = capture_end(output, saved);
+    g_assert_nonnull(strstr(text, "eth0"));
+    g_assert_null(strchr(text, '\033'));
+    g_free(text);
+}
+
+static void test_language(void)
+{
+    char *path = g_build_filename(test_proc_root, "mon-language.ini", NULL);
+    char *help[] = {"mon", "-h", NULL};
+    FILE *output;
+    int saved;
+    char *text;
+    fixture(test_proc_root, "mon-language.ini", "[mon]\nhelp=Ayuda personalizada\\nSegunda línea\nnet_title=Red\n");
+    g_setenv("NIEVES_MON_LANGUAGE_FILE", path, TRUE);
+    output = capture_start(&saved);
+    g_assert_cmpint(mon_run(2, help, &theme), ==, 0);
+    text = capture_end(output, saved);
+    g_assert_nonnull(strstr(text, "Ayuda personalizada\nSegunda línea"));
+    g_assert_cmpstr(MON_TEXT_NET_TITLE, ==, "Red");
+    g_assert_cmpstr(MON_TEXT_DISK_TITLE, ==, "Disks and filesystems");
+    g_free(text);
+    g_unsetenv("NIEVES_MON_LANGUAGE_FILE");
+    mon_language_load();
+    g_free(path);
+}
+
+static void test_extra_views(void)
+{
+    MonView view = {.panel = PANEL_DISK};
+    char *fd_directory, *fd_path, *text;
+    char *disk[] = {"mon", "disk", NULL};
+    char *temp[] = {"mon", "temp", NULL};
+    char *port[] = {"mon", "port", NULL};
+    FILE *output;
+    int saved;
+    gboolean found = FALSE;
+    fixture(test_proc_root, "diskstats", "8 0 sda 10 0 100 50 20 0 200 100 0 0 0\n");
+    fixture(test_proc_root, "self/mounts", "/dev/sda /tmp ext4 rw 0 0\n");
+    sample_disk(&view);
+    view.extra_time -= G_USEC_PER_SEC;
+    fixture(test_proc_root, "diskstats", "8 0 sda 20 0 120 70 30 0 240 130 0 0 0\n");
+    sample_disk(&view);
+    g_assert_nonnull(strstr(g_ptr_array_index(view.extra_lines, 1), "sda"));
+    g_assert_nonnull(strstr(g_ptr_array_index(view.extra_lines, 1), "2.0"));
+    g_assert_nonnull(strstr(g_ptr_array_index(view.extra_lines, 1), "3.0"));
+    g_assert_nonnull(strstr(g_ptr_array_index(view.extra_lines, 3), "/tmp"));
+    view_free(&view);
+    memset(&view, 0, sizeof(view));
+    view.panel = PANEL_TEMP;
+    fixture(test_sys_root, "class/hwmon/hwmon98/name", "test-sensors\n");
+    fixture(test_sys_root, "class/hwmon/hwmon98/temp1_input", "-5000\n");
+    fixture(test_sys_root, "class/hwmon/hwmon98/fan1_input", "1234\n");
+    fixture(test_sys_root, "class/thermal/thermal_zone98/type", "test-zone\n");
+    fixture(test_sys_root, "class/thermal/thermal_zone98/temp", "43000\n");
+    sample_temperature(&view);
+    for (guint index = 0; index < view.extra_lines->len; index++) {
+        const char *line = g_ptr_array_index(view.extra_lines, index);
+        if (strstr(line, "test-sensors temp1: -5.0 C")) found = TRUE;
+    }
+    g_assert_true(found);
+    text = render_frame(&view, &theme, 80, 24);
+    g_assert_nonnull(strstr(text, "test-sensors"));
+    g_assert_nonnull(strstr(text, "NIEVES MON"));
+    g_assert_nonnull(strstr(text, "╭─ Temperatures"));
+    g_assert_nonnull(strstr(text, "╰"));
+    g_free(text);
+    {
+        const guint widths[] = {40, 60, 80, 120};
+        for (guint panel = PANEL_NET; panel <= PANEL_PORT; panel++) {
+            view.panel = panel;
+            for (guint width_index = 0; width_index < G_N_ELEMENTS(widths); width_index++) {
+                char **rows;
+                guint width = widths[width_index];
+                text = render_frame(&view, &theme, width, 24);
+                rows = g_strsplit(text + strlen("\033[H"), "\r\n", -1);
+                g_assert_cmpuint(g_strv_length(rows), ==, 24);
+                for (guint row = 0; row < 24; row++) g_assert_cmpuint(visible_width(rows[row]), ==, width);
+                if (width >= 60) {
+                    g_assert_nonnull(strstr(text, "╭"));
+                    g_assert_nonnull(strstr(text, "╰"));
+                } else g_assert_null(strstr(text, "╭"));
+                g_strfreev(rows);
+                g_free(text);
+            }
+        }
+    }
+    view_free(&view);
+    process_stat("17890", "port-owner", 1, 10, 123);
+    fixture(test_proc_root, "net/tcp", " 0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 987654\n");
+    fd_directory = g_build_filename(test_proc_root, "17890", "fd", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(fd_directory, 0700), ==, 0);
+    fd_path = g_build_filename(fd_directory, "4", NULL);
+    g_assert_cmpint(symlink("socket:[987654]", fd_path), ==, 0);
+    g_free(fd_path);
+    fd_path = g_build_filename(fd_directory, "5", NULL);
+    g_assert_cmpint(symlink("socket:[987654]", fd_path), ==, 0);
+    g_free(fd_path); g_free(fd_directory);
+    for (guint index = 0; index < 3; index++) {
+        char **arguments = index == 0 ? disk : index == 1 ? temp : port;
+        output = capture_start(&saved);
+        g_assert_cmpint(mon_run(2, arguments, &theme), ==, 0);
+        text = capture_end(output, saved);
+        g_assert_null(strchr(text, '\033'));
+        if (index == 0) g_assert_nonnull(strstr(text, "sda"));
+        if (index == 1) g_assert_nonnull(strstr(text, "test-sensors"));
+        if (index == 2) {
+            g_assert_nonnull(strstr(text, "127.0.0.1:8080"));
+            g_assert_nonnull(strstr(text, "17890 port-owner"));
+            g_assert_null(strstr(text, "17890 port-owner, 17890 port-owner"));
+            g_assert_nonnull(strstr(text, "TCP traffic (approximate); UDP: unavailable"));
+        }
+        g_free(text);
+    }
+}
+
 static void test_system_and_top(void)
 {
     char *top[] = {"mon", "--top", "1", NULL};
     char *top_default[] = {"mon", "-t", NULL};
+    char *proc[] = {"mon", "proc", NULL};
     FILE *output;
     int saved;
     char *text, **lines;
     fixture(test_proc_root, "uptime", "273600.00 0.00\n");
     process_stat("10", "parent", 1, 10, 123);
     process_stat("11", "child", 10, 10, 456);
+    for (guint index = 0; index < 12; index++) {
+        char *pid = g_strdup_printf("%u", 20000 + index);
+        process_stat(pid, "extra-process", 1, 10, 123);
+        g_free(pid);
+    }
     fixture(test_proc_root, "10/status", "Threads:\t2\n");
     fixture(test_proc_root, "11/status", "Threads:\t1\n");
     output = capture_start(&saved);
@@ -1218,6 +1499,16 @@ static void test_system_and_top(void)
     lines = g_strsplit(text, "\n", -1);
     g_assert_cmpuint(g_strv_length(lines), ==, 3);
     g_assert_null(strchr(text, '\033'));
+    g_strfreev(lines);
+    g_free(text);
+    output = capture_start(&saved);
+    g_assert_cmpint(mon_run(2, proc, &theme), ==, 0);
+    text = capture_end(output, saved);
+    g_assert_nonnull(strstr(text, "parent"));
+    g_assert_nonnull(strstr(text, "child"));
+    g_assert_null(strchr(text, '\033'));
+    lines = g_strsplit(text, "\n", -1);
+    g_assert_cmpuint(g_strv_length(lines), >=, 16);
     g_strfreev(lines);
     g_free(text);
     output = capture_start(&saved);
@@ -1243,6 +1534,75 @@ static char *read_until(int descriptor, const char *marker, gint64 timeout)
         g_string_append_len(output, buffer, length);
     }
     return g_string_free(output, FALSE);
+}
+
+static void test_killport(void)
+{
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t address_length = sizeof(address);
+    char *saved_root = test_proc_root;
+    char *port;
+    int listener = socket(AF_INET, SOCK_STREAM, 0), status;
+    pid_t service, second_service;
+    g_assert_cmpint(listener, >=, 0);
+    g_assert_cmpint(bind(listener, (struct sockaddr *)&address, sizeof(address)), ==, 0);
+    g_assert_cmpint(listen(listener, 1), ==, 0);
+    g_assert_cmpint(getsockname(listener, (struct sockaddr *)&address, &address_length), ==, 0);
+    port = g_strdup_printf("%u", ntohs(address.sin_port));
+    service = fork();
+    g_assert_cmpint(service, >=, 0);
+    if (service == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        for (;;) pause();
+    }
+    second_service = fork();
+    g_assert_cmpint(second_service, >=, 0);
+    if (second_service == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        for (;;) pause();
+    }
+    close(listener);
+    test_proc_root = "/proc";
+    for (guint attempt = 0; attempt < 3; attempt++) {
+        int master = posix_openpt(O_RDWR | O_NOCTTY), slave;
+        pid_t command;
+        char *text;
+        g_assert_cmpint(master, >=, 0);
+        g_assert_cmpint(grantpt(master), ==, 0);
+        g_assert_cmpint(unlockpt(master), ==, 0);
+        slave = open(ptsname(master), O_RDWR | O_NOCTTY);
+        g_assert_cmpint(slave, >=, 0);
+        command = fork();
+        g_assert_cmpint(command, >=, 0);
+        if (command == 0) {
+            char *arguments[] = {"killport", port, NULL};
+            int result;
+            close(master);
+            if (dup2(slave, STDIN_FILENO) < 0 || dup2(slave, STDOUT_FILENO) < 0 || dup2(slave, STDERR_FILENO) < 0) _exit(125);
+            close(slave);
+            result = killport_run(2, arguments, &theme);
+            _exit(result);
+        }
+        close(slave);
+        text = read_until(master, attempt == 0 ? "varios procesos" : "[s/N]", 8000000);
+        g_assert_nonnull(strstr(text, attempt == 0 ? "varios procesos" : "[s/N]"));
+        g_free(text);
+        if (attempt != 0) g_assert_cmpint(write(master, attempt == 1 ? "n\n" : "s\n", 2), ==, 2);
+        g_assert_cmpint(waitpid(command, &status, 0), ==, command);
+        g_assert_true(WIFEXITED(status));
+        g_assert_cmpint(WEXITSTATUS(status), ==, attempt == 0 ? 1 : 0);
+        close(master);
+        if (attempt == 0) {
+            g_assert_cmpint(kill(second_service, SIGTERM), ==, 0);
+            g_assert_cmpint(waitpid(second_service, &status, 0), ==, second_service);
+        }
+        if (attempt < 2) g_assert_cmpint(waitpid(service, &status, WNOHANG), ==, 0);
+    }
+    g_assert_cmpint(waitpid(service, &status, 0), ==, service);
+    g_assert_true(WIFSIGNALED(status));
+    g_assert_cmpint(WTERMSIG(status), ==, SIGTERM);
+    test_proc_root = saved_root;
+    g_free(port);
 }
 
 static void test_interactive_refresh(void)
@@ -1303,6 +1663,49 @@ static void test_interactive_refresh(void)
     g_assert_cmpint(write(master, "exit\r", 5), ==, 5);
     close(master);
     g_assert_cmpint(waitpid(child, NULL, 0), ==, child);
+}
+
+static void test_extra_interactive(void)
+{
+    static const char *names[] = {"net", "disk", "temp", "port", "proc"};
+    static const char *titles[] = {"Network interfaces", "Disks and filesystems",
+                                   "Temperatures, fans and batteries", "Ports and TCP traffic", "Processes"};
+    for (guint index = 0; index < G_N_ELEMENTS(names); index++) {
+        int master = posix_openpt(O_RDWR | O_NOCTTY), slave, status;
+        struct winsize size = {24, 80, 0, 0};
+        pid_t child;
+        char *text;
+        g_assert_cmpint(master, >=, 0);
+        g_assert_cmpint(grantpt(master), ==, 0);
+        g_assert_cmpint(unlockpt(master), ==, 0);
+        slave = open(ptsname(master), O_RDWR | O_NOCTTY);
+        g_assert_cmpint(slave, >=, 0);
+        g_assert_cmpint(ioctl(slave, TIOCSWINSZ, &size), ==, 0);
+        child = fork();
+        g_assert_cmpint(child, >=, 0);
+        if (child == 0) {
+            char *arguments[] = {"mon", (char *)names[index], NULL};
+            int result;
+            close(master);
+            if (dup2(slave, STDIN_FILENO) < 0 || dup2(slave, STDOUT_FILENO) < 0) _exit(125);
+            if (slave > STDERR_FILENO) close(slave);
+            result = mon_run(2, arguments, &theme);
+            _exit(result);
+        }
+        close(slave);
+        text = read_until(master, index + 1 == G_N_ELEMENTS(names) ? "Processes" : "interval", 5000000);
+        g_assert_nonnull(strstr(text, titles[index]));
+        g_assert_nonnull(strstr(text, "\033[?1049h"));
+        g_free(text);
+        g_assert_cmpint(write(master, "\033[B q", 5), ==, 5);
+        text = read_until(master, "\033[?1049l", 5000000);
+        g_assert_nonnull(strstr(text, "\033[?25h\033[?1049l"));
+        g_free(text);
+        g_assert_cmpint(waitpid(child, &status, 0), ==, child);
+        g_assert_true(WIFEXITED(status));
+        g_assert_cmpint(WEXITSTATUS(status), ==, 0);
+        close(master);
+    }
 }
 
 static void test_live_data(void)
@@ -1888,6 +2291,9 @@ int main(int argc, char **argv)
     g_test_add_func("/mon/socket-tables", test_socket_tables);
     g_test_add_func("/mon/port-format", test_port_format);
     g_test_add_func("/mon/live-ports", test_live_ports);
+    g_test_add_func("/mon/killport", test_killport);
+    g_test_add_func("/mon/live-tcp-traffic", test_live_tcp_traffic);
+    g_test_add_func("/mon/tcp-traffic-rates", test_tcp_traffic_rates);
     g_test_add_func("/mon/process-ports", test_process_ports);
     g_test_add_func("/mon/gpu", test_gpu);
     g_test_add_func("/mon/processes", test_processes);
@@ -1897,9 +2303,13 @@ int main(int argc, char **argv)
     g_test_add_func("/mon/process-column-sort", test_process_column_sort);
     g_test_add_func("/mon/theme-tty", test_theme_and_tty);
     g_test_add_func("/mon/arguments", test_arguments);
+    g_test_add_func("/mon/network", test_network);
+    g_test_add_func("/mon/language", test_language);
+    g_test_add_func("/mon/extra-views", test_extra_views);
     g_test_add_func("/mon/system-top", test_system_and_top);
     g_test_add_func("/mon/interactive-refresh", test_interactive_refresh);
     g_test_add_func("/mon/live-data", test_live_data);
+    g_test_add_func("/mon/extra-interactive", test_extra_interactive);
     g_test_add_func("/mon/sensors-frame", test_sensors_and_frame);
     g_test_add_func("/mon/history-thresholds", test_history_and_thresholds);
     g_test_add_func("/mon/interactive-controls", test_interactive_controls);

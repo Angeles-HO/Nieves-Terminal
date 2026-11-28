@@ -1,0 +1,226 @@
+#include "fnote.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <glib/gstdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static gboolean valid_project(const char *cwd)
+{
+    return cwd != NULL && g_path_is_absolute(cwd) && g_utf8_validate(cwd, -1, NULL) &&
+           strchr(cwd, '\n') == NULL && strchr(cwd, '\r') == NULL && strstr(cwd, "-->") == NULL;
+}
+
+char *fnote_project_directory(const char *base, const char *cwd)
+{
+    char *name, *directory, *result;
+    if (base == NULL || !g_path_is_absolute(base) || !valid_project(cwd)) return NULL;
+    name = g_path_get_basename(cwd);
+    directory = g_strconcat(name, "-fnote", NULL);
+    result = g_build_filename(base, directory, NULL);
+    g_free(directory);
+    g_free(name);
+    return result;
+}
+
+static char *fnote_config_value(const char *key)
+{
+    const char *config_home = g_getenv("XDG_CONFIG_HOME");
+    char *config_dir, *path, *contents = NULL, *result = NULL;
+    if (config_home != NULL && g_path_is_absolute(config_home)) config_dir = g_strdup(config_home);
+    else config_dir = g_build_filename(g_get_home_dir(), ".config", NULL);
+    path = g_build_filename(config_dir, "nieves-terminal", "nieves.conf", NULL);
+    if (g_file_get_contents(path, &contents, NULL, NULL)) {
+        char **lines = g_strsplit(contents, "\n", -1);
+        for (guint index = 0; lines[index] != NULL; index++) {
+            char *line = g_strstrip(lines[index]);
+            char *separator = strchr(line, '=');
+            if (separator == NULL || *line == '#') continue;
+            *separator = '\0';
+            if (strcmp(g_strstrip(line), key) == 0) {
+                char *value = g_strstrip(separator + 1);
+                g_free(result);
+                result = g_strdup(value);
+            }
+        }
+        g_strfreev(lines);
+    }
+    g_free(contents);
+    g_free(path);
+    g_free(config_dir);
+    return result;
+}
+
+char *fnote_base_directory(void)
+{
+    char *result = fnote_config_value("fnote_dir");
+    const char *desktop = g_get_user_special_dir(G_USER_DIRECTORY_DESKTOP);
+    if (result != NULL && !g_path_is_absolute(result)) g_clear_pointer(&result, g_free);
+    if (result == NULL && desktop != NULL) result = g_strdup(desktop);
+    return result;
+}
+
+gboolean fnote_open_in_tab(void)
+{
+    char *value = fnote_config_value("fnote_open");
+    gboolean result = g_strcmp0(value, "tab") == 0;
+    g_free(value);
+    return result;
+}
+
+static gint compare_paths(gconstpointer first, gconstpointer second)
+{
+    return g_strcmp0(*(char * const *)first, *(char * const *)second);
+}
+
+GPtrArray *fnote_list(const char *base, const char *cwd, GError **error)
+{
+    GPtrArray *notes = g_ptr_array_new_with_free_func(g_free);
+    char *directory = fnote_project_directory(base, cwd);
+    GDir *dir;
+    GError *local_error = NULL;
+    const char *name;
+    if (directory == NULL) {
+        g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Directorio o proyecto inválido");
+        g_ptr_array_unref(notes);
+        return NULL;
+    }
+    dir = g_dir_open(directory, 0, &local_error);
+    if (dir == NULL) {
+        if (g_error_matches(local_error, G_FILE_ERROR, G_FILE_ERROR_NOENT))
+            g_clear_error(&local_error);
+        else {
+            g_propagate_error(error, local_error);
+            g_ptr_array_unref(notes);
+            notes = NULL;
+        }
+        g_free(directory);
+        return notes;
+    }
+    while ((name = g_dir_read_name(dir)) != NULL) {
+        if (g_str_has_suffix(name, ".md")) {
+            char *path = g_build_filename(directory, name, NULL);
+            char *text = fnote_read(path, cwd, NULL);
+            if (text != NULL) g_ptr_array_add(notes, path);
+            else g_free(path);
+            g_free(text);
+        }
+    }
+    g_dir_close(dir);
+    g_free(directory);
+    g_ptr_array_sort(notes, compare_paths);
+    return notes;
+}
+
+gboolean fnote_write(const char *path, const char *cwd, const char *text, GError **error)
+{
+    char *directory, *contents;
+    gboolean result;
+    if (path == NULL || !g_path_is_absolute(path) || !valid_project(cwd) || text == NULL ||
+        !g_utf8_validate(text, -1, NULL) || strlen(text) > FNOTE_MAX_BYTES) {
+        g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Nota o proyecto inválido, o nota mayor de 10 MB");
+        return FALSE;
+    }
+    directory = g_path_get_dirname(path);
+    if (g_mkdir_with_parents(directory, 0700) != 0) {
+        g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno), "%s", g_strerror(errno));
+        g_free(directory);
+        return FALSE;
+    }
+    g_free(directory);
+    contents = g_strdup_printf("<!-- fnote: %s -->\n%s", cwd, text);
+    result = g_file_set_contents_full(path, contents, -1,
+        G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE, 0600, error);
+    g_free(contents);
+    return result;
+}
+
+char *fnote_read(const char *path, const char *cwd, GError **error)
+{
+    char *contents = NULL, *header, *text = NULL;
+    int descriptor;
+    struct stat status;
+    gsize length = 0, capacity;
+    if (path == NULL || !g_path_is_absolute(path) || !valid_project(cwd)) {
+        g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Ruta o proyecto inválido");
+        return NULL;
+    }
+    header = g_strdup_printf("<!-- fnote: %s -->\n", cwd);
+    capacity = strlen(header) + FNOTE_MAX_BYTES + 1;
+    descriptor = g_open(path, O_RDONLY | O_NONBLOCK, 0);
+    if (descriptor < 0) {
+        g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno), "%s", g_strerror(errno));
+        g_free(header);
+        return NULL;
+    }
+    if (fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode)) {
+        g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "La nota no es un archivo regular");
+        close(descriptor);
+        g_free(header);
+        return NULL;
+    }
+    contents = g_malloc(capacity + 1);
+    while (length < capacity) {
+        ssize_t count = read(descriptor, contents + length, capacity - length);
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) {
+            g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno), "%s", g_strerror(errno));
+            close(descriptor);
+            g_free(contents);
+            g_free(header);
+            return NULL;
+        }
+        if (count == 0) break;
+        length += (gsize)count;
+    }
+    close(descriptor);
+    contents[length] = '\0';
+    if (length < strlen(header) || length - strlen(header) > FNOTE_MAX_BYTES ||
+        memchr(contents, '\0', length) != NULL || !g_utf8_validate(contents, length, NULL) ||
+        !g_str_has_prefix(contents, header)) {
+        g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Nota inválida o de otro proyecto");
+    } else text = g_strdup(contents + strlen(header));
+    g_free(header);
+    g_free(contents);
+    return text;
+}
+
+char *fnote_read_project(const char *path, GError **error)
+{
+    static const char prefix[] = "<!-- fnote: ";
+    char header[8192], *end, *project = NULL;
+    struct stat status;
+    ssize_t count;
+    int descriptor;
+    if (path == NULL || !g_path_is_absolute(path)) {
+        g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Ruta de nota inválida");
+        return NULL;
+    }
+    descriptor = g_open(path, O_RDONLY | O_NONBLOCK, 0);
+    if (descriptor < 0) {
+        g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno), "%s", g_strerror(errno));
+        return NULL;
+    }
+    if (fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode)) {
+        close(descriptor);
+        g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "La nota no es un archivo regular");
+        return NULL;
+    }
+    do count = read(descriptor, header, sizeof(header) - 1); while (count < 0 && errno == EINTR);
+    close(descriptor);
+    if (count < 0) {
+        g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno), "%s", g_strerror(errno));
+        return NULL;
+    }
+    header[count] = '\0';
+    end = strchr(header, '\n');
+    if (end != NULL && g_str_has_prefix(header, prefix) && end - header >= (gssize)sizeof(prefix) + 3 &&
+        memcmp(end - 4, " -->", 4) == 0 && memchr(header, '\0', end - header) == NULL) {
+        project = g_strndup(header + sizeof(prefix) - 1, (end - 4) - (header + sizeof(prefix) - 1));
+        if (!valid_project(project)) g_clear_pointer(&project, g_free);
+    }
+    if (project == NULL) g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Encabezado de nota inválido");
+    return project;
+}

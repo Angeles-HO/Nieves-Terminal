@@ -29,9 +29,9 @@ struct Preferences {
     GtkWidget *profile;
     GtkWidget *font;
     GtkWidget *error;
-    ColorControl colors[16];
+    ColorControl colors[16 + REQ_COLOR_COUNT];
     size_t color_count;
-    ValueControl values[9];
+    ValueControl values[10];
     size_t value_count;
     gboolean updating;
     gboolean font_valid;
@@ -314,6 +314,8 @@ static void apply_clicked(GtkButton *button, gpointer data)
     preferences->state->theme = preferences->draft;
     app_apply_terminal_theme(preferences->terminal, &preferences->draft);
     app_apply_window_opacity(preferences->parent, &preferences->draft);
+    if (preferences->state->apply_rest_theme != NULL)
+        preferences->state->apply_rest_theme(preferences->parent, &preferences->draft);
     gtk_window_set_default_size(preferences->parent, preferences->draft.window_width,
                                 preferences->draft.window_height);
     gtk_label_set_text(GTK_LABEL(preferences->error), "Perfil guardado.");
@@ -431,6 +433,22 @@ void preferences_open(GtkWindow *parent, VteTerminal *terminal, PreferencesState
     scroll = gtk_scrolled_window_new();
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), grid);
     gtk_notebook_append_page(GTK_NOTEBOOK(notebook), scroll, gtk_label_new("ls"));
+
+    grid = new_grid();
+    {
+        static const char *const labels[REQ_COLOR_COUNT] = {
+            "Método", "URL", "Variable", "Cabecera", "Comentario", "Separador", "Enviar",
+            "Estado 2xx", "Estado 3xx", "Estado 4xx", "Estado 5xx", "Clave JSON",
+            "Texto JSON", "Número JSON", "Literal JSON"
+        };
+        for (int index = 0; index < REQ_COLOR_COUNT; index++)
+            add_color(preferences, grid, index, labels[index],
+                      offsetof(Theme, req_colors) + index * THEME_COLOR_LENGTH, TRUE);
+        add_value(preferences, grid, REQ_COLOR_COUNT, "Guardar historial de peticiones", offsetof(Theme, req_history), 0, 0);
+    }
+    scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), grid);
+    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), scroll, gtk_label_new("REST"));
 
     gtk_box_append(GTK_BOX(box), gtk_label_new("Vista previa"));
     preferences->preview = VTE_TERMINAL(vte_terminal_new());

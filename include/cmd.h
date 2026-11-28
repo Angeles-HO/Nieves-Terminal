@@ -20,6 +20,9 @@ const char *registry_completion_name(size_t index);
 int icat_run(int argc, char **argv, const Theme *theme);
 int alias_run(int argc, char **argv, const Theme *theme);
 int mon_run(int argc, char **argv, const Theme *theme);
+int killport_run(int argc, char **argv, const Theme *theme);
+int fnote_run(int argc, char **argv, const Theme *theme);
+int req_run(int argc, char **argv, const Theme *theme);
 int icat_clear_images(const char *socket_path);
 
 #endif

@@ -1,0 +1,835 @@
+#define main nieves_application_main
+#include "../src/gui.c"
+#undef main
+#include "../src/preferences.c"
+#include <poll.h>
+#include <sys/wait.h>
+
+typedef struct {
+    GMainLoop *loop;
+    GtkWidget *page;
+} PasteTest;
+
+static void test_paste_finished(GObject *source, GAsyncResult *result, gpointer data)
+{
+    PasteTest *test = data;
+    note_paste_received(source, result, g_object_ref(test->page));
+    g_main_loop_quit(test->loop);
+}
+
+static gboolean test_stop_loop(gpointer data)
+{
+    g_main_loop_quit(data);
+    return G_SOURCE_REMOVE;
+}
+
+static void test_layout_frame(void)
+{
+    GMainLoop *loop = g_main_loop_new(NULL, FALSE);
+    g_timeout_add(120, test_stop_loop, loop);
+    g_main_loop_run(loop);
+    g_main_loop_unref(loop);
+}
+
+static void test_rest_link_position(Note *note, guint index)
+{
+    GtkWidget *button = g_ptr_array_index(note->rest_links, index);
+    guint line = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button), "rest-line"));
+    GtkTextIter iter;
+    GdkRectangle location;
+    graphene_point_t from, to;
+    graphene_rect_t bounds;
+    int x, y;
+    gtk_text_buffer_get_iter_at_line(note->buffer, &iter, (int)line - 1);
+    gtk_text_view_get_iter_location(GTK_TEXT_VIEW(note->view), &iter, &location);
+    gtk_text_view_buffer_to_window_coords(GTK_TEXT_VIEW(note->view), GTK_TEXT_WINDOW_WIDGET, location.x, location.y, &x, &y);
+    graphene_point_init(&from, x, y);
+    g_assert_true(gtk_widget_compute_point(note->view, note->rest_overlay, &from, &to));
+    g_test_message("link %u line %u visible %d text y %.1f buffer y %d overlay height %d", index, line,
+                   gtk_widget_get_visible(button), to.y, location.y, gtk_widget_get_height(note->rest_overlay));
+    g_assert_true(gtk_widget_get_visible(button));
+    g_assert_true(gtk_widget_compute_bounds(button, note->rest_overlay, &bounds));
+    g_assert_cmpfloat(fabsf(bounds.origin.y + bounds.size.height - to.y), <, 3.0f);
+}
+
+static void test_shell_request(ImageSession *terminal, const char *command)
+{
+    GError *error = NULL;
+    char *cwd = g_get_current_dir();
+    char *shell_path = g_build_filename(cwd, "build", "nieves-shell", NULL);
+    char *shell_args[] = {shell_path, NULL};
+    char **environment = g_get_environ();
+    GPid shell_pid;
+    int shell_input, shell_status;
+    struct pollfd socket_input;
+    environment = g_environ_setenv(environment, "NIEVES_IMAGE_SOCKET", terminal->socket_path, TRUE);
+    g_assert_true(g_spawn_async_with_pipes("/tmp", shell_args, environment, G_SPAWN_DO_NOT_REAP_CHILD,
+                                          NULL, NULL, &shell_pid, &shell_input, NULL, NULL, &error));
+    g_assert_no_error(error);
+    g_strfreev(environment);
+    g_free(shell_path);
+    g_free(cwd);
+    g_assert_cmpint(write(shell_input, command, strlen(command)), ==, strlen(command));
+    close(shell_input);
+    socket_input.fd = terminal->socket_fd;
+    socket_input.events = POLLIN;
+    socket_input.revents = 0;
+    g_assert_cmpint(poll(&socket_input, 1, 5000), >, 0);
+    g_assert_true(receive_image(terminal->socket_fd, G_IO_IN, terminal));
+    g_assert_cmpint(waitpid(shell_pid, &shell_status, 0), ==, shell_pid);
+    g_spawn_close_pid(shell_pid);
+    g_assert_true(WIFEXITED(shell_status));
+    g_assert_cmpint(WEXITSTATUS(shell_status), ==, 0);
+}
+
+static void test_note_editor(void)
+{
+    GError *error = NULL;
+    char *root = g_dir_make_tmp("nieves-note-gui-XXXXXX", &error);
+    char *config_dir, *config_path, *config, *text, *saved, *draft, *lock;
+    GtkWidget *window, *page, *dialog, *button;
+    GtkNotebook *left, *right;
+    ImageSession *terminal, *session;
+    PreferencesState preferences = {0};
+    GtkTextIter end;
+    GPtrArray *orphans;
+    g_assert_no_error(error);
+    config_dir = g_build_filename(root, "nieves-terminal", NULL);
+    config_path = g_build_filename(config_dir, "nieves.conf", NULL);
+    config = g_strdup_printf("fnote_dir = %s\n", root);
+    g_assert_cmpint(g_mkdir_with_parents(config_dir, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(config_path, config, -1, &error));
+    g_assert_no_error(error);
+    g_setenv("XDG_CONFIG_HOME", root, TRUE);
+    g_setenv("XDG_CACHE_HOME", root, TRUE);
+    g_setenv("XDG_STATE_HOME", root, TRUE);
+    window = gtk_window_new();
+    g_object_ref_sink(window);
+    theme_load(&preferences.theme, "theme.conf");
+    g_object_set_data(G_OBJECT(window), "preferences-state", &preferences);
+    g_signal_connect(window, "close-request", G_CALLBACK(on_window_close_request), NULL);
+    left = create_tab_group(GTK_WINDOW(window));
+    gtk_window_set_child(GTK_WINDOW(window), GTK_WIDGET(left));
+    terminal = g_new0(ImageSession, 1);
+    terminal->socket_fd = -1;
+    terminal->window = GTK_WINDOW(window);
+    terminal->page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    terminal->terminal = g_object_ref_sink(VTE_TERMINAL(vte_terminal_new()));
+    gtk_box_append(GTK_BOX(terminal->page), GTK_WIDGET(terminal->terminal));
+    g_object_set_data_full(G_OBJECT(terminal->page), "nieves-session", terminal, free_image_session);
+    gtk_notebook_append_page(left, terminal->page, create_tab_label(terminal));
+    {
+        GtkWidget *rest_page;
+        ImageSession *rest_session;
+        GtkTextIter highlight_start, highlight_end;
+        char *rest_path = g_build_filename(root, "requests.rest", NULL);
+        g_assert_true(add_note_tab_internal(GTK_WINDOW(window), root, NULL, NULL, NULL, -1, TRUE));
+        right = window_notebook(GTK_WINDOW(window), TRUE);
+        rest_page = gtk_notebook_get_nth_page(right, 0);
+        rest_session = g_object_get_data(G_OBJECT(rest_page), "nieves-session");
+        g_assert_true(GTK_SOURCE_IS_VIEW(rest_session->note->view));
+        g_assert_nonnull(gtk_source_buffer_get_language(GTK_SOURCE_BUFFER(rest_session->note->buffer)));
+        g_strlcpy(preferences.theme.req_colors[REQ_METHOD], "#123456", THEME_COLOR_LENGTH);
+        {
+            Theme loaded;
+            char *profile_dir = g_build_filename(root, "nieves-terminal", "profiles", NULL);
+            char *profile_path = g_build_filename(profile_dir, "rest-test.conf", NULL);
+            preferences.theme.req_history = 0;
+            g_assert_true(theme_save_profile(&preferences.theme, "rest-test"));
+            theme_load(&loaded, profile_path);
+            g_assert_cmpstr(loaded.req_colors[REQ_METHOD], ==, "#123456");
+            g_assert_cmpstr(loaded.req_colors[REQ_URL], ==, "");
+            g_assert_cmpint(loaded.req_history, ==, 0);
+            preferences.theme.req_history = 1;
+            g_assert_cmpint(g_remove(profile_path), ==, 0);
+            g_assert_cmpint(g_rmdir(profile_dir), ==, 0);
+            g_free(profile_path);
+            g_free(profile_dir);
+        }
+        rest_apply_window_theme(GTK_WINDOW(window), &preferences.theme);
+        {
+            GtkSourceStyleScheme *scheme = gtk_source_buffer_get_style_scheme(GTK_SOURCE_BUFFER(rest_session->note->buffer));
+            GtkSourceStyle *style;
+            char *foreground = NULL;
+            g_assert_nonnull(scheme);
+            style = gtk_source_style_scheme_get_style(scheme, "nieves-rest:method");
+            g_assert_nonnull(style);
+            g_object_get(style, "foreground", &foreground, NULL);
+            g_assert_cmpstr(foreground, ==, "#123456");
+            g_free(foreground);
+        }
+        gtk_text_buffer_set_text(rest_session->note->buffer, "GET http://localhost/\n", -1);
+        gtk_text_buffer_get_bounds(rest_session->note->buffer, &highlight_start, &highlight_end);
+        gtk_source_buffer_ensure_highlight(GTK_SOURCE_BUFFER(rest_session->note->buffer), &highlight_start, &highlight_end);
+        {
+            const char *sample = "@base = https://example.com/a?q=1\n# comment\n// comment\n# @name login\nPOST https://example.com/api?q=1\nContent-Type: application/json\n\n{\"ok\":true,\"count\":3}\n";
+            const char *tokens[] = {"@base", "https://example.com/a", "# comment", "// comment", "# @name", "POST", "Content-Type"};
+            const char *classes[] = {"rest-variable", "rest-url", "rest-comment", "rest-comment", "rest-comment", "rest-method", "rest-header"};
+            gtk_text_buffer_set_text(rest_session->note->buffer, sample, -1);
+            gtk_text_buffer_get_bounds(rest_session->note->buffer, &highlight_start, &highlight_end);
+            gtk_source_buffer_ensure_highlight(GTK_SOURCE_BUFFER(rest_session->note->buffer), &highlight_start, &highlight_end);
+            for (guint index = 0; index < G_N_ELEMENTS(tokens); index++) {
+                GtkTextIter iter;
+                gtk_text_buffer_get_iter_at_offset(rest_session->note->buffer, &iter, (int)(strstr(sample, tokens[index]) - sample));
+                g_assert_true(gtk_source_buffer_iter_has_context_class(GTK_SOURCE_BUFFER(rest_session->note->buffer), &iter, classes[index]));
+            }
+            {
+                GtkTextIter iter;
+                GSList *tags;
+                gtk_text_buffer_get_iter_at_offset(rest_session->note->buffer, &iter, (int)(strchr(sample, '=') - sample));
+                tags = gtk_text_iter_get_tags(&iter);
+                g_assert_null(tags);
+                gtk_text_buffer_get_iter_at_offset(rest_session->note->buffer, &iter, (int)(strstr(sample, "/a?q") - sample));
+                g_assert_true(gtk_source_buffer_iter_has_context_class(GTK_SOURCE_BUFFER(rest_session->note->buffer), &iter, "rest-url"));
+                gtk_text_buffer_get_iter_at_offset(rest_session->note->buffer, &iter, (int)(strstr(sample, "\"ok\"") - sample + 1));
+                g_assert_true(gtk_source_buffer_iter_has_context_class(GTK_SOURCE_BUFFER(rest_session->note->buffer), &iter, "string"));
+            }
+            gtk_text_buffer_set_text(rest_session->note->buffer, "GET http://localhost/\n", -1);
+        }
+        g_assert_true(note_save(rest_session->note, &error));
+        g_assert_no_error(error);
+        g_assert_true(g_file_get_contents(rest_path, &text, NULL, &error));
+        g_assert_no_error(error);
+        g_assert_cmpstr(text, ==, "GET http://localhost/\n");
+        g_free(text);
+        request_close_tab(rest_session);
+        g_assert_cmpint(g_remove(rest_path), ==, 0);
+        g_free(rest_path);
+    }
+    g_assert_true(setup_image_socket(terminal));
+    test_shell_request(terminal, "req -e\nexit\n");
+    right = window_notebook(GTK_WINDOW(window), TRUE);
+    page = gtk_notebook_get_nth_page(right, 0);
+    session = g_object_get_data(G_OBJECT(page), "nieves-session");
+    g_assert_true(session->note->is_rest);
+    text = note_text(session->note);
+    g_assert_nonnull(strstr(text, "GET {{base}}/"));
+    g_free(text);
+    request_close_tab(session);
+    test_shell_request(terminal, "fnote\nexit\n");
+    g_assert_false(open_requested_note(terminal, "cwd=/tmp", (uid_t)-1));
+    right = window_notebook(GTK_WINDOW(window), TRUE);
+    g_assert_nonnull(right);
+    page = gtk_notebook_get_nth_page(right, 0);
+    session = g_object_get_data(G_OBJECT(page), "nieves-session");
+    g_assert_nonnull(session->note);
+    gtk_text_buffer_set_text(session->note->buffer, "uno\n\tdos", -1);
+    g_assert_true(session->note->dirty);
+    g_assert_true(note_autosave(session->note));
+    draft = g_strdup(session->note->draft);
+    lock = g_strdup(session->note->lock_path);
+    text = fnote_read(draft, "/tmp", &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(text, ==, "uno\n\tdos");
+    g_free(text);
+    orphans = note_find_orphans();
+    g_assert_cmpuint(orphans->len, ==, 0);
+    g_ptr_array_unref(orphans);
+    close(session->note->lock_fd);
+    session->note->lock_fd = -1;
+    gtk_notebook_remove_page(right, 0);
+    reconcile_tab_groups(GTK_WINDOW(window));
+    orphans = note_find_orphans();
+    g_assert_cmpuint(orphans->len, ==, 1);
+    {
+        NoteRecovery *entry = g_ptr_array_index(orphans, 0);
+        g_assert_cmpstr(entry->text, ==, "uno\n\tdos");
+    }
+    g_ptr_array_unref(orphans);
+    note_offer_recovery(GTK_WINDOW(window));
+    dialog = g_object_get_data(G_OBJECT(window), "nieves-recovery-dialog");
+    g_assert_nonnull(dialog);
+    button = gtk_button_new();
+    g_object_ref_sink(button);
+    note_recover_clicked(GTK_BUTTON(button), dialog);
+    g_object_unref(button);
+    g_assert_null(g_object_get_data(G_OBJECT(window), "nieves-recovery-dialog"));
+    right = window_notebook(GTK_WINDOW(window), TRUE);
+    page = gtk_notebook_get_nth_page(right, 0);
+    session = g_object_get_data(G_OBJECT(page), "nieves-session");
+    g_assert_true(session->note->dirty);
+    {
+        GMainLoop *loop = g_main_loop_new(NULL, FALSE);
+        gtk_window_present(GTK_WINDOW(window));
+        gtk_widget_grab_focus(session->note->view);
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_assert_true(gtk_widget_has_focus(session->note->view));
+        gtk_text_buffer_get_end_iter(session->note->buffer, &end);
+        gtk_text_buffer_place_cursor(session->note->buffer, &end);
+        gdk_clipboard_set_text(gtk_widget_get_clipboard(session->note->view), "\n\tpegado");
+        g_assert_true(note_keys(NULL, GDK_KEY_v, 0, GDK_CONTROL_MASK, session->note));
+        g_timeout_add(200, test_stop_loop, loop);
+        g_main_loop_run(loop);
+        g_main_loop_unref(loop);
+        text = note_text(session->note);
+        g_assert_cmpstr(text, ==, "uno\n\tdos\n\tpegado");
+        g_free(text);
+        gtk_text_buffer_set_text(session->note->buffer, "uno\n\tdos", -1);
+    }
+    {
+        char *maximum = g_malloc(FNOTE_MAX_BYTES + 1);
+        memset(maximum, 'x', FNOTE_MAX_BYTES);
+        maximum[FNOTE_MAX_BYTES] = '\0';
+        gtk_text_buffer_set_text(session->note->buffer, maximum, -1);
+        gtk_text_buffer_get_end_iter(session->note->buffer, &end);
+        gtk_text_buffer_insert(session->note->buffer, &end, "x", -1);
+        g_assert_cmpuint(session->note->bytes, ==, FNOTE_MAX_BYTES);
+        g_assert_cmpint(gtk_text_buffer_get_char_count(session->note->buffer), ==, FNOTE_MAX_BYTES);
+        {
+            GtkTextIter start;
+            PasteTest paste = {g_main_loop_new(NULL, FALSE), page};
+            GdkClipboard *clipboard = gtk_widget_get_clipboard(session->note->view);
+            gtk_text_buffer_get_start_iter(session->note->buffer, &start);
+            end = start;
+            gtk_text_iter_forward_char(&end);
+            gtk_text_buffer_select_range(session->note->buffer, &start, &end);
+            gdk_clipboard_set_text(clipboard, "xy");
+            gdk_clipboard_read_text_async(clipboard, NULL, test_paste_finished, &paste);
+            g_main_loop_run(paste.loop);
+            g_main_loop_unref(paste.loop);
+            g_assert_cmpuint(session->note->bytes, ==, FNOTE_MAX_BYTES);
+            g_assert_true(gtk_text_buffer_get_has_selection(session->note->buffer));
+        }
+        gtk_text_buffer_set_text(session->note->buffer, "uno\n\tdos", -1);
+        g_free(maximum);
+    }
+    gtk_editable_set_text(GTK_EDITABLE(session->note->search), "dos");
+    g_assert_true(note_keys(NULL, GDK_KEY_f, 0, GDK_CONTROL_MASK, session->note));
+    g_signal_emit_by_name(session->note->search, "activate");
+    g_assert_true(gtk_text_buffer_get_has_selection(session->note->buffer));
+    g_assert_true(note_keys(NULL, GDK_KEY_s, 0, GDK_CONTROL_MASK, session->note));
+    g_assert_nonnull(session->note->path);
+    saved = g_strdup(session->note->path);
+    g_assert_false(g_file_test(draft, G_FILE_TEST_EXISTS));
+    g_assert_false(session->note->dirty);
+    test_shell_request(terminal, "fnote -o 1\nexit\n");
+    {
+        GtkWidget *opened_page = gtk_notebook_get_nth_page(right, 1);
+        ImageSession *opened = g_object_get_data(G_OBJECT(opened_page), "nieves-session");
+        text = note_text(opened->note);
+        g_assert_cmpstr(text, ==, "uno\n\tdos");
+        g_free(text);
+        request_close_tab(opened);
+    }
+    set_active_group(GTK_WINDOW(window), right);
+    gtk_notebook_set_current_page(right, 0);
+    g_assert_true(on_window_key_pressed(NULL, GDK_KEY_E, 0, GDK_CONTROL_MASK | GDK_SHIFT_MASK, window));
+    g_assert_null(window_notebook(GTK_WINDOW(window), TRUE));
+    g_assert_true(on_window_key_pressed(NULL, GDK_KEY_E, 0, GDK_CONTROL_MASK | GDK_SHIFT_MASK, window));
+    right = window_notebook(GTK_WINDOW(window), TRUE);
+    g_assert_nonnull(right);
+    gtk_text_buffer_get_end_iter(session->note->buffer, &end);
+    gtk_text_buffer_insert(session->note->buffer, &end, "!", -1);
+    g_assert_true(on_window_key_pressed(NULL, GDK_KEY_w, 0, GDK_CONTROL_MASK, window));
+    dialog = g_object_get_data(G_OBJECT(page), "nieves-note-dialog");
+    g_assert_nonnull(dialog);
+    gtk_window_close(GTK_WINDOW(dialog));
+    g_assert_true(session->note->dirty);
+    request_close_tab(session);
+    dialog = g_object_get_data(G_OBJECT(page), "nieves-note-dialog");
+    button = gtk_button_new();
+    g_object_ref_sink(button);
+    g_object_set_data(G_OBJECT(button), "save", GINT_TO_POINTER(1));
+    note_dialog_decide(GTK_BUTTON(button), dialog);
+    g_object_unref(button);
+    g_assert_null(window_notebook(GTK_WINDOW(window), TRUE));
+    text = fnote_read(saved, "/tmp", &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(text, ==, "uno\n\tdos!");
+    g_free(text);
+    {
+        char *tab_config = g_strdup_printf("fnote_dir = %s\nfnote_open = tab\n", root);
+        GtkWidget *tab_page;
+        ImageSession *tab_session;
+        g_assert_true(g_file_set_contents(config_path, tab_config, -1, &error));
+        g_assert_no_error(error);
+        g_free(tab_config);
+        g_assert_true(add_note_tab(GTK_WINDOW(window), "/tmp", NULL, NULL, NULL, -1));
+        g_assert_null(window_notebook(GTK_WINDOW(window), TRUE));
+        left = window_notebook(GTK_WINDOW(window), FALSE);
+        tab_page = gtk_notebook_get_nth_page(left, 1);
+        tab_session = g_object_get_data(G_OBJECT(tab_page), "nieves-session");
+        request_close_tab(tab_session);
+        g_assert_cmpint(gtk_notebook_get_n_pages(left), ==, 1);
+        {
+            char *request = g_strconcat("file=", saved, NULL);
+            g_assert_true(open_requested_note(terminal, request, getuid()));
+            g_free(request);
+            tab_page = gtk_notebook_get_nth_page(left, 1);
+            tab_session = g_object_get_data(G_OBJECT(tab_page), "nieves-session");
+            text = note_text(tab_session->note);
+            g_assert_cmpstr(text, ==, "uno\n\tdos!");
+            g_free(text);
+            g_assert_false(tab_session->note->dirty);
+            request_close_tab(tab_session);
+        }
+    }
+    {
+        ImageSession *first, *second;
+        GtkWidget *first_page, *second_page, *first_dialog;
+        char *drafts[2], *locks[2], *bad_config;
+        bad_config = g_strdup_printf("fnote_dir = %s\n", config_path);
+        g_assert_true(g_file_set_contents(config_path, bad_config, -1, &error));
+        g_assert_no_error(error);
+        g_free(bad_config);
+        g_assert_true(add_note_tab(GTK_WINDOW(window), "/tmp", NULL, NULL, NULL, -1));
+        right = window_notebook(GTK_WINDOW(window), TRUE);
+        first_page = gtk_notebook_get_nth_page(right, 0);
+        first = g_object_get_data(G_OBJECT(first_page), "nieves-session");
+        g_assert_true(add_note_tab(GTK_WINDOW(window), "/tmp", NULL, NULL, NULL, -1));
+        second_page = gtk_notebook_get_nth_page(right, 1);
+        second = g_object_get_data(G_OBJECT(second_page), "nieves-session");
+        gtk_text_buffer_set_text(first->note->buffer, "primera", -1);
+        gtk_text_buffer_set_text(second->note->buffer, "segunda", -1);
+        note_autosave(first->note);
+        note_autosave(second->note);
+        drafts[0] = g_strdup(first->note->draft);
+        drafts[1] = g_strdup(second->note->draft);
+        locks[0] = g_strdup(first->note->lock_path);
+        locks[1] = g_strdup(second->note->lock_path);
+        gtk_window_present(GTK_WINDOW(window));
+        g_assert_true(on_window_close_request(GTK_WINDOW(window), NULL));
+        first_dialog = g_object_get_data(G_OBJECT(window), "nieves-note-dialog");
+        g_assert_nonnull(first_dialog);
+        g_assert_nonnull(first->note->planned_path);
+        g_assert_nonnull(second->note->planned_path);
+        g_assert_cmpstr(first->note->planned_path, !=, second->note->planned_path);
+        g_assert_true(on_window_close_request(GTK_WINDOW(window), NULL));
+        g_assert_true(first_dialog == g_object_get_data(G_OBJECT(window), "nieves-note-dialog"));
+        button = gtk_button_new();
+        g_object_ref_sink(button);
+        g_object_set_data(G_OBJECT(button), "save", GINT_TO_POINTER(1));
+        note_dialog_decide(GTK_BUTTON(button), first_dialog);
+        g_assert_nonnull(g_object_get_data(G_OBJECT(window), "nieves-note-dialog"));
+        g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(g_object_get_data(G_OBJECT(first_dialog), "note-error"))), !=, "");
+        g_assert_true(g_file_test(drafts[0], G_FILE_TEST_EXISTS));
+        g_assert_true(g_file_test(drafts[1], G_FILE_TEST_EXISTS));
+        gtk_window_close(GTK_WINDOW(first_dialog));
+        g_assert_true(on_window_close_request(GTK_WINDOW(window), NULL));
+        dialog = g_object_get_data(G_OBJECT(window), "nieves-note-dialog");
+        g_object_set_data(G_OBJECT(button), "save", NULL);
+        note_dialog_decide(GTK_BUTTON(button), dialog);
+        g_object_unref(button);
+        for (guint index = 0; index < 2; index++) {
+            g_assert_false(g_file_test(drafts[index], G_FILE_TEST_EXISTS));
+            g_assert_cmpint(g_remove(locks[index]), ==, 0);
+            g_free(drafts[index]);
+            g_free(locks[index]);
+        }
+    }
+    gtk_window_destroy(GTK_WINDOW(window));
+    g_object_unref(window);
+    g_assert_cmpint(g_remove(saved), ==, 0);
+    {
+        char *note_dir = g_path_get_dirname(saved);
+        char *cache_dir = g_path_get_dirname(draft);
+        g_assert_cmpint(g_rmdir(note_dir), ==, 0);
+        g_assert_cmpint(g_remove(lock), ==, 0);
+        g_assert_cmpint(g_rmdir(cache_dir), ==, 0);
+        g_free(note_dir);
+        g_free(cache_dir);
+    }
+    g_assert_cmpint(g_remove(config_path), ==, 0);
+    g_assert_cmpint(g_rmdir(config_dir), ==, 0);
+    g_assert_cmpint(g_rmdir(root), ==, 0);
+    g_free(saved);
+    g_free(draft);
+    g_free(lock);
+    g_free(config);
+    g_free(config_path);
+    g_free(config_dir);
+    g_free(root);
+}
+
+typedef struct {
+    GMainLoop *loop;
+    Note *note;
+} RestWait;
+
+static gboolean test_rest_wait(gpointer data)
+{
+    RestWait *wait = data;
+    if (wait->note->request_cancel != NULL) return G_SOURCE_CONTINUE;
+    g_main_loop_quit(wait->loop);
+    return G_SOURCE_REMOVE;
+}
+
+static void test_rest_response(SoupServer *server, SoupServerMessage *message, const char *path,
+                               GHashTable *query, gpointer data)
+{
+    guint *count = data;
+    (void)server;
+    (void)query;
+    (*count)++;
+    soup_server_message_set_status(message, SOUP_STATUS_OK, NULL);
+    soup_message_headers_append(soup_server_message_get_response_headers(message), "Set-Cookie", "session=secret-value");
+    if (g_strcmp0(path, "/fail") == 0)
+        soup_server_message_set_status(message, SOUP_STATUS_BAD_REQUEST, NULL);
+    else if (g_strcmp0(path, "/binary") == 0)
+        soup_server_message_set_response(message, "application/octet-stream", SOUP_MEMORY_STATIC, "\0\1\2", 3);
+    else if (g_strcmp0(path, "/login") == 0)
+        soup_server_message_set_response(message, "application/json", SOUP_MEMORY_STATIC, "{\"token\":\"secret-value\"}", 24);
+    else {
+        g_assert_cmpstr(soup_message_headers_get_one(soup_server_message_get_request_headers(message), "Authorization"), ==, "Bearer secret-value");
+        soup_server_message_set_response(message, "text/plain", SOUP_MEMORY_STATIC, "secret-value", 12);
+    }
+}
+
+static void test_rest_editor(void)
+{
+    GError *error = NULL;
+    SoupServer *server = soup_server_new(NULL, NULL);
+    GSList *uris;
+    char *root = g_dir_make_tmp("nieves-rest-gui-XXXXXX", &error), *env, *url, *source, *text, *saved, *draft, *lock;
+    GtkWidget *window = gtk_window_new(), *page;
+    GtkNotebook *left, *right;
+    ImageSession *terminal, *editor;
+    PreferencesState preferences = {0};
+    GtkTextIter cursor, start, end;
+    guint requests = 0;
+    g_assert_no_error(error);
+    g_setenv("XDG_CACHE_HOME", root, TRUE);
+    g_setenv("XDG_STATE_HOME", root, TRUE);
+    env = g_build_filename(root, ".env", NULL);
+    g_assert_true(g_file_set_contents(env, "SECRET=secret-value\n", -1, &error));
+    g_assert_no_error(error);
+    soup_server_add_handler(server, NULL, test_rest_response, &requests, NULL);
+    g_assert_true(soup_server_listen_local(server, 0, SOUP_SERVER_LISTEN_IPV4_ONLY, &error));
+    g_assert_no_error(error);
+    uris = soup_server_get_uris(server);
+    url = g_uri_to_string(uris->data);
+    source = g_strdup_printf("# @name login\nGET %slogin\n\n###\nGET %ssecure\nAuthorization: Bearer {{login.response.body.token}}\nX-Secret: {{$dotenv SECRET}}\n", url, url);
+    g_object_ref_sink(window);
+    theme_load(&preferences.theme, "theme.conf");
+    g_object_set_data(G_OBJECT(window), "preferences-state", &preferences);
+    left = create_tab_group(GTK_WINDOW(window));
+    gtk_window_set_child(GTK_WINDOW(window), GTK_WIDGET(left));
+    terminal = g_new0(ImageSession, 1);
+    terminal->socket_fd = -1;
+    terminal->window = GTK_WINDOW(window);
+    terminal->page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    terminal->focus_widget = gtk_label_new("");
+    gtk_box_append(GTK_BOX(terminal->page), terminal->focus_widget);
+    g_object_set_data_full(G_OBJECT(terminal->page), "nieves-session", terminal, free_image_session);
+    gtk_notebook_append_page(left, terminal->page, create_tab_label(terminal));
+    g_assert_true(add_note_tab_internal(GTK_WINDOW(window), root, NULL, source, NULL, -1, TRUE));
+    right = window_notebook(GTK_WINDOW(window), TRUE);
+    page = gtk_notebook_get_nth_page(right, 0);
+    editor = g_object_get_data(G_OBJECT(page), "nieves-session");
+    gtk_window_set_default_size(GTK_WINDOW(window), 800, 600);
+    gtk_window_present(GTK_WINDOW(window));
+    test_layout_frame();
+    g_assert_cmpuint(editor->note->rest_links->len, ==, 2);
+    test_rest_link_position(editor->note, 0);
+    test_rest_link_position(editor->note, 1);
+    preferences.theme.font_size = 18;
+    rest_apply_window_theme(GTK_WINDOW(window), &preferences.theme);
+    test_layout_frame();
+    test_rest_link_position(editor->note, 0);
+    gtk_text_buffer_get_start_iter(editor->note->buffer, &start);
+    gtk_text_buffer_insert(editor->note->buffer, &start, "# línea añadida\n", -1);
+    test_layout_frame();
+    g_assert_cmpuint(editor->note->rest_links->len, ==, 2);
+    test_rest_link_position(editor->note, 1);
+    gtk_text_buffer_set_text(editor->note->buffer, source, -1);
+    test_layout_frame();
+    g_assert_true(move_session_to_group(editor, FALSE));
+    test_layout_frame();
+    test_rest_link_position(editor->note, 0);
+    g_assert_true(move_session_to_group(editor, FALSE));
+    right = editor->notebook;
+    test_layout_frame();
+    test_rest_link_position(editor->note, 0);
+    {
+        GString *long_source = g_string_new(NULL);
+        for (guint index = 0; index < 70; index++) g_string_append(long_source, "# comentario\n");
+        g_string_append(long_source, source);
+        gtk_text_buffer_set_text(editor->note->buffer, long_source->str, -1);
+        test_layout_frame();
+        gtk_text_buffer_get_iter_at_line(editor->note->buffer, &cursor, 71);
+        gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(editor->note->view), &cursor, 0, TRUE, 0, 0.5);
+        test_layout_frame();
+        test_layout_frame();
+        test_rest_link_position(editor->note, 0);
+        gtk_text_buffer_get_start_iter(editor->note->buffer, &start);
+        gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(editor->note->view), &start, 0, TRUE, 0, 0);
+        gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(editor->note->view), &cursor, 0, TRUE, 0, 0.5);
+        test_layout_frame();
+        test_rest_link_position(editor->note, 0);
+        gtk_text_buffer_set_text(editor->note->buffer, source, -1);
+        gtk_text_buffer_get_start_iter(editor->note->buffer, &start);
+        gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(editor->note->view), &start, 0, TRUE, 0, 0);
+        test_layout_frame();
+        g_string_free(long_source, TRUE);
+    }
+    rest_add_secret(editor->note, "quoted\"secret");
+    text = rest_redact(editor->note, "quoted\\\"secret quoted%22secret");
+    g_assert_null(strstr(text, "quoted"));
+    g_free(text);
+    for (guint step = 0; step < 3; step++) {
+        RestWait wait = {g_main_loop_new(NULL, FALSE), editor->note};
+        guint timeout, watch;
+        gtk_text_buffer_get_iter_at_line(editor->note->buffer, &cursor, step == 1 ? 1 : 4);
+        gtk_text_buffer_place_cursor(editor->note->buffer, &cursor);
+        if (step == 1) {
+            GtkSourceGutterRenderer *renderer = g_object_get_data(G_OBJECT(editor->note->view), "rest-gutter");
+            GdkRectangle area = {0, 0, 26, 20};
+            g_assert_true(gtk_source_gutter_renderer_query_activatable(renderer, &cursor, &area));
+            gtk_source_gutter_renderer_activate(renderer, &cursor, &area, GDK_BUTTON_PRIMARY, 0, 1);
+        } else if (step == 2) {
+            GtkWidget *link = g_ptr_array_index(editor->note->rest_links, 1);
+            g_signal_emit_by_name(link, "clicked");
+        } else g_assert_true(note_keys(NULL, GDK_KEY_Return, 0, GDK_CONTROL_MASK, editor->note));
+        timeout = g_timeout_add_seconds(3, test_stop_loop, wait.loop);
+        watch = g_timeout_add(10, test_rest_wait, &wait);
+        g_main_loop_run(wait.loop);
+        g_assert_null(editor->note->request_cancel);
+        g_source_remove(timeout);
+        g_main_loop_unref(wait.loop);
+        (void)watch;
+        g_assert_cmpuint(requests, ==, step);
+    }
+    g_assert_nonnull(editor->note->response_page);
+    gtk_text_buffer_get_bounds(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor->note->response_view)), &start, &end);
+    text = gtk_text_buffer_get_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor->note->response_view)), &start, &end, FALSE);
+    g_assert_null(strstr(text, "secret-value"));
+    g_assert_nonnull(strstr(text, "[oculto]"));
+    g_free(text);
+    g_assert_cmpuint(editor->note->history->len, ==, 2);
+    {
+        GtkWidget *row = gtk_widget_get_first_child(editor->note->history_list);
+        while (row != NULL && g_object_get_data(G_OBJECT(row), "rest-request") == NULL)
+            row = gtk_widget_get_next_sibling(row);
+        g_assert_nonnull(row);
+        rest_history_activated(GTK_LIST_BOX(editor->note->history_list), GTK_LIST_BOX_ROW(row), editor->note);
+        text = note_text(editor->note);
+        g_assert_nonnull(strstr(text, "\n###\n"));
+        g_assert_cmpuint(requests, ==, 2);
+        g_free(text);
+        gtk_text_buffer_set_text(editor->note->buffer, source, -1);
+    }
+    {
+        char *history_path = g_build_filename(root, "nieves-terminal", "req-history", NULL);
+        g_assert_true(g_file_get_contents(history_path, &text, NULL, &error));
+        g_assert_no_error(error);
+        g_assert_null(strstr(text, "secret-value"));
+        g_assert_nonnull(strstr(text, "{{$dotenv SECRET}}"));
+        g_free(text);
+        g_free(history_path);
+    }
+    rest_show_error(editor->note, "Error de conexión de prueba");
+    g_assert_false(gtk_widget_get_visible(editor->note->headers_expander));
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(editor->note->history_selector), 0);
+    g_assert_true(gtk_widget_get_visible(editor->note->headers_expander));
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(editor->note->history_selector), 1);
+    {
+        RestRecord *record = g_ptr_array_index(editor->note->history, 1);
+        g_assert_nonnull(strstr(record->headers_hidden, "Set-Cookie: [oculto]"));
+        g_assert_null(strstr(record->headers_visible, "secret-value"));
+        g_assert_null(strstr(record->curl, "secret-value"));
+        g_assert_nonnull(strstr(record->curl, "${HEADER_VALUE}"));
+    }
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(editor->note->history_selector), 0);
+    gtk_text_buffer_get_bounds(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor->note->response_view)), &start, &end);
+    text = gtk_text_buffer_get_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor->note->response_view)), &start, &end, FALSE);
+    g_assert_nonnull(strstr(text, "token"));
+    g_assert_null(strstr(text, "secret-value"));
+    g_free(text);
+    rest_clear_responses(NULL, editor->note);
+    g_assert_cmpuint(editor->note->history->len, ==, 0);
+    g_assert_cmpuint(g_hash_table_size(editor->note->responses), ==, 0);
+    {
+        char *mutating = g_strdup_printf("# @name login\nPOST %slogin\n\n###\nGET %ssecure\nAuthorization: Bearer {{login.response.body.token}}\n", url, url);
+        GtkWindow *confirmation = NULL;
+        GListModel *windows;
+        RestWait wait = {g_main_loop_new(NULL, FALSE), editor->note};
+        guint timeout;
+        gtk_text_buffer_set_text(editor->note->buffer, mutating, -1);
+        g_assert_true(note_keys(NULL, GDK_KEY_Return, 0, GDK_CONTROL_MASK | GDK_SHIFT_MASK, editor->note));
+        g_assert_cmpuint(requests, ==, 2);
+        g_assert_null(editor->note->request_cancel);
+        windows = gtk_window_get_toplevels();
+        for (guint index = 0; index < g_list_model_get_n_items(windows); index++) {
+            GtkWindow *candidate = g_list_model_get_item(windows, index);
+            if (g_strcmp0(gtk_window_get_title(candidate), "Ejecutar peticiones") == 0) {
+                confirmation = candidate;
+                break;
+            }
+            g_object_unref(candidate);
+        }
+        g_assert_nonnull(confirmation);
+        rest_confirm_all(NULL, confirmation);
+        g_object_unref(confirmation);
+        timeout = g_timeout_add_seconds(3, test_stop_loop, wait.loop);
+        g_timeout_add(10, test_rest_wait, &wait);
+        g_main_loop_run(wait.loop);
+        g_assert_null(editor->note->request_cancel);
+        g_assert_null(editor->note->batch_document);
+        g_assert_cmpuint(requests, ==, 4);
+        g_source_remove(timeout);
+        g_main_loop_unref(wait.loop);
+        g_free(mutating);
+    }
+    {
+        char *failing = g_strdup_printf("GET %sfail\n\n###\nGET %slogin\n", url, url);
+        RestWait wait = {g_main_loop_new(NULL, FALSE), editor->note};
+        guint timeout;
+        gtk_text_buffer_set_text(editor->note->buffer, failing, -1);
+        g_assert_true(note_keys(NULL, GDK_KEY_Return, 0, GDK_CONTROL_MASK | GDK_SHIFT_MASK, editor->note));
+        timeout = g_timeout_add_seconds(3, test_stop_loop, wait.loop);
+        g_timeout_add(10, test_rest_wait, &wait);
+        g_main_loop_run(wait.loop);
+        g_assert_null(editor->note->request_cancel);
+        g_assert_null(editor->note->batch_document);
+        g_assert_cmpuint(requests, ==, 5);
+        g_source_remove(timeout);
+        g_main_loop_unref(wait.loop);
+        g_free(failing);
+    }
+    {
+        RestWait wait = {g_main_loop_new(NULL, FALSE), editor->note};
+        guint timeout;
+        gtk_text_buffer_set_text(editor->note->buffer, source, -1);
+        g_assert_true(note_keys(NULL, GDK_KEY_Return, 0, GDK_CONTROL_MASK | GDK_SHIFT_MASK, editor->note));
+        g_assert_nonnull(editor->note->request_cancel);
+        g_assert_true(note_keys(NULL, GDK_KEY_Escape, 0, 0, editor->note));
+        timeout = g_timeout_add_seconds(3, test_stop_loop, wait.loop);
+        g_timeout_add(10, test_rest_wait, &wait);
+        g_main_loop_run(wait.loop);
+        g_assert_null(editor->note->request_cancel);
+        g_assert_null(editor->note->batch_document);
+        g_assert_cmpuint(requests, ==, 5);
+        g_source_remove(timeout);
+        g_main_loop_unref(wait.loop);
+    }
+    {
+        char *binary = g_strdup_printf("GET %sbinary\n", url);
+        RestWait wait = {g_main_loop_new(NULL, FALSE), editor->note};
+        guint timeout;
+        gtk_text_buffer_set_text(editor->note->buffer, binary, -1);
+        gtk_text_buffer_get_start_iter(editor->note->buffer, &cursor);
+        gtk_text_buffer_place_cursor(editor->note->buffer, &cursor);
+        rest_send_current(editor->note);
+        timeout = g_timeout_add_seconds(3, test_stop_loop, wait.loop);
+        g_timeout_add(10, test_rest_wait, &wait);
+        g_main_loop_run(wait.loop);
+        g_assert_null(editor->note->request_cancel);
+        {
+            RestRecord *record = g_ptr_array_index(editor->note->history, editor->note->history->len - 1);
+            g_assert_nonnull(record->binary_body);
+            g_assert_cmpuint(g_bytes_get_size(record->binary_body), ==, 3);
+            g_assert_nonnull(strstr(record->body, "application/octet-stream"));
+            g_assert_true(gtk_widget_get_sensitive(editor->note->save_binary));
+        }
+        g_source_remove(timeout);
+        g_main_loop_unref(wait.loop);
+        g_free(binary);
+    }
+    {
+        RestWait wait = {g_main_loop_new(NULL, FALSE), editor->note};
+        guint timeout, count = editor->note->history->len;
+        gtk_text_buffer_set_text(editor->note->buffer, "GET http://127.0.0.1:1/\n", -1);
+        gtk_text_buffer_get_start_iter(editor->note->buffer, &cursor);
+        gtk_text_buffer_place_cursor(editor->note->buffer, &cursor);
+        rest_send_current(editor->note);
+        timeout = g_timeout_add_seconds(3, test_stop_loop, wait.loop);
+        g_timeout_add(10, test_rest_wait, &wait);
+        g_main_loop_run(wait.loop);
+        g_assert_null(editor->note->request_cancel);
+        g_assert_cmpuint(editor->note->history->len, ==, count);
+        g_assert_false(gtk_widget_get_visible(editor->note->headers_expander));
+        g_assert_nonnull(gtk_text_tag_table_lookup(gtk_text_buffer_get_tag_table(
+            gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor->note->response_view))), "rest-error"));
+        g_source_remove(timeout);
+        g_main_loop_unref(wait.loop);
+    }
+    gtk_text_buffer_set_text(editor->note->buffer, source, -1);
+    g_assert_true(note_save(editor->note, &error));
+    g_assert_no_error(error);
+    saved = g_strdup(editor->note->path);
+    gtk_text_buffer_set_text(editor->note->buffer, "GET http://localhost/recovered\n", -1);
+    g_assert_true(note_autosave(editor->note));
+    draft = g_strdup(editor->note->draft);
+    lock = g_strdup(editor->note->lock_path);
+    close(editor->note->lock_fd);
+    editor->note->lock_fd = -1;
+    close_tab_page(GTK_WINDOW(window), editor->note->response_page);
+    gtk_notebook_remove_page(right, gtk_notebook_page_num(right, page));
+    reconcile_tab_groups(GTK_WINDOW(window));
+    note_offer_recovery(GTK_WINDOW(window));
+    {
+        GtkWidget *dialog = g_object_get_data(G_OBJECT(window), "nieves-recovery-dialog");
+        GtkWidget *button = gtk_button_new();
+        g_assert_nonnull(dialog);
+        g_object_ref_sink(button);
+        note_recover_clicked(GTK_BUTTON(button), dialog);
+        g_object_unref(button);
+    }
+    right = window_notebook(GTK_WINDOW(window), TRUE);
+    page = gtk_notebook_get_nth_page(right, 0);
+    editor = g_object_get_data(G_OBJECT(page), "nieves-session");
+    g_assert_true(editor->note->is_rest);
+    g_assert_cmpstr(editor->note->path, ==, saved);
+    text = note_text(editor->note);
+    g_assert_cmpstr(text, ==, "GET http://localhost/recovered\n");
+    g_free(text);
+    g_assert_true(note_save(editor->note, &error));
+    g_assert_no_error(error);
+    gtk_text_buffer_set_text(editor->note->buffer, source, -1);
+    g_assert_true(note_save(editor->note, &error));
+    g_assert_no_error(error);
+    gtk_text_buffer_get_iter_at_line(editor->note->buffer, &cursor, 1);
+    gtk_text_buffer_place_cursor(editor->note->buffer, &cursor);
+    rest_send_current(editor->note);
+    g_assert_nonnull(editor->note->request_cancel);
+    request_close_tab(editor);
+    {
+        GMainLoop *loop = g_main_loop_new(NULL, FALSE);
+        g_timeout_add(200, test_stop_loop, loop);
+        g_main_loop_run(loop);
+        g_main_loop_unref(loop);
+    }
+    g_assert_cmpint(gtk_notebook_get_n_pages(left), ==, 1);
+    gtk_window_destroy(GTK_WINDOW(window));
+    g_object_unref(window);
+    soup_server_disconnect(server);
+    g_object_unref(server);
+    g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+    g_remove(saved);
+    g_remove(env);
+    g_remove(lock);
+    {
+        char *history = g_build_filename(root, "nieves-terminal", "req-history", NULL);
+        char *history_lock = g_build_filename(root, "nieves-terminal", "req-history.lock", NULL);
+        g_remove(history);
+        g_remove(history_lock);
+        g_free(history);
+        g_free(history_lock);
+    }
+    {
+        char *cache = g_path_get_dirname(draft);
+        char *parent = g_path_get_dirname(cache);
+        g_rmdir(cache);
+        g_rmdir(parent);
+        g_free(cache);
+        g_free(parent);
+    }
+    g_rmdir(root);
+    g_free(saved);
+    g_free(env);
+    g_free(root);
+    g_free(url);
+    g_free(source);
+    g_free(draft);
+    g_free(lock);
+}
+
+int main(int argc, char **argv)
+{
+    g_test_init(&argc, &argv, NULL);
+    g_setenv("GTK_IM_MODULE", "simple", TRUE);
+    if (!gtk_init_check()) return 77;
+    g_test_add_func("/fnote/gui/editor", test_note_editor);
+    g_test_add_func("/req/gui/editor", test_rest_editor);
+    return g_test_run();
+}

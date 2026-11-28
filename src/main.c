@@ -46,7 +46,14 @@ int main(int argc, char **argv)
     size_t pipe_capacity = 0;
     int interactive = isatty(STDIN_FILENO);
     int running = 1;
-    int option_status = theme_profile_options(argc, argv);
+    int option_status;
+    int last_status = EXIT_SUCCESS;
+
+    if (argc >= 2 && strcmp(argv[1], "--req") == 0) {
+        theme_load(&theme, "theme.conf");
+        return req_run(argc - 1, argv + 1, &theme);
+    }
+    option_status = theme_profile_options(argc, argv);
 
     if (option_status < 0) return EXIT_FAILURE;
     if (option_status == 1) return EXIT_SUCCESS;
@@ -94,6 +101,7 @@ int main(int argc, char **argv)
             }
             running = shell_command_execute(pipe_line, &theme, &command_status, &term_signal);
         }
+        if (command_status >= 0) last_status = command_status;
     }
 
     if (interactive) {
@@ -101,5 +109,5 @@ int main(int argc, char **argv)
         shell_history_free();
     }
     free(pipe_line);
-    return EXIT_SUCCESS;
+    return last_status;
 }

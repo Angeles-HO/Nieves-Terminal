@@ -119,7 +119,7 @@ static int write_all(const char *data, size_t length)
 
 static unsigned long long image_sequence;
 
-static int send_image_to_gui(const char *socket_path, const char *image_path)
+static int send_image_to_gui(const char *socket_path, const char *image_path, int width, int height)
 {
     struct sockaddr_un address = {0};
     struct sockaddr_un local_address = {0};
@@ -127,13 +127,17 @@ static int send_image_to_gui(const char *socket_path, const char *image_path)
     char *directory;
     size_t socket_path_length = strlen(socket_path);
     char clear_request[80];
+    g_autofree char *sized_request = NULL;
     unsigned long long sequence = ++image_sequence;
     const char *request;
     if (image_path == NULL) {
         snprintf(clear_request, sizeof(clear_request), "CLEAR_%ld_%llu", (long)getpid(), sequence);
         request = clear_request;
     } else {
-        request = image_path;
+        if (width > 0 && height > 0) {
+            sized_request = g_strdup_printf("IMAGE_SIZE_%d_%d_%s", width, height, image_path);
+            request = sized_request;
+        } else request = image_path;
     }
     size_t image_path_length = strlen(request) + 1;
     int socket_fd;
@@ -201,7 +205,7 @@ static int send_image_to_gui(const char *socket_path, const char *image_path)
 
 int icat_clear_images(const char *socket_path)
 {
-    return send_image_to_gui(socket_path, NULL);
+    return send_image_to_gui(socket_path, NULL, 0, 0);
 }
 
 int icat_run(int argc, char **argv, const Theme *theme)
@@ -221,14 +225,33 @@ int icat_run(int argc, char **argv, const Theme *theme)
     int maximum_width;
     int maximum_height;
     int sixel_mode;
+    int requested_width = 0, requested_height = 0;
+    const char *image_path = NULL;
+    gboolean end_options = FALSE;
     const char *image_socket_path;
     double scale;
     int row;
 
-    if (argc != 2) {
-        fprintf(stderr, "Uso: icat <ruta-de-imagen>\n");
-        return 2;
+    for (int index = 1; index < argc; index++) {
+        if (!end_options && strcmp(argv[index], "--") == 0) {
+            end_options = TRUE;
+        } else if (!end_options && (strcmp(argv[index], "-w") == 0 || strcmp(argv[index], "--width") == 0 ||
+                                    strcmp(argv[index], "-h") == 0 || strcmp(argv[index], "--height") == 0)) {
+            gboolean width_option = strcmp(argv[index], "-w") == 0 || strcmp(argv[index], "--width") == 0;
+            char *end = NULL;
+            guint64 value;
+            if (++index >= argc || !g_ascii_isdigit(argv[index][0])) goto invalid_arguments;
+            errno = 0;
+            value = g_ascii_strtoull(argv[index], &end, 10);
+            if (errno != 0 || *end != '\0' || value == 0 || value > G_MAXINT ||
+                (width_option ? requested_width : requested_height) != 0) goto invalid_arguments;
+            if (width_option) requested_width = (int)value;
+            else requested_height = (int)value;
+        } else if (image_path == NULL && (end_options || argv[index][0] != '-')) {
+            image_path = argv[index];
+        } else goto invalid_arguments;
     }
+    if (image_path == NULL) goto invalid_arguments;
     if (!isatty(STDOUT_FILENO)) {
         fprintf(stderr, "icat: la salida debe ser una terminal interactiva\n");
         return 1;
@@ -239,18 +262,29 @@ int icat_run(int argc, char **argv, const Theme *theme)
         return 1;
     }
 
-    source = gdk_pixbuf_new_from_file(argv[1], &error);
+    source = gdk_pixbuf_new_from_file(image_path, &error);
     if (source == NULL) {
-        fprintf(stderr, "icat: no se pudo abrir '%s': %s\n", argv[1], error->message);
+        fprintf(stderr, "icat: no se pudo abrir '%s': %s\n", image_path, error->message);
         g_clear_error(&error);
         return 1;
     }
 
+    source_width = gdk_pixbuf_get_width(source);
+    source_height = gdk_pixbuf_get_height(source);
+    if ((requested_width == 0) != (requested_height == 0)) {
+        double width = requested_width != 0 ? requested_width :
+                       (double)source_width * requested_height / source_height;
+        double height = requested_height != 0 ? requested_height :
+                        (double)source_height * requested_width / source_width;
+        double limit = fmin(1.0, (double)G_MAXINT / fmax(width, height));
+        requested_width = (int)fmax(1.0, floor(width * limit));
+        requested_height = (int)fmax(1.0, floor(height * limit));
+    }
     image_socket_path = g_getenv("NIEVES_IMAGE_SOCKET");
     if (image_socket_path != NULL && image_socket_path[0] != '\0') {
-        char *absolute_path = g_canonicalize_filename(argv[1], NULL);
+        char *absolute_path = g_canonicalize_filename(image_path, NULL);
         int sent = absolute_path != NULL &&
-                   send_image_to_gui(image_socket_path, absolute_path);
+               send_image_to_gui(image_socket_path, absolute_path, requested_width, requested_height);
 
         if (!sent) {
             perror("icat: no se pudo enviar la imagen a Nieves");
@@ -260,8 +294,10 @@ int icat_run(int argc, char **argv, const Theme *theme)
         return sent ? 0 : 1;
     }
 
-    source_width = gdk_pixbuf_get_width(source);
-    source_height = gdk_pixbuf_get_height(source);
+    if (requested_width != 0) {
+        source_width = requested_width;
+        source_height = requested_height;
+    }
     maximum_rows = terminal_size.ws_row > 2 ? terminal_size.ws_row - 2 : 1;
     sixel_mode = g_strcmp0(g_getenv("NIEVES_VTE_SIXEL"), "1") == 0;
     maximum_width = terminal_size.ws_col;
@@ -334,4 +370,7 @@ int icat_run(int argc, char **argv, const Theme *theme)
     }
     free(output.data);
     return 0;
+invalid_arguments:
+    fprintf(stderr, "Uso: icat [-w ANCHO|--width ANCHO] [-h ALTO|--height ALTO] [--] <ruta-de-imagen>\n");
+    return 2;
 }

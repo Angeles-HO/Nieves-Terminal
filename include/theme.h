@@ -4,6 +4,14 @@
 #define THEME_COLOR_LENGTH 16
 #define THEME_TEXT_LENGTH 128
 
+typedef enum {
+    REQ_METHOD, REQ_URL, REQ_VARIABLE, REQ_HEADER, REQ_COMMENT, REQ_SEPARATOR, REQ_SEND,
+    REQ_STATUS_2XX, REQ_STATUS_3XX, REQ_STATUS_4XX, REQ_STATUS_5XX,
+    REQ_JSON_KEY, REQ_JSON_STRING, REQ_JSON_NUMBER, REQ_JSON_LITERAL, REQ_COLOR_COUNT
+} ReqColor;
+
+extern const char *const req_color_keys[REQ_COLOR_COUNT];
+
 typedef struct {
     char prompt_color[THEME_COLOR_LENGTH];
     char user_section_color[THEME_COLOR_LENGTH];
@@ -40,6 +48,8 @@ typedef struct {
     char mon_ok_color[THEME_COLOR_LENGTH];
     char mon_warn_color[THEME_COLOR_LENGTH];
     char mon_crit_color[THEME_COLOR_LENGTH];
+    char req_colors[REQ_COLOR_COUNT][THEME_COLOR_LENGTH];
+    int req_history;
     char terminal_foreground[THEME_TEXT_LENGTH];
     char terminal_background[THEME_TEXT_LENGTH];
     char font_family[THEME_TEXT_LENGTH];
