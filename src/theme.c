@@ -941,16 +941,38 @@ int theme_list_profiles(void)
     return 1;
 }
 
-static int delete_profile(const char *name)
+int theme_delete_profile(const char *name)
 {
     char suffix[80];
     char *path;
+    char *selection_path;
+    char *selection = NULL;
+    GError *error = NULL;
     int result;
 
-    if (!valid_profile_name(name)) {
+    if (!valid_profile_name(name) || strcmp(name, "default") == 0 || strcmp(name, "config") == 0) {
         fprintf(stderr, "Nieves: nombre de perfil inválido: %s\n", name);
         return 0;
     }
+    selection_path = user_config_path("selected-profile");
+    if (selection_path == NULL ||
+        (!g_file_get_contents(selection_path, &selection, NULL, &error) &&
+         !g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOENT))) {
+        fprintf(stderr, "profile: no se pudo comprobar el perfil seleccionado%s%s\n",
+                error != NULL ? ": " : "", error != NULL ? error->message : "");
+        g_clear_error(&error);
+        free(selection_path);
+        return 0;
+    }
+    g_clear_error(&error);
+    free(selection_path);
+    if ((selection != NULL && strcmp(g_strstrip(selection), name) == 0) ||
+        g_strcmp0(getenv("NIEVES_PROFILE"), name) == 0) {
+        fprintf(stderr, "profile: desactiva el perfil seleccionado antes de eliminarlo\n");
+        g_free(selection);
+        return 0;
+    }
+    g_free(selection);
     snprintf(suffix, sizeof(suffix), "profiles/%s.conf", name);
     path = user_config_path(suffix);
     if (path == NULL) {
@@ -973,7 +995,7 @@ int theme_profile_options(int argc, char **argv)
         return theme_list_profiles() ? 1 : -1;
     }
     if (argc == 3 && (strcmp(argv[1], "--delete-profile") == 0 || strcmp(argv[1], "--dp") == 0)) {
-        return delete_profile(argv[2]) ? 1 : -1;
+        return theme_delete_profile(argv[2]) ? 1 : -1;
     }
     if (argc == 3 && (strcmp(argv[1], "--profile") == 0 || strcmp(argv[1], "--p") == 0 ||
                       strcmp(argv[1], "-p") == 0)) {

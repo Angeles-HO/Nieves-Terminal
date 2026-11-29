@@ -3,6 +3,7 @@
 #define _XOPEN_SOURCE 700
 #include <glib.h>
 #include <glib/gstdio.h>
+#include <json-glib/json-glib.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
@@ -1296,6 +1297,65 @@ static void test_theme_and_tty(void)
     g_free(config);
 }
 
+static void test_json(void)
+{
+    Memory memory = {.total = 2048, .has_total = TRUE};
+    MonGpu gpu = {.name = "card0", .busy = 42, .has_busy = TRUE};
+    GPtrArray *gpus = g_ptr_array_new();
+    JsonParser *parser = json_parser_new();
+    JsonObject *root_object, *memory_object, *gpu_object;
+    FILE *output;
+    char *text;
+    int saved;
+    g_ptr_array_add(gpus, &gpu);
+    output = capture_start(&saved);
+    mon_json_print(FALSE, 0, &memory, gpus);
+    text = capture_end(output, saved);
+    g_assert_true(json_parser_load_from_data(parser, text, -1, NULL));
+    root_object = json_node_get_object(json_parser_get_root(parser));
+    g_assert_cmpint(json_object_get_int_member(root_object, "version"), ==, 1);
+    g_assert_true(JSON_NODE_HOLDS_NULL(json_object_get_member(root_object, "cpu_percent")));
+    memory_object = json_object_get_object_member(root_object, "memory");
+    g_assert_cmpint(json_object_get_int_member(memory_object, "total_bytes"), ==, 2048);
+    g_assert_true(JSON_NODE_HOLDS_NULL(json_object_get_member(memory_object, "available_bytes")));
+    gpu_object = json_array_get_object_element(json_object_get_array_member(root_object, "gpus"), 0);
+    g_assert_cmpint(json_object_get_int_member(gpu_object, "busy_percent"), ==, 42);
+    g_assert_true(JSON_NODE_HOLDS_NULL(json_object_get_member(gpu_object, "temperature_celsius")));
+    g_free(text); g_object_unref(parser); g_ptr_array_unref(gpus);
+    {
+        char *empty = g_dir_make_tmp("nieves-mon-json-XXXXXX", NULL);
+        char *original_proc = test_proc_root, *original_sys = test_sys_root;
+        char *arguments[] = {"mon", "--json", NULL};
+        g_assert_nonnull(empty);
+        test_proc_root = empty; test_sys_root = empty;
+        output = capture_start(&saved);
+        g_assert_cmpint(mon_run(2, arguments, &theme), ==, 0);
+        text = capture_end(output, saved);
+        parser = json_parser_new();
+        g_assert_true(json_parser_load_from_data(parser, text, -1, NULL));
+        root_object = json_node_get_object(json_parser_get_root(parser));
+        g_assert_true(JSON_NODE_HOLDS_NULL(json_object_get_member(root_object, "cpu_percent")));
+        g_assert_true(JSON_NODE_HOLDS_NULL(json_object_get_member(root_object, "gpus")));
+        memory_object = json_object_get_object_member(root_object, "memory");
+        g_assert_true(JSON_NODE_HOLDS_NULL(json_object_get_member(memory_object, "total_bytes")));
+        test_proc_root = original_proc; test_sys_root = original_sys;
+        g_object_unref(parser); g_free(text); g_rmdir(empty); g_free(empty);
+    }
+    {
+        char *arguments[] = {"mon", "--json", "cpu", NULL};
+        output = capture_start(&saved);
+        g_assert_cmpint(mon_run(3, arguments, &theme), ==, 2);
+        text = capture_end(output, saved);
+        parser = json_parser_new();
+        g_assert_true(json_parser_load_from_data(parser, text, -1, NULL));
+        root_object = json_node_get_object(json_parser_get_root(parser));
+        g_assert_cmpint(json_object_get_int_member(root_object, "version"), ==, 1);
+        g_assert_cmpint(json_object_get_int_member(root_object, "code"), ==, 2);
+        g_assert_nonnull(json_object_get_string_member(root_object, "error"));
+        g_object_unref(parser); g_free(text);
+    }
+}
+
 static void test_arguments(void)
 {
     char *unknown[] = {"mon", "unknown", NULL};
@@ -2311,6 +2371,7 @@ int main(int argc, char **argv)
     g_test_add_func("/mon/process-column-sort", test_process_column_sort);
     g_test_add_func("/mon/theme-tty", test_theme_and_tty);
     g_test_add_func("/mon/arguments", test_arguments);
+    g_test_add_func("/mon/json", test_json);
     g_test_add_func("/mon/network", test_network);
     g_test_add_func("/mon/language", test_language);
     g_test_add_func("/mon/extra-views", test_extra_views);

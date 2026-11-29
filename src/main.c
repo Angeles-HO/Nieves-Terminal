@@ -64,6 +64,26 @@ int main(int argc, char **argv)
     int option_status;
     int last_status = EXIT_SUCCESS;
 
+    if (argc >= 3 && strcmp(argv[1], "--internal") == 0) {
+        int status = 0, signal_number = 0;
+        gboolean known = FALSE;
+        GString *command;
+        for (size_t index = 0; index < registry_completion_count(); index++)
+            if (strcmp(argv[2], registry_completion_name(index)) == 0) known = TRUE;
+        if (!known || strcmp(argv[2], "cd") == 0 || strcmp(argv[2], "exit") == 0 || strcmp(argv[2], "nt") == 0)
+            return 2;
+        command = g_string_new(argv[2]);
+        for (int index = 3; index < argc; index++) {
+            char *quoted = g_shell_quote(argv[index]);
+            g_string_append_c(command, ' ');
+            g_string_append(command, quoted);
+            g_free(quoted);
+        }
+        theme_load(&theme, "theme.conf");
+        shell_command_execute(command->str, &theme, &status, &signal_number);
+        g_string_free(command, TRUE);
+        return status < 0 ? 0 : status;
+    }
     if (argc >= 2 && strcmp(argv[1], "--req") == 0) {
         if (argc == 3 && (strcmp(argv[2], "-h") == 0 || strcmp(argv[2], "--help") == 0))
             return registry_print_command_help("req", "text");

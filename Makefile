@@ -17,10 +17,10 @@ GUI_SOURCES := src/gui.c src/fnote.c src/preferences.c src/submodules/init.c src
 SHELL_PACKAGES := gdk-pixbuf-2.0 gio-2.0 libsoup-3.0 json-glib-1.0
 SHELL_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(SHELL_PACKAGES) 2>/dev/null)
 SHELL_LIBS := $(shell $(PKG_CONFIG) --libs $(SHELL_PACKAGES) 2>/dev/null) -lm
-SHELL_SOURCES := src/main.c src/theme.c src/fnote.c src/shell/prompt.c src/shell/history.c src/shell/visits.c src/shell/input.c src/shell/commands.c src/shell/aliases.c modules/registry.c modules/fnote/fnote.c modules/icat/icat.c modules/icat/preview.c modules/icat/sixel.c modules/mon/mon.c modules/ts/ts.c modules/todo/todo.c modules/wallpaper/wallpaper.c modules/req/req.c modules/req/core/http.c modules/req/core/rest.c modules/req/core/history.c
+SHELL_SOURCES := src/main.c src/theme.c src/fnote.c src/shell/prompt.c src/shell/history.c src/shell/visits.c src/shell/input.c src/shell/commands.c src/shell/aliases.c modules/registry.c modules/fnote/fnote.c modules/icat/icat.c modules/icat/preview.c modules/icat/sixel.c modules/mon/mon.c modules/mon/json.c modules/ts/ts.c modules/todo/todo.c modules/wallpaper/wallpaper.c modules/req/req.c modules/req/core/http.c modules/req/core/rest.c modules/req/core/history.c
 SHELL_OBJECTS := $(SHELL_SOURCES:%.c=$(BUILD_DIR)/%.o)
 
-TEST_TARGETS := test-image-overlay test-performance test-prompt test-mon test-fnote test-fnote-gui test-req test-todo test-ts test-python
+TEST_TARGETS := test-image-overlay test-image-instance-isolation test-performance test-prompt test-mon test-fnote test-fnote-gui test-window-process test-req test-todo test-ts test-python
 
 .PHONY: all gui shell install run run-shell $(TEST_TARGETS) asan clean
 
@@ -32,12 +32,13 @@ all: gui shell
 install: all
 	install -d "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/build" "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/include/imgs"
 	install -d "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/lang/en"
-	install -d "$(DESTDIR)$(PREFIX)/bin" "$(DESTDIR)$(PREFIX)/share/applications" "$(DESTDIR)$(PREFIX)/share/pixmaps"
+	install -d "$(DESTDIR)$(PREFIX)/bin" "$(DESTDIR)$(PREFIX)/share/applications" "$(DESTDIR)$(PREFIX)/share/pixmaps" "$(DESTDIR)$(PREFIX)/share/icons/hicolor/512x512/apps"
 	install -m 755 $(GUI_TARGET) $(SHELL_TARGET) "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/build/"
 	install -m 644 theme.conf "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/theme.conf"
 	install -m 644 lang/en/*.ini "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/lang/en/"
 	install -m 644 include/imgs/nt.png "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/include/imgs/nt.png"
 	install -m 644 include/imgs/nt.png "$(DESTDIR)$(PREFIX)/share/pixmaps/nieves-terminal.png"
+	install -m 644 include/imgs/nt.png "$(DESTDIR)$(PREFIX)/share/icons/hicolor/512x512/apps/nieves-terminal.png"
 	install -m 644 dev.nieves.terminal.desktop "$(DESTDIR)$(PREFIX)/share/applications/dev.nieves.terminal.desktop"
 	ln -sfn ../lib/nieves-terminal/build/nieves-terminal "$(DESTDIR)$(PREFIX)/bin/nt"
 
@@ -66,8 +67,10 @@ $(BUILD_DIR)/%.o: %.c
 	$(CC) $(CFLAGS) $(SHELL_CFLAGS) -c $< -o $@
 
 $(SHELL_OBJECTS): Makefile include/cmd.h include/theme.h include/shell/aliases.h include/shell/commands.h include/shell/history.h include/shell/visits.h include/shell/input.h include/shell/prompt.h
+$(BUILD_DIR)/modules/mon/mon.o $(BUILD_DIR)/modules/todo/todo.o $(BUILD_DIR)/modules/req/req.o: include/structured_json.h
 $(BUILD_DIR)/modules/icat/icat.o $(BUILD_DIR)/modules/icat/sixel.o: modules/icat/sixel.h
 $(BUILD_DIR)/modules/mon/mon.o: modules/mon/lang/en.h
+$(BUILD_DIR)/modules/mon/mon.o $(BUILD_DIR)/modules/mon/json.o: modules/mon/metrics.h
 $(BUILD_DIR)/src/fnote.o $(BUILD_DIR)/modules/fnote/fnote.o: include/fnote.h
 $(BUILD_DIR)/modules/req/req.o $(BUILD_DIR)/modules/req/core/http.o $(BUILD_DIR)/modules/req/core/rest.o: modules/req/core/http.h modules/req/core/rest.h
 $(BUILD_DIR)/modules/req/req.o $(BUILD_DIR)/modules/req/core/history.o: modules/req/core/history.h
@@ -82,7 +85,11 @@ $(BUILD_DIR)/test-image-overlay: tests/test_image_overlay.c $(GUI_TARGET) $(SHEL
 	$(CC) $(CFLAGS) $(GUI_CFLAGS) tests/test_image_overlay.c src/fnote.c src/submodules/init.c src/theme.c $(REQ_CORE) $(REQ_RESOURCE) $(GUI_LIBS) -o $(BUILD_DIR)/test-image-overlay
 
 test-image-overlay: $(BUILD_DIR)/test-image-overlay
-	@./$(BUILD_DIR)/test-image-overlay; status=$$?; [ $$status -eq 0 ] || [ $$status -eq 77 ]
+	@sh tests/test_image_isolation.sh normal; status=$$?; [ $$status -eq 0 ] || [ $$status -eq 77 ]
+
+test-image-instance-isolation: $(BUILD_DIR)/test-image-overlay
+	@sh tests/test_image_isolation.sh existing; status=$$?; [ $$status -eq 0 ] || [ $$status -eq 77 ]
+	@sh tests/test_image_isolation.sh reload-existing; status=$$?; [ $$status -eq 0 ] || [ $$status -eq 77 ]
 
 test-performance: $(BUILD_DIR)/test-image-overlay
 	NIEVES_TEST_PERF=1 ./$(BUILD_DIR)/test-image-overlay
@@ -92,7 +99,7 @@ test-prompt: $(SHELL_TARGET)
 	./$(BUILD_DIR)/test-prompt
 
 test-mon: $(SHELL_TARGET)
-	$(CC) $(CFLAGS) $(SHELL_CFLAGS) tests/test_mon.c src/theme.c $(SHELL_LIBS) -o $(BUILD_DIR)/test-mon
+	$(CC) $(CFLAGS) $(SHELL_CFLAGS) tests/test_mon.c modules/mon/json.c src/theme.c $(SHELL_LIBS) -o $(BUILD_DIR)/test-mon
 	./$(BUILD_DIR)/test-mon
 
 test-fnote: $(SHELL_TARGET)
@@ -103,6 +110,9 @@ test-fnote: $(SHELL_TARGET)
 test-fnote-gui: $(GUI_TARGET) $(SHELL_TARGET)
 	$(CC) $(CFLAGS) $(GUI_CFLAGS) tests/test_fnote_gui.c src/fnote.c src/submodules/init.c src/theme.c $(REQ_CORE) $(REQ_RESOURCE) $(GUI_LIBS) -o $(BUILD_DIR)/test-fnote-gui
 	./$(BUILD_DIR)/test-fnote-gui
+
+test-window-process: $(GUI_TARGET) $(SHELL_TARGET)
+	sh tests/test_window_process.sh "$(abspath $(GUI_TARGET))"
 
 test-req: $(SHELL_TARGET)
 	@mkdir -p $(BUILD_DIR)

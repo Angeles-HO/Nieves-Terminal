@@ -248,6 +248,7 @@ typedef struct {
     long last_clear_pid;
     unsigned long long last_clear_sequence;
     char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    char *tab_id;
     int socket_fd;
     guint socket_source;
     GtkWindow *window;
@@ -2358,6 +2359,15 @@ static gboolean receive_image(gint fd, GIOCondition condition, gpointer user_dat
     return G_SOURCE_CONTINUE;
 }
 
+static GHashTable *terminal_sessions;
+
+static ImageSession *find_terminal_session(const char *tab_id)
+{
+    ImageSession *session = terminal_sessions != NULL && tab_id != NULL ?
+        g_hash_table_lookup(terminal_sessions, tab_id) : NULL;
+    return session != NULL && !session->closing ? session : NULL;
+}
+
 static gboolean setup_image_socket(ImageSession *session)
 {
     struct sockaddr_un address = {0};
@@ -2392,11 +2402,25 @@ static gboolean setup_image_socket(ImageSession *session)
         return FALSE;
     }
     image_socket_source = g_unix_fd_add(image_socket_fd, G_IO_IN, receive_image, session);
+    if (image_socket_source != 0 && session->tab_id == NULL) {
+        if (terminal_sessions == NULL) terminal_sessions = g_hash_table_new(g_str_hash, g_str_equal);
+        do {
+            g_free(session->tab_id);
+            session->tab_id = g_uuid_string_random();
+        } while (g_hash_table_contains(terminal_sessions, session->tab_id));
+        g_hash_table_insert(terminal_sessions, session->tab_id, session);
+    }
     return image_socket_source != 0;
 }
 
 static void release_image_channel(ImageSession *session)
 {
+    if (session->tab_id != NULL) {
+        if (find_terminal_session(session->tab_id) == session ||
+            (terminal_sessions != NULL && g_hash_table_lookup(terminal_sessions, session->tab_id) == session))
+            g_hash_table_remove(terminal_sessions, session->tab_id);
+        g_clear_pointer(&session->tab_id, g_free);
+    }
     if (image_visibility_source != 0) {
         g_source_remove(image_visibility_source);
         image_visibility_source = 0;
@@ -2451,7 +2475,7 @@ static void close_terminal_session(ImageSession *session)
             session->note->response_request = NULL;
             session->note->history_list = NULL;
             response->rest_owner = NULL;
-            close_tab_page(session->window, page);
+            close_tab_page(response->window, page);
         }
         if (session->note->timer != 0) {
             g_source_remove(session->note->timer);
@@ -2727,7 +2751,7 @@ static gboolean request_terminal_reload(ImageSession *session, uid_t sender_uid,
     PreferencesState *state;
     char *cwd_path, *directory, *executable;
     char **environment;
-    char *arguments[2];
+    char *arguments[3];
     GError *error = NULL;
     gboolean started;
     if (sender_uid != getuid() || session->closing || session->window == NULL || session->note != NULL ||
@@ -2743,7 +2767,8 @@ static gboolean request_terminal_reload(ImageSession *session, uid_t sender_uid,
     executable = app_project_file("build/nieves-terminal");
     if (executable == NULL) { g_free(directory); return FALSE; }
     arguments[0] = executable;
-    arguments[1] = NULL;
+    arguments[1] = "--new-instance";
+    arguments[2] = NULL;
     state = g_object_get_data(G_OBJECT(session->window), "preferences-state");
     environment = g_get_environ();
     if (state != NULL && state->profile != NULL)
@@ -5488,11 +5513,16 @@ static GtkNotebook *layout_neighbor(GtkWindow *window, GtkNotebook *source, guin
 
 static gboolean move_session_into(ImageSession *session, GtkNotebook *target, gboolean dragging)
 {
-    GtkWindow *window = session->window;
+    GtkWindow *window = session->window, *destination;
     GtkNotebook *source = session->notebook;
     GtkWidget *page = session->page, *label;
+    GtkRoot *root;
+    PreferencesState *preferences;
     int position;
     if (source == NULL || target == NULL || source == target) return FALSE;
+    root = gtk_widget_get_root(GTK_WIDGET(target));
+    if (!GTK_IS_WINDOW(root)) return FALSE;
+    destination = GTK_WINDOW(root);
     position = gtk_notebook_page_num(source, page);
     if (position < 0) return FALSE;
     label = gtk_notebook_get_tab_label(source, page);
@@ -5500,9 +5530,21 @@ static gboolean move_session_into(ImageSession *session, GtkNotebook *target, gb
     g_object_ref(label);
     if (dragging) gtk_notebook_detach_tab(source, page);
     else gtk_notebook_remove_page(source, position);
+    session->window = destination;
     position = gtk_notebook_append_page(target, page, label);
+    if (window != destination) {
+        preferences = g_object_get_data(G_OBJECT(destination), "preferences-state");
+        session->wallpaper = g_object_get_data(G_OBJECT(destination), "nieves-window-wallpaper");
+        if (session->terminal != NULL) {
+            g_object_set_data(G_OBJECT(session->terminal), "preferences-state", preferences);
+            g_object_set_data(G_OBJECT(session->terminal), "nieves-wallpaper-active",
+                              session->wallpaper != NULL && gtk_picture_get_paintable(session->wallpaper) != NULL ? GINT_TO_POINTER(1) : NULL);
+            if (preferences != NULL) app_apply_terminal_theme(session->terminal, &preferences->theme);
+        }
+        if (preferences != NULL) rest_apply_window_theme(destination, &preferences->theme);
+    }
     gtk_notebook_set_current_page(target, position);
-    set_active_group(window, target);
+    set_active_group(destination, target);
     if (session_focus_widget(session) != NULL) gtk_widget_grab_focus(session_focus_widget(session));
     g_object_unref(label);
     g_object_unref(page);
@@ -5616,8 +5658,14 @@ static GtkWidget *add_terminal_tab_in_group(GtkWindow *window, GtkNotebook *note
     environment = g_environ_setenv(environment, "NIEVES_VTE_SIXEL", supports_sixel ? "1" : "0", TRUE);
     environment = g_environ_setenv(environment, "NIEVES_NATIVE_CLIPBOARD", "1", TRUE);
     if (state->profile != NULL) environment = g_environ_setenv(environment, "NIEVES_PROFILE", state->profile, TRUE);
-    if (setup_image_socket(session)) environment = g_environ_setenv(environment, "NIEVES_IMAGE_SOCKET", image_socket_path, TRUE);
-    else environment = g_environ_unsetenv(environment, "NIEVES_IMAGE_SOCKET");
+    if (setup_image_socket(session)) {
+        environment = g_environ_setenv(environment, "NIEVES_IMAGE_SOCKET", image_socket_path, TRUE);
+        environment = g_environ_setenv(environment, "NIEVES_TAB_ID", session->tab_id, TRUE);
+    }
+    else {
+        environment = g_environ_unsetenv(environment, "NIEVES_IMAGE_SOCKET");
+        environment = g_environ_unsetenv(environment, "NIEVES_TAB_ID");
+    }
     if (shell_path != NULL)
         vte_terminal_spawn_async(session->terminal, VTE_PTY_DEFAULT, directory, command, environment,
                                  G_SPAWN_DEFAULT, NULL, NULL, NULL, -1, NULL,
@@ -5818,8 +5866,10 @@ static void activate(GtkApplication *application, gpointer user_data)
     environment = g_environ_setenv(environment, "NIEVES_NATIVE_CLIPBOARD", "1", TRUE);
     if (setup_image_socket(session)) {
         environment = g_environ_setenv(environment, "NIEVES_IMAGE_SOCKET", image_socket_path, TRUE);
+        environment = g_environ_setenv(environment, "NIEVES_TAB_ID", session->tab_id, TRUE);
     } else {
         environment = g_environ_unsetenv(environment, "NIEVES_IMAGE_SOCKET");
+        environment = g_environ_unsetenv(environment, "NIEVES_TAB_ID");
         g_warning("No se pudo iniciar el canal de imágenes de Nieves.");
     }
     gtk_window_present(GTK_WINDOW(window));
@@ -5834,19 +5884,65 @@ static void activate(GtkApplication *application, gpointer user_data)
     gtk_widget_grab_focus(terminal_widget);
 }
 
+static int on_application_command_line(GApplication *application, GApplicationCommandLine *command_line, gpointer user_data)
+{
+    GVariantDict *options = g_application_command_line_get_options_dict(command_line);
+    const char *directory = NULL;
+    GtkApplication *gtk_application = GTK_APPLICATION(application);
+    GtkWindow *window = gtk_application_get_active_window(gtk_application);
+    (void)user_data;
+    if (g_variant_dict_lookup(options, "tab", "&s", &directory)) {
+        char *path = g_canonicalize_filename(directory, g_application_command_line_get_cwd(command_line));
+        if (!g_file_test(path, G_FILE_TEST_IS_DIR)) {
+            g_application_command_line_printerr(command_line, "Nieves: directorio inválido: %s\n", directory);
+            g_free(path);
+            return 2;
+        }
+        if (window == NULL) {
+            GList *windows = gtk_application_get_windows(gtk_application);
+            if (windows != NULL) window = GTK_WINDOW(windows->data);
+        }
+        if (window != NULL) {
+            add_terminal_tab(window, path);
+            gtk_window_present(window);
+        } else activate(gtk_application, path);
+        g_free(path);
+    } else activate(gtk_application, (gpointer)g_application_command_line_get_cwd(command_line));
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     GtkApplication *application;
-    int status;
-    int option_status = theme_profile_options(argc, argv);
+    gboolean new_instance = FALSE, tab_option = FALSE, value = FALSE;
+    char **arguments = g_new0(char *, argc + 1);
+    int status, count = 0, option_status;
 
-    if (option_status < 0) return 1;
-    if (option_status == 1) return 0;
-    if (option_status == 0) argc = 1;
+    arguments[count++] = argv[0];
+    for (int index = 1; index < argc; index++) {
+        if (!value && strcmp(argv[index], "--new-instance") == 0) new_instance = TRUE;
+        else {
+            arguments[count++] = argv[index];
+            if (value) value = FALSE;
+            else if (strcmp(argv[index], "--tab") == 0) { tab_option = TRUE; value = TRUE; }
+            else if (g_str_has_prefix(argv[index], "--tab=")) tab_option = TRUE;
+        }
+    }
+    if (count == 3 && (strcmp(arguments[1], "--profile") == 0 || strcmp(arguments[1], "--p") == 0 ||
+                       strcmp(arguments[1], "-p") == 0)) new_instance = TRUE;
+    option_status = theme_profile_options(tab_option ? 1 : count, arguments);
 
-    application = gtk_application_new("dev.nieves.terminal", G_APPLICATION_NON_UNIQUE);
-    g_signal_connect(application, "activate", G_CALLBACK(activate), NULL);
-    status = g_application_run(G_APPLICATION(application), argc, argv);
+    if (option_status < 0) { g_free(arguments); return 1; }
+    if (option_status == 1) { g_free(arguments); return 0; }
+    if (option_status == 0 && !tab_option) count = 1;
+
+    application = gtk_application_new("dev.nieves.terminal", G_APPLICATION_HANDLES_COMMAND_LINE |
+                                      (new_instance ? G_APPLICATION_NON_UNIQUE : G_APPLICATION_DEFAULT_FLAGS));
+    g_application_add_main_option(G_APPLICATION(application), "tab", 0, G_OPTION_FLAG_NONE,
+                                  G_OPTION_ARG_STRING, "Open a tab in the specified directory", "DIR");
+    g_signal_connect(application, "command-line", G_CALLBACK(on_application_command_line), NULL);
+    status = g_application_run(G_APPLICATION(application), count, arguments);
     g_object_unref(application);
+    g_free(arguments);
     return status;
 }

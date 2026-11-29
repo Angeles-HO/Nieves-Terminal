@@ -85,6 +85,7 @@ int theme_update_profile(const Theme *theme, const char *name);
 char *theme_profile_edit_path(const char *name);
 int theme_activate_profile(const char *name);
 int theme_select_profile(const char *name);
+int theme_delete_profile(const char *name);
 int theme_config_profile_available(void);
 int theme_list_profiles(void);
 int theme_profile_options(int argc, char **argv);

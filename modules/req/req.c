@@ -2,6 +2,7 @@
 #include "core/http.h"
 #include "core/rest.h"
 #include "core/history.h"
+#include "structured_json.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -143,9 +144,45 @@ static void print_uncolored_body(const char *text, gsize length)
     }
 }
 
+static void print_response_json(const ReqResponse *response, const char *history_error, int code)
+{
+    JsonBuilder *builder = json_builder_new();
+    JsonGenerator *generator = json_generator_new();
+    JsonNode *root;
+    gsize length;
+    const char *data = g_bytes_get_data(response->body, &length);
+    if (length == 0) data = "";
+    gboolean utf8 = g_utf8_validate(data, length, NULL) && memchr(data, '\0', length) == NULL;
+    char *body = utf8 ? g_strndup(data, length) : g_base64_encode((const guchar *)data, length);
+    char *text;
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "version"); json_builder_add_int_value(builder, 1);
+    if (code != 0) {
+        json_builder_set_member_name(builder, "error");
+        json_builder_add_string_value(builder, response->truncated ? "Response truncated" : "HTTP error");
+        json_builder_set_member_name(builder, "code"); json_builder_add_int_value(builder, code);
+    }
+    json_builder_set_member_name(builder, "status"); json_builder_add_int_value(builder, response->status);
+    json_builder_set_member_name(builder, "truncated"); json_builder_add_boolean_value(builder, response->truncated);
+    json_builder_set_member_name(builder, "bytes"); json_builder_add_int_value(builder, length);
+    json_builder_set_member_name(builder, "body_encoding"); json_builder_add_string_value(builder, utf8 ? "utf-8" : "base64");
+    json_builder_set_member_name(builder, "body"); json_builder_add_string_value(builder, body);
+    if (history_error != NULL) {
+        char *valid = g_utf8_make_valid(history_error, -1);
+        json_builder_set_member_name(builder, "history_error"); json_builder_add_string_value(builder, valid);
+        g_free(valid);
+    }
+    json_builder_end_object(builder);
+    root = json_builder_get_root(builder);
+    json_generator_set_root(generator, root);
+    text = json_generator_to_data(generator, NULL);
+    puts(text);
+    g_free(body); g_free(text); json_node_free(root); g_object_unref(generator); g_object_unref(builder);
+}
+
 static int send_request(const ReqDocument *document, ReqRequest *request,
                         GHashTable *responses, GHashTable *dotenv, const Theme *theme,
-                        const char *origin, const char *source, gboolean direct)
+                        const char *origin, const char *source, gboolean direct, gboolean metadata_json, gboolean json)
 {
     GError *error = NULL;
     char *url = req_resolve(document, request->url, responses, dotenv, &error);
@@ -161,13 +198,21 @@ static int send_request(const ReqDocument *document, ReqRequest *request,
     }
     {
         gsize length;
+        char *history_warning = NULL;
         const char *data = g_bytes_get_data(state.response->body, &length);
         if (theme != NULL && theme->req_history) {
             GError *history_error = NULL;
             if (!req_history_record(request, origin, source, direct, state.response->status, state.response->elapsed_us, length, &history_error)) {
-                fprintf(stderr, "req: no se pudo guardar el historial: %s\n", history_error->message);
+                if (json) history_warning = g_strdup(history_error->message);
+                else fprintf(stderr, "req: no se pudo guardar el historial: %s\n", history_error->message);
                 g_clear_error(&history_error);
             }
+        }
+        status = state.response->truncated ? 3 : state.response->status >= 400 ? 1 : 0;
+        if (json) {
+            print_response_json(state.response, history_warning, status);
+            g_free(history_warning);
+            goto done;
         }
         gboolean color = isatty(STDOUT_FILENO) && g_getenv("NO_COLOR") == NULL;
         gboolean metadata_color = color && isatty(STDERR_FILENO);
@@ -178,15 +223,33 @@ static int send_request(const ReqDocument *document, ReqRequest *request,
                     state.response->status < 500 ? REQ_STATUS_4XX : REQ_STATUS_5XX;
         char *status_text = g_strdup_printf("%u %s", state.response->status,
                             state.response->reason != NULL ? state.response->reason : "");
-        if (metadata_color) print_colored(metadata, request->method, strlen(request->method), theme, REQ_METHOD);
-        else fputs(request->method, metadata);
-        fputc(' ', metadata);
-        if (metadata_color) print_colored(metadata, safe_url, strlen(safe_url), theme, REQ_URL);
-        else fputs(safe_url, metadata);
-        fputs("  ", metadata);
-        if (metadata_color) print_colored(metadata, status_text, strlen(status_text), theme, status_color);
-        else fputs(status_text, metadata);
-        fprintf(metadata, "  %.1f ms\n", state.response->elapsed_us / 1000.0);
+        if (metadata_json) {
+            JsonBuilder *builder = json_builder_new();
+            JsonGenerator *generator = json_generator_new();
+            JsonNode *root;
+            char *text;
+            json_builder_begin_object(builder);
+            json_builder_set_member_name(builder, "version"); json_builder_add_int_value(builder, 1);
+            json_builder_set_member_name(builder, "status"); json_builder_add_int_value(builder, state.response->status);
+            json_builder_set_member_name(builder, "truncated"); json_builder_add_boolean_value(builder, state.response->truncated);
+            json_builder_set_member_name(builder, "bytes"); json_builder_add_int_value(builder, length);
+            json_builder_end_object(builder);
+            root = json_builder_get_root(builder);
+            json_generator_set_root(generator, root);
+            text = json_generator_to_data(generator, NULL);
+            fprintf(metadata, "%s\n", text);
+            g_free(text); json_node_free(root); g_object_unref(generator); g_object_unref(builder);
+        } else {
+            if (metadata_color) print_colored(metadata, request->method, strlen(request->method), theme, REQ_METHOD);
+            else fputs(request->method, metadata);
+            fputc(' ', metadata);
+            if (metadata_color) print_colored(metadata, safe_url, strlen(safe_url), theme, REQ_URL);
+            else fputs(safe_url, metadata);
+            fputs("  ", metadata);
+            if (metadata_color) print_colored(metadata, status_text, strlen(status_text), theme, status_color);
+            else fputs(status_text, metadata);
+            fprintf(metadata, "  %.1f ms\n", state.response->elapsed_us / 1000.0);
+        }
         g_free(status_text);
         if (uri != NULL) g_uri_unref(uri);
         g_free(safe_url);
@@ -198,20 +261,20 @@ static int send_request(const ReqDocument *document, ReqRequest *request,
                 else if (!color) print_uncolored_body(data, length);
                 else fwrite(data, 1, length, stdout);
                 if (parser != NULL) g_object_unref(parser);
-            } else fprintf(metadata, "(binario, %zu bytes)\n", length);
+            } else if (!metadata_json) fprintf(metadata, "(binario, %zu bytes)\n", length);
         }
-        if (state.response->truncated) fputs("(respuesta truncada a 2 MB)\n", metadata);
+        if (state.response->truncated && !metadata_json) fputs("(respuesta truncada a 2 MB)\n", metadata);
         if (request->name != NULL && length > 0 && !state.response->truncated) {
             JsonParser *parser = json_parser_new();
             if (json_parser_load_from_data(parser, data, length, NULL))
                 g_hash_table_replace(responses, g_strdup(request->name), json_node_copy(json_parser_get_root(parser)));
             g_object_unref(parser);
         }
-        status = state.response->status >= 400 ? 1 : 0;
     }
 done:
     if (error != NULL) {
-        fprintf(stderr, "req: %s\n", error->message);
+        if (json) structured_json_error(error->message, status);
+        else fprintf(stderr, "req: %s\n", error->message);
         g_clear_error(&error);
     }
     req_response_free(state.response);
@@ -253,7 +316,7 @@ static int run_document(const char *path, const char *mode, const char *name, co
     for (guint index = 0; index < document->requests->len; index++) {
         ReqRequest *request = g_ptr_array_index(document->requests, index);
         if (name != NULL && g_strcmp0(name, request->name) != 0) continue;
-        result = send_request(document, request, responses, dotenv, theme, origin, "file", FALSE);
+        result = send_request(document, request, responses, dotenv, theme, origin, "file", FALSE, FALSE, FALSE);
         if (result != 0 || name != NULL) break;
     }
 done:
@@ -365,7 +428,7 @@ static int run_history(int argc, char **argv, const Theme *theme)
                 }
                 if (document == NULL && error == NULL) document = req_document_parse("", &error);
                 if (error == NULL) result = send_request(document, &request, responses, dotenv, theme, selected->origin, selected->source,
-                                                         g_strcmp0(selected->origin, "cli") == 0);
+                                                         g_strcmp0(selected->origin, "cli") == 0, FALSE, FALSE);
                 else result = 1;
                 if (dotenv != NULL) g_hash_table_unref(dotenv);
                 g_hash_table_unref(responses);
@@ -393,9 +456,18 @@ failed:
     return 1;
 }
 
-int req_run(int argc, char **argv, const Theme *theme)
+static int req_run_options(int argc, char **argv, const Theme *theme, gboolean json)
 {
-    int offset = argc > 1 && strcmp(argv[1], "-s") == 0 ? 2 : 1;
+    int offset = 1;
+    gboolean metadata_json = FALSE;
+    while (offset < argc && (strcmp(argv[offset], "-s") == 0 || strcmp(argv[offset], "--metadata-json") == 0)) {
+        if (strcmp(argv[offset], "--metadata-json") == 0) {
+            if (metadata_json) goto usage;
+            metadata_json = TRUE;
+        }
+        offset++;
+    }
+    if (json && (metadata_json || offset >= argc || argv[offset][0] == '-')) goto usage;
     if (argc >= 2 && (strcmp(argv[1], "-l") == 0 || strcmp(argv[1], "--history") == 0))
         return run_history(argc, argv, theme);
     if (argc >= 2 && strcmp(argv[1], "-e") == 0) {
@@ -428,14 +500,37 @@ int req_run(int argc, char **argv, const Theme *theme)
                 request.body = argv[++index];
             else goto direct_done;
         }
-        result = send_request(document, &request, responses, NULL, theme, "cli", "cli", TRUE);
+        result = send_request(document, &request, responses, NULL, theme, "cli", "cli", TRUE, metadata_json, json);
 direct_done:
+        if (json && result == 2) structured_json_error("Invalid req arguments", 2);
         g_ptr_array_unref(request.headers);
         g_hash_table_unref(responses);
         req_document_free(document);
         return result;
     }
 usage:
-    fprintf(stderr, "Uso: req [-s] MÉTODO URL [-H CABECERA] [-d CUERPO] | req -r ARCHIVO [--list | --all | --request NOMBRE] | req -e [ARCHIVO] | req -l [-n N | ID [-s] | --clear]\n");
+    if (json) structured_json_error("Invalid req arguments", 2);
+    else fprintf(stderr, "Uso: req [-s] MÉTODO URL [-H CABECERA] [-d CUERPO] | req -r ARCHIVO [--list | --all | --request NOMBRE] | req -e [ARCHIVO] | req -l [-n N | ID [-s] | --clear]\n");
     return 2;
+}
+
+int req_run(int argc, char **argv, const Theme *theme)
+{
+    char **filtered = g_new0(char *, argc + 1);
+    gboolean json = FALSE, value = FALSE, duplicate = FALSE;
+    int count = 0, result;
+    filtered[count++] = argv[0];
+    for (int index = 1; index < argc; index++) {
+        if (!value && strcmp(argv[index], "--json") == 0) {
+            if (json) duplicate = TRUE;
+            json = TRUE;
+        } else {
+            filtered[count++] = argv[index];
+            if (value) value = FALSE;
+            else value = strcmp(argv[index], "-H") == 0 || strcmp(argv[index], "-d") == 0;
+        }
+    }
+    result = duplicate ? structured_json_error("Duplicate --json option", 2) : req_run_options(count, filtered, theme, json);
+    g_free(filtered);
+    return result;
 }

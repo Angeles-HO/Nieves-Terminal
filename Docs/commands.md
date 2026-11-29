@@ -4,6 +4,21 @@ Esta guía recoge los comandos propios de la shell de Nieves Terminal. Los demá
 
 Cada comando propio admite `-h` y `--help` para mostrar su ayuda en inglés. Los textos se mantienen en archivos INI independientes en `lang/en/`, por ejemplo [fnote.ini](../lang/en/fnote.ini), y se instalan junto a la shell; todavía no hay selector de idioma. Esta separación cubre las ayudas, no todos los mensajes ni la salida de los comandos.
 
+## Opciones reservadas
+
+| Opción         | Uso reservado                                                                                         |
+| -------------- | ----------------------------------------------------------------------------------------------------- |
+| `-h`, `--help` | Ayuda; `icat -h ALTO` conserva su uso para la altura.                                                 |
+| `--json`       | Salida estructurada de los comandos que la implementan: `todo`, `mon` y peticiones directas de `req`. |
+
+Con `--json` se escribe un único objeto JSON en stdout, sin colores ni bytes de escape de terminal, incluso en una TTY. La raíz incluye `version: 1`. Un fallo incluye `error` y `code`, igual al código de salida; puede incluir también resultados parciales:
+
+```json
+{ "version": 1, "error": "Invalid arguments", "code": 2 }
+```
+
+Los errores de sintaxis de la shell anteriores al despacho del comando, como comillas sin cerrar, no llegan al módulo y no usan este formato.
+
 ## Propuestas para implementar
 
 ### Monitoreo
@@ -30,6 +45,8 @@ Cada comando propio admite `-h` y `--help` para mostrar su ayuda en inglés. Los
 | `reload` o `nt --reload` | Reinicia la ventana de Nieves en el directorio actual. |
 
 `cd` admite rutas relativas o absolutas y `~`; usa comillas para rutas con espacios. Al cerrar, la shell devuelve el estado del último comando ejecutado; si no se ejecutó ninguno, devuelve `0`. Las líneas vacías y `exit` no cambian ese estado.
+
+El indicador del prompt corresponde al comando anterior, no al que se está escribiendo. Las tuberías y redirecciones admiten comandos internos, por ejemplo `ts 0 | cat` o `mon --json | jq .`. Como en `/bin/sh`, el resultado de una tubería es el de su última etapa; un fallo anterior puede quedar oculto. Las etapas se ejecutan en procesos separados: `cd`, `z` y los cambios de tema dentro de una tubería no modifican la shell padre, aunque operaciones persistentes como guardar un alias sí afectan a sus archivos.
 
 Después de compilar, `reload` o `nt --reload` inicia los ejecutables actualizados y cierra la ventana anterior. Solo funciona dentro de Nieves y requiere que la ventana tenga una sola pestaña y ningún proceso activo, para evitar perder otras sesiones o trabajos. Si el arranque falla, la ventana actual permanece abierta. El contenido y el historial visible de la terminal no se conservan; el historial guardado de comandos sí.
 
@@ -79,6 +96,20 @@ En una terminal interactiva, cuando hay más de 20 resultados, el menú permite 
 
 Las instantáneas son independientes por directorio y se guardan en `$XDG_STATE_HOME/nieves-terminal/todo`, o en `~/.local/state/nieves-terminal/todo`.
 
+`todo --json` escanea y guarda la instantánea, y escribe en stdout un objeto con `items` (`type`, `path`, `task`), `errors`, `truncated`, `skipped_files`, `skipped_directories` y `shortened_tasks`. `truncated` indica que se alcanzó el límite de resultados. Los archivos grandes, la profundidad y las tareas recortadas se cuentan por separado; los binarios, enlaces y directorios excluidos deliberadamente no se cuentan. Tanto el escaneo normal como el JSON devuelven `3` si se alcanzó un límite, hubo recortes o hubo errores de lectura; `0` indica un escaneo completo dentro de las exclusiones descritas. Los errores de persistencia devuelven `1` y los argumentos inválidos `2`.
+
+```json
+{
+  "version": 1,
+  "errors": 0,
+  "truncated": false,
+  "skipped_files": 0,
+  "skipped_directories": 0,
+  "shortened_tasks": 0,
+  "items": [{ "type": "TODO", "path": "main.c:1", "task": "TODO: example" }]
+}
+```
+
 ## ts
 
 `ts [MILISEGUNDOS]` muestra un timestamp Unix en milisegundos, su fecha local y una distancia aproximada respecto al presente. Sin argumento usa la hora actual. Acepta valores negativos, por ejemplo `ts -1`.
@@ -101,17 +132,19 @@ No envía señales si hay varios dueños visibles, si algún socket no se puede 
 
 Gestiona la selección de perfiles visuales desde la shell:
 
-| Comando             | Descripción                                                                          |
-| ------------------- | ------------------------------------------------------------------------------------ |
-| `profile -l`        | Lista `default`, los perfiles guardados y `config` cuando está disponible.           |
-| `profile -c NOMBRE` | Crea y selecciona un perfil con la configuración actual, sin sobrescribir otro.      |
-| `profile -e NOMBRE` | Edita un perfil guardado con `$VISUAL`, `$EDITOR` o `vi`.                            |
-| `profile NOMBRE`    | Aplica el perfil a la ventana y shell actuales y lo recuerda para próximas ventanas. |
-| `profile -p NOMBRE` | Forma compatible de `profile NOMBRE`.                                                |
+| Comando              | Descripción                                                                          |
+| -------------------- | ------------------------------------------------------------------------------------ |
+| `profile -l`         | Lista `default`, los perfiles guardados y `config` cuando está disponible.           |
+| `profile -c NOMBRE`  | Crea y selecciona un perfil con la configuración actual, sin sobrescribir otro.      |
+| `profile -e NOMBRE`  | Edita un perfil guardado con `$VISUAL`, `$EDITOR` o `vi`.                            |
+| `profile -rm NOMBRE` | Elimina un perfil guardado que no esté seleccionado.                                 |
+| `profile -d`         | Desactiva el perfil actual y selecciona `default`.                                   |
+| `profile NOMBRE`     | Aplica el perfil a la ventana y shell actuales y lo recuerda para próximas ventanas. |
+| `profile -p NOMBRE`  | Forma compatible de `profile NOMBRE`.                                                |
 
-`NOMBRE` puede ser un perfil guardado, `default` o `config` si existe la configuración de usuario. `-c` conserva también el fondo temporal y sus ajustes; `-e` requiere un perfil guardado y recarga los cambios si está seleccionado. `default` y `config` no se pueden editar con `-e`. Para eliminar perfiles, consulta las opciones de inicio más abajo.
+`NOMBRE` puede ser un perfil guardado, `default` o `config` si existe la configuración de usuario. `-c` conserva también el fondo temporal y sus ajustes; `-e` requiere un perfil guardado y recarga los cambios si está seleccionado. `default` y `config` no se pueden editar con `-e` ni eliminar. Para eliminar el perfil seleccionado, primero usa `profile -d`; la selección se guarda en `$XDG_CONFIG_HOME/nieves-terminal/selected-profile` o `~/.config/nieves-terminal/selected-profile`, y los perfiles en el subdirectorio `profiles/`.
 
-Para perfiles llamados `-l`, `-p`, `-c` o `-e`, usa `profile -p NOMBRE`, ya que esos argumentos tienen significado especial.
+Para perfiles cuyo nombre comienza con `-`, usa `profile -p NOMBRE`, ya que esos argumentos pueden tener significado especial.
 
 ## icat
 
@@ -128,7 +161,7 @@ Muestra la imagen de `RUTA` en una terminal interactiva. Acepta rutas relativas 
 ## mon
 
 ```text
-mon [cpu | gpu | mm | proc | port | net | disk | temp | -t [N] | --top [N] | -1 | -h [-n] | --help [-n]]
+mon [cpu | gpu | mm | proc | port | net | disk | temp | -t [N] | --top [N] | -1 | --json | -h [-n] | --help [-n]]
 ```
 
 | Comando                       | Descripción                                                                                       |
@@ -145,10 +178,31 @@ mon [cpu | gpu | mm | proc | port | net | disk | temp | -t [N] | --top [N] | -1 
 | `mon -t [N]`                  | Muestra los procesos con más uso de CPU.                                                          |
 | `mon --top [N]`               | Equivalente a `mon -t [N]`.                                                                       |
 | `mon -1`                      | Muestra una sola muestra sin secuencias de terminal.                                              |
+| `mon --json`                  | Muestra una muestra de CPU, memoria y GPU en JSON.                                                |
 | `mon -h` o `mon --help`       | Muestra la ayuda breve y las teclas principales.                                                  |
 | `mon -h -n` o `mon --help -n` | Muestra los controles de navegación y acciones sobre procesos.                                    |
 
 `N` es el número máximo de procesos y debe ser un entero positivo; si se omite, se usan 10. En una terminal interactiva, `mon` se actualiza continuamente y se cierra con `q` o `Ctrl+C`; con salida redirigida muestra una sola muestra. Los parámetros anteriores no se combinan. Consulta [Características](features.md#monitor-del-sistema) para los controles y las métricas.
+
+`mon --json` toma dos lecturas de CPU separadas por unos 200 ms. Incluye `cpu_percent`, memoria en bytes y una lista `gpus` con las métricas disponibles; `null` representa datos desconocidos y una lista vacía indica que no se detectaron GPU. Todavía no incluye procesos, red, discos ni sensores generales. Si no puede acceder al directorio de GPU, `gpus` es `null`.
+
+Cada GPU incluye `name`, `driver`, `busy_percent`, `vram_used_bytes`, `vram_total_bytes`, `frequency_mhz`, `max_frequency_mhz`, `temperature_celsius` y `power_watts`; los valores desconocidos son `null`.
+
+```json
+{
+  "version": 1,
+  "cpu_percent": 12.5,
+  "memory": {
+    "total_bytes": 2048,
+    "available_bytes": 1024,
+    "swap_total_bytes": 0,
+    "swap_free_bytes": 0,
+    "cached_bytes": 256,
+    "buffers_bytes": 128
+  },
+  "gpus": []
+}
+```
 
 En las cuatro vistas nuevas, `↑`/`↓` desplazan, espacio pausa, `+`/`-` cambia el intervalo y `q` o `Esc` sale. Con salida redirigida se toma una muestra sin secuencias de terminal; las tasas se calculan entre dos lecturas.
 
@@ -206,7 +260,7 @@ Las notas se guardan con permisos privados (`0600`) y se actualizan atómicament
 Envía peticiones HTTP y trabaja con archivos REST.
 
 ```text
-req [-s] MÉTODO URL [-H CABECERA] [-d CUERPO]
+req [-s] [--json] MÉTODO URL [-H CABECERA] [-d CUERPO]
 req -r ARCHIVO [--list | --all | --request NOMBRE]
 req -e [ARCHIVO]
 req -l [-n N | ID [-s] | --clear]
@@ -224,6 +278,21 @@ req -e api.rest
 
 La respuesta se limita a 2 MB. La CLI y los archivos de respuesta guardados pueden revelar secretos; el filtrado del panel y del historial no es completo. Evita credenciales literales y revisa las salidas antes de compartirlas. Consulta la [referencia de req](req-reference.md) para el formato REST, historial, editor y detalles de seguridad.
 
+Para peticiones directas, `--json` devuelve `status`, `truncated`, `bytes` (bytes retenidos), `body` y `body_encoding`. El cuerpo es texto UTF-8 cuando es válido y no contiene NUL; en otro caso está codificado en Base64. Los caracteres de control se representan mediante escapes JSON. Un fallo al guardar el historial aparece en `history_error` sin cambiar el código de la petición. Las respuestas HTTP erróneas o truncadas conservan el cuerpo y los metadatos junto a `error` y `code`; los fallos de transporte no tienen respuesta. `--json` no se combina con los modos de archivos, editor o historial.
+
+```json
+{
+  "version": 1,
+  "status": 200,
+  "truncated": false,
+  "bytes": 11,
+  "body_encoding": "utf-8",
+  "body": "{\"ok\":true}"
+}
+```
+
+El código de salida es `0` para respuestas HTTP inferiores a 400 completas, `1` para errores HTTP o de transporte, `2` para argumentos inválidos y `3` para cualquier respuesta truncada, incluso si su estado HTTP es de error. Por compatibilidad, `--metadata-json` sigue escribiendo metadatos versionados en stderr y el cuerpo de texto en stdout; sus errores pueden ser texto y las respuestas binarias no se escriben como cuerpo. No se combina con `--json`.
+
 ## Opciones de inicio
 
 Estas opciones se pasan al iniciar `./build/nieves-terminal` o `./build/nieves-shell`; no son subcomandos de `profile`:
@@ -233,9 +302,11 @@ Estas opciones se pasan al iniciar `./build/nieves-terminal` o `./build/nieves-s
 | `--profile NOMBRE`, `--p NOMBRE` o `-p NOMBRE` | Inicia la instancia con el perfil indicado, sin cambiar la selección recordada. |
 | `--save-profile NOMBRE` o `--sp NOMBRE`        | Guarda el tema actual como perfil nuevo y termina.                              |
 | `--list-profiles` o `--lp`                     | Lista los perfiles guardados y termina.                                         |
-| `--delete-profile NOMBRE` o `--dp NOMBRE`      | Elimina el perfil guardado indicado y termina, sin pedir confirmación.          |
+| `--delete-profile NOMBRE` o `--dp NOMBRE`      | Elimina un perfil guardado no seleccionado y termina, sin pedir confirmación.   |
 
 Los nombres de perfiles admiten letras ASCII, números, guiones y guiones bajos; `default` y `config` son nombres reservados. Guardar no sobrescribe un perfil existente.
+
+La aplicación gráfica usa una instancia por sesión D-Bus: iniciar `nt` de nuevo abre otra ventana en el proceso existente. `nt --tab DIR` abre una pestaña en la última ventana activa, o crea una ventana si aún no existe. `nt --new-instance` inicia un proceso independiente; un perfil indicado explícitamente con `--profile` también usa un proceso independiente. Estas opciones no están disponibles en `nieves-shell`.
 
 La shell de consola también admite `--help` o `-h` para mostrar su ayuda y `--version` para mostrar la versión:
 

@@ -96,6 +96,73 @@ static void test_scan_and_persistence(void)
     g_assert_cmpstr(((TodoItem *)g_ptr_array_index(items, 3))->type, ==, "BUG");
     g_assert_cmpstr(((TodoItem *)g_ptr_array_index(items, 4))->type, ==, "TODO");
     g_assert_cmpstr(((TodoItem *)g_ptr_array_index(items, 5))->type, ==, "TODO");
+    {
+        GSubprocessLauncher *launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                                                                   G_SUBPROCESS_FLAGS_STDERR_PIPE);
+        char *large_path = g_build_filename(project, "large.txt", NULL);
+        char *large_text = g_strnfill(TODO_MAX_FILE + 1, 'a');
+        g_subprocess_launcher_set_cwd(launcher, project);
+        g_subprocess_launcher_setenv(launcher, "XDG_STATE_HOME", state, TRUE);
+        g_subprocess_launcher_unsetenv(launcher, "NIEVES_PROFILE");
+        for (int attempt = 0; attempt < 2; attempt++) {
+            GSubprocess *process;
+            JsonParser *parser = json_parser_new();
+            JsonObject *object;
+            char *output = NULL;
+            if (attempt == 1) g_assert_true(g_file_set_contents(large_path, large_text, TODO_MAX_FILE + 1, &error));
+            process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), NULL);
+            g_assert_no_error(error);
+            g_assert_true(g_subprocess_communicate_utf8(process, "todo --json\n", NULL, &output, NULL, &error));
+            g_assert_no_error(error);
+            g_assert_cmpint(g_subprocess_get_exit_status(process), ==, attempt == 0 ? 0 : 3);
+            g_assert_true(json_parser_load_from_data(parser, output, -1, &error));
+            object = json_node_get_object(json_parser_get_root(parser));
+            g_assert_cmpint(json_object_get_int_member(object, "version"), ==, 1);
+            if (attempt == 1) {
+                g_assert_cmpint(json_object_get_int_member(object, "code"), ==, 3);
+                g_assert_nonnull(json_object_get_string_member(object, "error"));
+            }
+            g_assert_cmpint(json_object_get_int_member(object, "errors"), ==, 0);
+            g_assert_cmpint(json_object_get_int_member(object, "skipped_files"), ==, attempt);
+            g_assert_false(json_object_get_boolean_member(object, "truncated"));
+            g_assert_cmpuint(json_array_get_length(json_object_get_array_member(object, "items")), ==, 6);
+            g_free(output);
+            g_object_unref(parser);
+            g_object_unref(process);
+        }
+        {
+            GSubprocess *process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), NULL);
+            char *output = NULL, *errors = NULL;
+            g_assert_no_error(error);
+            g_assert_true(g_subprocess_communicate_utf8(process, "todo\n", NULL, &output, &errors, &error));
+            g_assert_no_error(error);
+            g_assert_cmpint(g_subprocess_get_exit_status(process), ==, 3);
+            g_assert_nonnull(strstr(errors, "omitidos por tamaño"));
+            g_free(output); g_free(errors); g_object_unref(process);
+        }
+        {
+            GSubprocess *process;
+            JsonParser *parser = json_parser_new();
+            JsonObject *object;
+            char *output = NULL, *errors = NULL;
+            g_subprocess_launcher_setenv(launcher, "XDG_STATE_HOME", source, TRUE);
+            process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), "--internal", "todo", "--json", NULL);
+            g_assert_no_error(error);
+            g_assert_true(g_subprocess_communicate_utf8(process, NULL, NULL, &output, &errors, &error));
+            g_assert_no_error(error);
+            g_assert_cmpint(g_subprocess_get_exit_status(process), ==, 1);
+            g_assert_cmpstr(errors, ==, "");
+            g_assert_true(json_parser_load_from_data(parser, output, -1, &error));
+            object = json_node_get_object(json_parser_get_root(parser));
+            g_assert_cmpint(json_object_get_int_member(object, "version"), ==, 1);
+            g_assert_cmpint(json_object_get_int_member(object, "code"), ==, 1);
+            g_assert_nonnull(json_object_get_string_member(object, "error"));
+            g_free(output); g_free(errors); g_object_unref(process); g_object_unref(parser);
+        }
+        g_remove(large_path);
+        g_free(large_path); g_free(large_text);
+        g_object_unref(launcher);
+    }
     g_assert_cmpint(todo_run(2, list_args, NULL), ==, 0);
     g_assert_cmpint(todo_run(3, delete_args, NULL), ==, 0);
     g_ptr_array_set_size(items, 0);

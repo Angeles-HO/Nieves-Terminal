@@ -23,7 +23,15 @@ static void respond(SoupServer *server, SoupServerMessage *message, const char *
     (void)query;
     (void)user_data;
     soup_server_message_set_status(message, SOUP_STATUS_OK, NULL);
-    if (g_strcmp0(path, "/large") == 0) {
+    if (g_strcmp0(path, "/missing") == 0) {
+        soup_server_message_set_status(message, SOUP_STATUS_NOT_FOUND, NULL);
+        soup_server_message_set_response(message, "text/plain", SOUP_MEMORY_STATIC, "missing", 7);
+    } else if (g_strcmp0(path, "/binary") == 0) {
+        static const char bytes[] = {'A', '\0', '\033', (char)0xff};
+        soup_server_message_set_response(message, "application/octet-stream", SOUP_MEMORY_STATIC, bytes, sizeof(bytes));
+    } else if (g_strcmp0(path, "/empty") == 0) {
+        soup_server_message_set_response(message, "text/plain", SOUP_MEMORY_STATIC, "", 0);
+    } else if (g_strcmp0(path, "/large") == 0) {
         char *data = g_malloc0(REQ_RESPONSE_LIMIT + 10);
         memset(data, 'x', REQ_RESPONSE_LIMIT + 9);
         soup_server_message_set_response(message, "text/plain", SOUP_MEMORY_TAKE, data, REQ_RESPONSE_LIMIT + 9);
@@ -331,6 +339,85 @@ static void test_cli_pipe(void)
         g_main_loop_unref(state.loop);
         g_object_unref(process);
     }
+    for (guint variant = 0; variant < 3; variant++) {
+        const char *suffix = variant == 0 ? "" : variant == 1 ? "large" : "missing";
+        char *target = g_strconcat(url, suffix, NULL);
+        ShellResult state = {0};
+        GSubprocess *process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"),
+                                                            "--req", "--metadata-json", "GET", target, NULL);
+        JsonObject *metadata;
+        g_assert_no_error(error);
+        state.loop = g_main_loop_new(NULL, FALSE);
+        g_subprocess_communicate_utf8_async(process, NULL, NULL, shell_finished, &state);
+        g_main_loop_run(state.loop);
+        g_assert_no_error(state.error);
+        g_assert_cmpint(g_subprocess_get_exit_status(process), ==, variant == 0 ? 0 : variant == 1 ? 3 : 1);
+        g_assert_true(json_parser_load_from_data(parser, state.errors, -1, &error));
+        g_assert_no_error(error);
+        metadata = json_node_get_object(json_parser_get_root(parser));
+        g_assert_cmpint(json_object_get_int_member(metadata, "status"), ==, variant == 2 ? 404 : 200);
+        g_assert_cmpint(json_object_get_boolean_member(metadata, "truncated"), ==, variant == 1);
+        g_assert_cmpuint(strlen(state.output), ==, variant == 0 ? 11 : variant == 1 ? REQ_RESPONSE_LIMIT : 7);
+        g_free(target); g_free(state.output); g_free(state.errors);
+        g_main_loop_unref(state.loop); g_object_unref(process);
+    }
+    for (guint variant = 0; variant < 7; variant++) {
+        const char *suffixes[] = {"", "large", "missing", "binary", "escape", "empty", ""};
+        char *target = g_strconcat(url, suffixes[variant], NULL);
+        ShellResult state = {0};
+        GSubprocess *process;
+        if (variant == 6) process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"),
+                                      "--req", "POST", target, "-d", "--json", "--json", NULL);
+        else process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"),
+                               "--req", "GET", target, "--json", NULL);
+        JsonObject *object;
+        g_assert_no_error(error);
+        state.loop = g_main_loop_new(NULL, FALSE);
+        g_subprocess_communicate_utf8_async(process, NULL, NULL, shell_finished, &state);
+        g_main_loop_run(state.loop);
+        g_assert_no_error(state.error);
+        g_assert_cmpint(g_subprocess_get_exit_status(process), ==, variant == 1 ? 3 : variant == 2 ? 1 : 0);
+        g_assert_cmpstr(state.errors, ==, "");
+        g_assert_null(strchr(state.output, '\033'));
+        g_assert_true(json_parser_load_from_data(parser, state.output, -1, &error));
+        g_assert_no_error(error);
+        object = json_node_get_object(json_parser_get_root(parser));
+        g_assert_cmpint(json_object_get_int_member(object, "version"), ==, 1);
+        g_assert_cmpint(json_object_get_int_member(object, "status"), ==, variant == 2 ? 404 : 200);
+        g_assert_cmpint(json_object_get_boolean_member(object, "truncated"), ==, variant == 1);
+        if (variant == 1 || variant == 2)
+            g_assert_cmpint(json_object_get_int_member(object, "code"), ==, variant == 1 ? 3 : 1);
+        if (variant == 3) {
+            g_assert_cmpstr(json_object_get_string_member(object, "body_encoding"), ==, "base64");
+            g_assert_cmpstr(json_object_get_string_member(object, "body"), ==, "QQAb/w==");
+        } else {
+            g_assert_cmpstr(json_object_get_string_member(object, "body_encoding"), ==, "utf-8");
+            if (variant == 4) g_assert_cmpstr(json_object_get_string_member(object, "body"), ==, "plain \033[31mred\033[0m");
+            if (variant == 5) g_assert_cmpstr(json_object_get_string_member(object, "body"), ==, "");
+        }
+        g_free(target); g_free(state.output); g_free(state.errors);
+        g_main_loop_unref(state.loop); g_object_unref(process);
+    }
+    {
+        const char *inputs[] = {"req --json\n", "req --json -r missing\n", "req --json --json GET x\n",
+                    "req --json GET http://127.0.0.1:1\n", "todo --json -l\n"};
+        for (guint index = 0; index < G_N_ELEMENTS(inputs); index++) {
+            char *output = NULL, *errors = NULL;
+            GSubprocess *process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), NULL);
+            JsonObject *object;
+            g_assert_no_error(error);
+            g_assert_true(g_subprocess_communicate_utf8(process, inputs[index], NULL, &output, &errors, &error));
+            g_assert_no_error(error);
+            g_assert_cmpint(g_subprocess_get_exit_status(process), ==, index == 3 ? 1 : 2);
+            g_assert_cmpstr(errors, ==, "");
+            g_assert_true(json_parser_load_from_data(parser, output, -1, &error));
+            object = json_node_get_object(json_parser_get_root(parser));
+            g_assert_cmpint(json_object_get_int_member(object, "version"), ==, 1);
+            g_assert_cmpint(json_object_get_int_member(object, "code"), ==, index == 3 ? 1 : 2);
+            g_assert_nonnull(json_object_get_string_member(object, "error"));
+            g_free(output); g_free(errors); g_object_unref(process);
+        }
+    }
     {
         char *rest_path = g_build_filename(directory, "request.rest", NULL);
         char *document = g_strdup_printf("@base = %s\nGET {{base}}\n", url);
@@ -457,7 +544,7 @@ static void test_cli_tty(void)
     g_assert_true(soup_server_listen_local(server, 0, SOUP_SERVER_LISTEN_IPV4_ONLY, &error));
     uris = soup_server_get_uris(server);
     url = g_uri_to_string(uris->data);
-    for (guint variant = 0; variant < 2; variant++) {
+    for (guint variant = 0; variant < 5; variant++) {
         int master, slave;
         struct termios terminal;
         GSubprocessLauncher *launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDERR_PIPE);
@@ -474,9 +561,12 @@ static void test_cli_tty(void)
         g_subprocess_launcher_setenv(launcher, "XDG_CONFIG_HOME", directory, TRUE);
         g_subprocess_launcher_setenv(launcher, "XDG_STATE_HOME", directory, TRUE);
         g_subprocess_launcher_setenv(launcher, "NIEVES_PROFILE", "config", TRUE);
-        if (variant == 0) g_subprocess_launcher_unsetenv(launcher, "NO_COLOR");
+        if (variant != 1) g_subprocess_launcher_unsetenv(launcher, "NO_COLOR");
         else g_subprocess_launcher_setenv(launcher, "NO_COLOR", "", TRUE);
-        process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), "--req", "GET", url, NULL);
+        g_subprocess_launcher_set_cwd(launcher, directory);
+        if (variant < 2) process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), "--req", "GET", url, NULL);
+        else if (variant == 2) process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), "--req", "--json", "GET", url, NULL);
+        else process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), "--internal", variant == 3 ? "mon" : "todo", "--json", NULL);
         g_assert_no_error(error);
         state.loop = g_main_loop_new(NULL, FALSE);
         g_subprocess_communicate_utf8_async(process, NULL, NULL, shell_finished, &state);
@@ -495,7 +585,14 @@ static void test_cli_tty(void)
                 while (index < output->len && output->str[index] != 'm') index++;
             } else g_string_append_c(stripped, output->str[index]);
         }
-        g_assert_cmpstr(stripped->str, ==, "{\"ok\":true}");
+        if (variant < 2) g_assert_cmpstr(stripped->str, ==, "{\"ok\":true}");
+        else {
+            JsonParser *parser = json_parser_new();
+            g_assert_true(json_parser_load_from_data(parser, output->str, -1, &error));
+            g_assert_no_error(error);
+            g_assert_cmpint(json_object_get_int_member(json_node_get_object(json_parser_get_root(parser)), "version"), ==, 1);
+            g_object_unref(parser);
+        }
         g_string_free(stripped, TRUE);
         g_string_free(output, TRUE);
         g_free(state.output);
@@ -508,6 +605,19 @@ static void test_cli_tty(void)
         char *history = g_build_filename(config_dir, "req-history", NULL);
         g_assert_false(g_file_test(history, G_FILE_TEST_EXISTS));
         g_free(history);
+    }
+    {
+        char *state_dir = g_build_filename(config_dir, "todo", NULL);
+        GDir *dir = g_dir_open(state_dir, 0, NULL);
+        if (dir != NULL) {
+            const char *name;
+            while ((name = g_dir_read_name(dir)) != NULL) {
+                char *path = g_build_filename(state_dir, name, NULL);
+                g_remove(path); g_free(path);
+            }
+            g_dir_close(dir); g_rmdir(state_dir);
+        }
+        g_free(state_dir);
     }
     g_remove(config_path);
     g_rmdir(config_dir);

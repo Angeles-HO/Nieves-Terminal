@@ -2,6 +2,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "cmd.h"
 #include "lang/en.h"
+#include "metrics.h"
+#include "structured_json.h"
 
 #include <glib.h>
 #include <gio/gio.h>
@@ -43,21 +45,6 @@ typedef struct {
     guint64 total;
     guint64 idle;
 } CpuTimes;
-
-typedef struct {
-    guint64 total;
-    guint64 available;
-    guint64 swap_total;
-    guint64 swap_free;
-    guint64 cached;
-    guint64 buffers;
-    gboolean has_total;
-    gboolean has_available;
-    gboolean has_swap_total;
-    gboolean has_swap_free;
-    gboolean has_cached;
-    gboolean has_buffers;
-} Memory;
 
 static gboolean mon_plain_output;
 static GHashTable *mon_language;
@@ -1148,13 +1135,6 @@ typedef struct {
     gboolean has_capacity, has_power;
     double power;
 } Battery;
-
-typedef struct {
-    char *name, *driver;
-    guint64 busy, used, total, current, maximum, temperature, power;
-    gboolean has_busy, has_vram, has_current, has_maximum, has_temperature, has_power;
-    double clock;
-} MonGpu;
 
 typedef struct {
     GHashTable *before_cpu, *cpu;
@@ -3931,6 +3911,28 @@ int mon_run(int argc, char **argv, const Theme *theme)
     size_t installed = 0;
     gboolean quit = FALSE;
     MonView view = {0};
+    if (structured_json_requested(argc, argv) && (argc != 2 || strcmp(argv[1], "--json") != 0))
+        return structured_json_error("Invalid mon arguments", 2);
+    if (argc == 2 && strcmp(argv[1], "--json") == 0) {
+        GHashTable *first = read_cpu_times();
+        GHashTable *second;
+        Memory snapshot;
+        GPtrArray *gpus;
+        char *gpu_root = g_build_filename(MON_SYS_ROOT, "class", "drm", NULL);
+        double percent = 0;
+        gboolean has_cpu;
+        mon_interrupted = 0;
+        wait_until(g_get_monotonic_time() + 200000);
+        second = read_cpu_times();
+        has_cpu = cpu_percent(first, second, "cpu", &percent);
+        snapshot = read_memory();
+        gpus = access(gpu_root, R_OK | X_OK) == 0 ? read_gpus() : NULL;
+        mon_json_print(has_cpu, percent, &snapshot, gpus);
+        if (gpus != NULL) g_ptr_array_unref(gpus);
+        g_free(gpu_root);
+        g_hash_table_unref(first); g_hash_table_unref(second);
+        return 0;
+    }
     mon_language_load();
     if (proc) limit = G_MAXUINT;
     if ((argc == 2 || (argc == 3 && strcmp(argv[2], "-n") == 0)) &&

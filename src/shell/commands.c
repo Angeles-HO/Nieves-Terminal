@@ -418,20 +418,26 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_
         if (strcmp(remainder, "--reload") != 0 && strcmp(remainder, "-h") != 0 && strcmp(remainder, "--help") != 0)
             internal = 0;
     }
-    if (has_shell_operator(command) &&
-        ((internal && strcmp(token, "req") == 0) || strstr(command, "fnote") != NULL)) {
+    if (has_shell_operator(command)) {
         char *executable = g_file_read_link("/proc/self/exe", NULL);
         if (executable != NULL) {
             char *quoted = g_shell_quote(executable);
-            char *wrapped = g_strdup_printf("req() { %s --req \"$@\"; }; fnote() { %s --fnote \"$@\"; }; %s", quoted, quoted, command);
+            GString *wrapped = g_string_new(NULL);
             pid_t hidden_child = 0;
-            *exit_status = run_external_command(wrapped, theme, &hidden_child, term_signal);
+            for (index = 0; index < registry_completion_count(); index++) {
+                const char *name = registry_completion_name(index);
+                if (strcmp(name, "cd") == 0 || strcmp(name, "exit") == 0 || strcmp(name, "nt") == 0) continue;
+                g_string_append_printf(wrapped, "command unalias %s 2>/dev/null || :\n", name);
+                g_string_append_printf(wrapped, "%s() { %s --internal %s \"$@\"; }\n", name, quoted, name);
+            }
+            g_string_append(wrapped, command);
+            *exit_status = run_external_command(wrapped->str, theme, &hidden_child, term_signal);
             if (hidden_child != 0) notify_image_visibility(getenv("NIEVES_IMAGE_SOCKET"), hidden_child, 1);
-            g_free(wrapped);
+            g_string_free(wrapped, TRUE);
             g_free(quoted);
             g_free(executable);
         } else {
-            fprintf(stderr, "req: no se pudo localizar la shell para la tubería\n");
+            fprintf(stderr, "Nieves: no se pudo localizar la shell para el comando compuesto\n");
             *exit_status = 1;
         }
         free(command);
@@ -524,7 +530,15 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_
             if (*exit_status == 0) printf("Perfil creado y seleccionado: %s\n", arguments[2]);
         } else if (argument_count == 3 && strcmp(arguments[1], "-e") == 0) {
             *exit_status = edit_profile(arguments[2], theme, term_signal);
-        } else if ((argument_count == 2 && strcmp(arguments[1], "-p") != 0) ||
+        } else if (argument_count == 2 && strcmp(arguments[1], "-d") == 0) {
+            if (theme_select_profile("default")) {
+                theme_load(theme, "theme.conf");
+                notify_profile_changed("default", 0);
+                puts("Perfil desactivado; seleccionado: default");
+            } else *exit_status = 1;
+        } else if (argument_count == 3 && strcmp(arguments[1], "-rm") == 0) {
+            *exit_status = theme_delete_profile(arguments[2]) ? 0 : 1;
+        } else if ((argument_count == 2 && arguments[1][0] != '-') ||
                    (argument_count == 3 && strcmp(arguments[1], "-p") == 0)) {
             const char *name = arguments[argument_count - 1];
             if (theme_select_profile(name)) {

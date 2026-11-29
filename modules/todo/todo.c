@@ -1,10 +1,12 @@
 #define _GNU_SOURCE
 #include "cmd.h"
+#include "structured_json.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <gio/gio.h>
 #include <glib/gstdio.h>
+#include <json-glib/json-glib.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/file.h>
@@ -28,6 +30,9 @@ typedef struct {
     GRegex *pattern;
     guint count;
     guint errors;
+    guint skipped_files;
+    guint skipped_directories;
+    guint shortened_tasks;
 } TodoScan;
 
 static void todo_item_free(gpointer data)
@@ -55,7 +60,13 @@ static void todo_scan_file(TodoScan *scan, const char *path, const char *relativ
     char *contents, **lines;
     gsize length = 0;
     if (descriptor < 0) { scan->errors++; return; }
-    if (fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode) || status.st_size > TODO_MAX_FILE) {
+    if (fstat(descriptor, &status) != 0) {
+        scan->errors++;
+        close(descriptor);
+        return;
+    }
+    if (!S_ISREG(status.st_mode) || status.st_size > TODO_MAX_FILE) {
+        if (S_ISREG(status.st_mode)) scan->skipped_files++;
         close(descriptor);
         return;
     }
@@ -68,7 +79,11 @@ static void todo_scan_file(TodoScan *scan, const char *path, const char *relativ
         length += (gsize)count;
     }
     close(descriptor);
-    if (length > TODO_MAX_FILE || memchr(contents, '\0', length) != NULL) { g_free(contents); return; }
+    if (length > TODO_MAX_FILE || memchr(contents, '\0', length) != NULL) {
+        if (length > TODO_MAX_FILE) scan->skipped_files++;
+        g_free(contents);
+        return;
+    }
     contents[length] = '\0';
     lines = g_strsplit(contents, "\n", -1);
     for (guint index = 0; lines[index] != NULL && scan->count < TODO_MAX_RESULTS; index++) {
@@ -81,6 +96,7 @@ static void todo_scan_file(TodoScan *scan, const char *path, const char *relativ
             char *text = todo_safe_text(matched);
             char *type = g_match_info_fetch_named(match, "type");
             char *display_path = todo_safe_text(relative);
+            if (g_utf8_strlen(text, -1) > 512) scan->shortened_tasks++;
             char *end = g_utf8_offset_to_pointer(text, MIN(g_utf8_strlen(text, -1), 512));
             *end = '\0';
             item->type = g_ascii_strup(type, -1);
@@ -120,8 +136,10 @@ static void todo_scan_directory(TodoScan *scan, const char *relative, guint dept
         char *child = g_build_filename(scan->root, child_relative, NULL);
         struct stat status;
         if (g_lstat(child, &status) != 0) scan->errors++;
-        else if (S_ISDIR(status.st_mode) && depth < TODO_MAX_DEPTH && !todo_skip_directory(name))
-            todo_scan_directory(scan, child_relative, depth + 1);
+        else if (S_ISDIR(status.st_mode) && !todo_skip_directory(name)) {
+            if (depth < TODO_MAX_DEPTH) todo_scan_directory(scan, child_relative, depth + 1);
+            else scan->skipped_directories++;
+        }
         else if (S_ISREG(status.st_mode)) todo_scan_file(scan, child, child_relative);
         g_free(child);
         g_free(child_relative);
@@ -177,6 +195,44 @@ static void todo_print(GPtrArray *items)
         if (!errno && g_ascii_isdigit(input[0]) && *end == '\0' && selected > 0 && selected <= pages)
             page = (guint)selected - 1;
     } while (TRUE);
+}
+
+static void todo_print_json(GPtrArray *items, const TodoScan *scan, int result)
+{
+    JsonBuilder *builder = json_builder_new();
+    JsonGenerator *generator = json_generator_new();
+    JsonNode *root;
+    char *text;
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "version"); json_builder_add_int_value(builder, 1);
+    if (result != 0) {
+        json_builder_set_member_name(builder, "error"); json_builder_add_string_value(builder, "Incomplete scan");
+        json_builder_set_member_name(builder, "code"); json_builder_add_int_value(builder, result);
+    }
+    json_builder_set_member_name(builder, "errors"); json_builder_add_int_value(builder, scan->errors);
+    json_builder_set_member_name(builder, "truncated"); json_builder_add_boolean_value(builder, scan->count == TODO_MAX_RESULTS);
+    json_builder_set_member_name(builder, "skipped_files"); json_builder_add_int_value(builder, scan->skipped_files);
+    json_builder_set_member_name(builder, "skipped_directories"); json_builder_add_int_value(builder, scan->skipped_directories);
+    json_builder_set_member_name(builder, "shortened_tasks"); json_builder_add_int_value(builder, scan->shortened_tasks);
+    json_builder_set_member_name(builder, "items"); json_builder_begin_array(builder);
+    for (guint index = 0; index < items->len; index++) {
+        TodoItem *item = g_ptr_array_index(items, index);
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "type"); json_builder_add_string_value(builder, item->type);
+        json_builder_set_member_name(builder, "path"); json_builder_add_string_value(builder, item->path);
+        json_builder_set_member_name(builder, "task"); json_builder_add_string_value(builder, item->task);
+        json_builder_end_object(builder);
+    }
+    json_builder_end_array(builder);
+    json_builder_end_object(builder);
+    root = json_builder_get_root(builder);
+    json_generator_set_root(generator, root);
+    text = json_generator_to_data(generator, NULL);
+    puts(text);
+    g_free(text);
+    json_node_free(root);
+    g_object_unref(generator);
+    g_object_unref(builder);
 }
 
 static gboolean todo_save(const char *path, GPtrArray *items, GError **error)
@@ -237,14 +293,18 @@ int todo_run(int argc, char **argv, const Theme *theme)
     int lock_fd = -1, result = 1;
     gboolean listing = argc == 2 && strcmp(argv[1], "-l") == 0;
     gboolean deleting = argc == 3 && strcmp(argv[1], "-d") == 0;
+    gboolean json = structured_json_requested(argc, argv);
+    TodoScan scan = {0};
     (void)theme;
     if (argc == 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
         puts("Uso: todo [-l | -d N | -h]\n  todo     Escanear el directorio actual\n  todo -l  Listar la última instantánea\n  todo -d N  Eliminar una entrada guardada, sin editar el archivo");
         result = 0;
         goto done_early;
     }
-    if (argc != 1 && !listing && !deleting) {
-        fputs("Uso: todo [-l | -d N | -h]\n", stderr);
+    if ((json && (argc != 2 || strcmp(argv[1], "--json") != 0)) ||
+        (argc != 1 && !listing && !deleting && !json)) {
+        if (json) structured_json_error("Invalid todo arguments", 2);
+        else fputs("Uso: todo [-l | -d N | -h]\n", stderr);
         result = 2;
         goto done_early;
     }
@@ -255,7 +315,8 @@ int todo_run(int argc, char **argv, const Theme *theme)
     lock_path = g_strconcat(path, ".lock", NULL);
     if (g_mkdir_with_parents(directory, 0700) != 0 ||
         (lock_fd = g_open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600)) < 0 || flock(lock_fd, LOCK_EX) != 0) {
-        fprintf(stderr, "todo: %s\n", g_strerror(errno));
+        if (json) structured_json_error(g_strerror(errno), 1);
+        else fprintf(stderr, "todo: %s\n", g_strerror(errno));
         goto done;
     }
     if (listing || deleting) {
@@ -277,34 +338,44 @@ int todo_run(int argc, char **argv, const Theme *theme)
             g_ptr_array_remove_index(items, (guint)number - 1);
         }
     } else {
-        TodoScan scan = {cwd, g_async_queue_new(), NULL, 0, 0};
         GThread *thread;
+        scan.root = cwd;
+        scan.queue = g_async_queue_new();
         scan.pattern = g_regex_new("(?i)\\b(?<type>TODO|FIX|ERROR|BUG): +[^\\r\\n]*", 0, 0, &error);
         if (scan.pattern == NULL) { g_async_queue_unref(scan.queue); goto failed; }
         thread = g_thread_new("todo-scan", todo_scan_thread, &scan);
-        puts("N  | TYPE | PATH | TASK");
-        fflush(stdout);
+        if (!json) { puts("N  | TYPE | PATH | TASK"); fflush(stdout); }
         for (;;) {
             gpointer entry = g_async_queue_pop(scan.queue);
             TodoItem *item;
             if (entry == &scan) break;
             item = entry;
             g_ptr_array_add(items, item);
-            printf("%u | %s | %s | %s\n", items->len, item->type, item->path, item->task);
-            fflush(stdout);
+            if (!json) { printf("%u | %s | %s | %s\n", items->len, item->type, item->path, item->task); fflush(stdout); }
         }
         g_thread_join(thread);
-        if (scan.errors) fprintf(stderr, "todo: %u archivos o directorios no se pudieron leer\n", scan.errors);
-        if (scan.count == TODO_MAX_RESULTS) fputs("todo: límite de resultados alcanzado\n", stderr);
+        if (!json) {
+            if (scan.errors) fprintf(stderr, "todo: %u archivos o directorios no se pudieron leer\n", scan.errors);
+            if (scan.count == TODO_MAX_RESULTS) fputs("todo: límite de resultados alcanzado\n", stderr);
+            if (scan.skipped_files) fprintf(stderr, "todo: %u archivos omitidos por tamaño\n", scan.skipped_files);
+            if (scan.skipped_directories) fprintf(stderr, "todo: %u directorios omitidos por profundidad\n", scan.skipped_directories);
+            if (scan.shortened_tasks) fprintf(stderr, "todo: %u tareas recortadas\n", scan.shortened_tasks);
+        }
         g_regex_unref(scan.pattern);
         g_async_queue_unref(scan.queue);
     }
     if (!todo_save(path, items, &error)) goto failed;
+    result = scan.errors || scan.count == TODO_MAX_RESULTS || scan.skipped_files ||
+             scan.skipped_directories || scan.shortened_tasks ? 3 : 0;
+    if (json) {
+        todo_print_json(items, &scan, result);
+        goto done;
+    }
     if (!deleting && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) && items->len > TODO_PAGE_SIZE) todo_print(items);
-    result = 0;
     goto done;
 failed:
-    fprintf(stderr, "todo: %s\n", error != NULL ? error->message : "error desconocido");
+    if (json) structured_json_error(error != NULL ? error->message : "Unknown error", 1);
+    else fprintf(stderr, "todo: %s\n", error != NULL ? error->message : "error desconocido");
     g_clear_error(&error);
 done:
     if (lock_fd >= 0) close(lock_fd);

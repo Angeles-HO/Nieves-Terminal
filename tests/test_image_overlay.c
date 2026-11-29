@@ -470,8 +470,9 @@ static gboolean editor_opacity_pixels_test(const Theme *base)
         gtk_window_destroy(GTK_WINDOW(window));
         g_object_unref(window);
         if (note.css != NULL) {
-            gtk_style_context_remove_provider_for_display(note.display, GTK_STYLE_PROVIDER(note.css));
-            g_object_unref(note.css);
+            NoteCssShared *shared = g_object_get_data(G_OBJECT(note.display), "nieves-note-css");
+            g_hash_table_remove(shared->rules, &note);
+            note_css_rebuild(shared);
             g_object_unref(note.display);
         }
         if (kind == 2) g_object_unref(note.view);
@@ -773,12 +774,7 @@ done:
     image_terminal = NULL;
     if (sender >= 0) close(sender);
     if (source != NULL) fclose(source);
-    if (image_socket_source != 0) g_source_remove(image_socket_source);
-    image_socket_source = 0;
-    if (image_socket_fd >= 0) close(image_socket_fd);
-    image_socket_fd = -1;
-    if (image_socket_path[0] != '\0') unlink(image_socket_path);
-    image_socket_path[0] = '\0';
+    release_image_channel(session);
     g_object_unref(terminal);
     return result;
 }
@@ -814,9 +810,7 @@ done:
             clear_terminal_images(current);
             g_object_unref(current->layer);
         }
-        if (current->socket_source != 0) g_source_remove(current->socket_source);
-        if (current->socket_fd >= 0) close(current->socket_fd);
-        if (current->socket_path[0] != '\0') unlink(current->socket_path);
+        release_image_channel(current);
     }
     close(sender);
     if (result != 0) g_printerr("Las imágenes de las sesiones no están aisladas\n");
@@ -828,21 +822,24 @@ static gboolean session_has_own_socket(ImageSession *session)
     char *path = g_strdup_printf("/proc/%ld/environ", (long)session->child_pid);
     char *contents = NULL;
     char *expected = g_strdup_printf("NIEVES_IMAGE_SOCKET=%s", session->socket_path);
+    char *expected_id = g_strdup_printf("NIEVES_TAB_ID=%s", session->tab_id != NULL ? session->tab_id : "");
     gsize length = 0;
-    gboolean found = FALSE;
+    gboolean found = FALSE, found_id = FALSE;
     if (g_file_get_contents(path, &contents, &length, NULL)) {
         for (gsize offset = 0; offset < length;) {
             gsize remaining = length - offset;
             char *end = memchr(contents + offset, '\0', remaining);
             if (end == NULL) break;
             if (strcmp(contents + offset, expected) == 0) found = TRUE;
+            if (strcmp(contents + offset, expected_id) == 0) found_id = TRUE;
             offset = (gsize)(end - contents) + 1;
         }
     }
     g_free(path);
     g_free(contents);
     g_free(expected);
-    return found;
+    g_free(expected_id);
+    return found && found_id && session->tab_id != NULL;
 }
 
 static int send_test_tab_request(ImageSession *session, const char *request, size_t length)
@@ -1139,6 +1136,7 @@ static int test_tab_sessions(void)
     second_socket = g_strdup(second->socket_path);
     actual = session_directory(second);
     if (first->child_pid <= 0 || second->child_pid <= 0 || first->child_pid == second->child_pid ||
+        g_strcmp0(first->tab_id, second->tab_id) == 0 ||
         strcmp(first_socket, second_socket) == 0 || strcmp(actual, directory) != 0 ||
         !session_has_own_socket(first) || !session_has_own_socket(second)) goto cleanup;
     stage = 1;
@@ -1741,12 +1739,7 @@ done:
     image_layer = NULL;
     image_terminal = NULL;
     if (sender >= 0) close(sender);
-    if (image_socket_source != 0) g_source_remove(image_socket_source);
-    image_socket_source = 0;
-    if (image_socket_fd >= 0) close(image_socket_fd);
-    image_socket_fd = -1;
-    if (image_socket_path[0] != '\0') unlink(image_socket_path);
-    image_socket_path[0] = '\0';
+    release_image_channel(session);
     gtk_window_destroy(GTK_WINDOW(window));
     g_object_unref(window);
     g_object_unref(pixbuf);
@@ -2636,12 +2629,7 @@ done:
     if (image_visibility_source != 0) g_source_remove(image_visibility_source);
     image_visibility_source = 0;
     g_clear_pointer(&image_hiding_processes, g_hash_table_unref);
-    if (image_socket_source != 0) g_source_remove(image_socket_source);
-    image_socket_source = 0;
-    if (image_socket_fd >= 0) close(image_socket_fd);
-    image_socket_fd = -1;
-    if (image_socket_path[0] != '\0') unlink(image_socket_path);
-    image_socket_path[0] = '\0';
+    release_image_channel(session);
     gtk_window_destroy(GTK_WINDOW(window));
     g_object_unref(window);
     image_layer = NULL;
@@ -3246,12 +3234,7 @@ int main(void)
         if (sendto(sender, "CLEAR", 6, 0, (struct sockaddr *)&destination, sizeof(destination)) != 6 ||
             !receive_image(image_socket_fd, G_IO_IN, NULL)) return 1;
         close(sender);
-        g_source_remove(image_socket_source);
-        image_socket_source = 0;
-        close(image_socket_fd);
-        image_socket_fd = -1;
-        unlink(image_socket_path);
-        image_socket_path[0] = '\0';
+        release_image_channel(session);
     }
     feed_title(VTE_TERMINAL(terminal_widget), "\033]2;NIEVES_ICAT_test_1\007");
     if (terminal_images != NULL) {
@@ -3260,5 +3243,9 @@ int main(void)
     }
     g_object_unref(image_layer);
     g_object_unref(terminal_widget);
+    if (terminal_sessions != NULL && g_hash_table_size(terminal_sessions) != 0) {
+        g_printerr("Quedaron sesiones registradas después de cerrar las pruebas\n");
+        return 1;
+    }
     return 0;
 }

@@ -202,6 +202,77 @@ done:
     return success;
 }
 
+static int check_bash_pipeline(void)
+{
+    char *directory = g_dir_make_tmp("nieves-bash-pipeline-XXXXXX", NULL);
+    char *bashrc, *output = NULL, *errors = NULL;
+    GSubprocessLauncher *launcher;
+    GSubprocess *process;
+    int success = 0;
+    if (directory == NULL) return 0;
+    bashrc = g_build_filename(directory, ".bashrc_nt", NULL);
+    if (!g_file_set_contents(bashrc, "alias habitual='printf bash-alias'\nalias ts='printf wrong-command'\n", -1, NULL)) goto done;
+    launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                                         G_SUBPROCESS_FLAGS_STDERR_PIPE);
+    g_subprocess_launcher_setenv(launcher, "HOME", directory, TRUE);
+    g_subprocess_launcher_unsetenv(launcher, "XDG_CONFIG_HOME");
+    g_subprocess_launcher_unsetenv(launcher, "NIEVES_PROFILE");
+    g_subprocess_launcher_unsetenv(launcher, "NIEVES_IMAGE_SOCKET");
+    process = g_subprocess_launcher_spawn(launcher, NULL, g_getenv("NIEVES_TEST_SHELL"), NULL);
+    if (process != NULL) {
+        success = g_subprocess_communicate_utf8(process, "habitual | cat\nts 0 | cat\n", NULL, &output, &errors, NULL) &&
+                  g_subprocess_get_if_exited(process) && g_subprocess_get_exit_status(process) == 0 &&
+                  strstr(output, "bash-alias") != NULL && strstr(output, "0  ") != NULL &&
+                  strstr(output, "wrong-command") == NULL;
+        g_object_unref(process);
+    }
+    g_object_unref(launcher);
+done:
+    if (!success) fprintf(stderr, "Falló la tubería con Bash: %s\n", errors != NULL ? errors : "");
+    g_remove(bashrc); g_rmdir(directory);
+    g_free(output); g_free(errors); g_free(bashrc); g_free(directory);
+    return success;
+}
+
+static int check_profile_management(void)
+{
+    char *directory = g_dir_make_tmp("nieves-profile-management-XXXXXX", NULL);
+    char *parent, *profiles, *path, *selection_path, *selection = NULL;
+    GSubprocessLauncher *launcher;
+    GSubprocess *process;
+    int success = 0;
+    if (directory == NULL) return 0;
+    parent = g_build_filename(directory, "nieves-terminal", NULL);
+    profiles = g_build_filename(parent, "profiles", NULL);
+    path = g_build_filename(profiles, "work.conf", NULL);
+    selection_path = g_build_filename(parent, "selected-profile", NULL);
+    launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+                                         G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+    g_subprocess_launcher_setenv(launcher, "XDG_CONFIG_HOME", directory, TRUE);
+    g_subprocess_launcher_unsetenv(launcher, "NIEVES_PROFILE");
+    g_subprocess_launcher_unsetenv(launcher, "NIEVES_IMAGE_SOCKET");
+    process = g_subprocess_launcher_spawn(launcher, NULL, g_getenv("NIEVES_TEST_SHELL"), NULL);
+    if (process != NULL) {
+        success = g_subprocess_communicate_utf8(process, "profile -c work\nprofile -rm work\n", NULL, NULL, NULL, NULL) &&
+                  g_subprocess_get_if_exited(process) && g_subprocess_get_exit_status(process) == 1 &&
+                  g_file_test(path, G_FILE_TEST_IS_REGULAR);
+        g_object_unref(process);
+    }
+    process = g_subprocess_launcher_spawn(launcher, NULL, g_getenv("NIEVES_TEST_SHELL"), NULL);
+    if (process != NULL) {
+        success = success && g_subprocess_communicate_utf8(process, "profile -d\nprofile -rm work\n", NULL, NULL, NULL, NULL) &&
+                  g_subprocess_get_if_exited(process) && g_subprocess_get_exit_status(process) == 0 &&
+                  !g_file_test(path, G_FILE_TEST_EXISTS) &&
+                  g_file_get_contents(selection_path, &selection, NULL, NULL) && g_strcmp0(selection, "default") == 0;
+        g_object_unref(process);
+    } else success = 0;
+    g_object_unref(launcher);
+    g_remove(path); g_remove(selection_path); g_rmdir(profiles); g_rmdir(parent); g_rmdir(directory);
+    g_free(selection); g_free(selection_path); g_free(path); g_free(profiles); g_free(parent); g_free(directory);
+    if (!success) fputs("Falló la gestión de perfiles\n", stderr);
+    return success;
+}
+
 static int check_wallpaper_profile(void)
 {
     char *directory = g_dir_make_tmp("nieves-wallpaper-profile-XXXXXX", NULL);
@@ -267,11 +338,18 @@ int main(void)
              check_prompt(&theme, 1, 0.3, "[✗ 1]") &&
              check_prompt(&theme, 1, 754.2, "[✗ 1 · 12m 34s]") &&
              check_prompt(&theme, 0, 3720, "[✓ 1h 02m]") &&
-             check_alias_editor() && check_wallpaper_profile() && check_command_help() &&
+             check_alias_editor() && check_wallpaper_profile() && check_bash_pipeline() &&
+             check_profile_management() && check_command_help() &&
              check_shell_status("", 0) &&
              check_shell_status("false\n", 1) &&
              check_shell_status("true\nfalse\n\nexit\n", 1) &&
              check_shell_status("false\ntrue\n", 0) &&
+             check_shell_status("false\nhelp\n", 0) &&
+             check_shell_status("ts 0 | cat\n", 0) &&
+             check_shell_status("printf ignored | ts 0\n", 0) &&
+             check_shell_status("help | cat\n", 0) &&
+             check_shell_status("true | ts invalid\n", 2) &&
+             check_shell_status("profile -rm\n", 2) &&
              check_shell_status("sh -c 'exit 42'\n", 42) &&
              check_shell_status("kill -TERM $$\n", 143) &&
              check_shell_status("reload extra\n", 2) &&
