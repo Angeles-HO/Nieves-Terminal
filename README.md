@@ -59,6 +59,8 @@ Para instalar el ejecutable `nt`, su archivo de escritorio y el icono en `/usr/l
 
 Con una sola pestaña, usa `Ctrl+Shift+T` o el menú contextual para abrir otra. `Ctrl+Shift+N` abre una ventana y `Ctrl+W` cierra la pestaña activa. La [guía de funcionalidades](Docs/features.md) describe los demás atajos, perfiles, alias y configuración.
 
+`scrollback_lines` controla las líneas de historial de cada terminal: por defecto son 10000, `0` lo desactiva y se admiten valores hasta 10000000. Se puede guardar en el perfil del tema.
+
 Para editar peticiones HTTP, ejecuta `req -e [archivo.rest]` dentro de Nieves o selecciona «Nueva pestaña REST» en el menú contextual. Envía la petición actual con `Ctrl+Enter` o el margen; `Ctrl+Shift+Enter` ejecuta todas en orden y solicita confirmación para métodos distintos de GET y HEAD. `Esc` cancela el envío. El panel mantiene hasta 20 respuestas y permite copiar el cuerpo o una plantilla curl con valores de cabecera y cuerpo sustituidos por variables. Fuera de Nieves, `req -e` usa `$EDITOR`.
 
 El editor intenta ocultar los valores conocidos de `.env` y `$processEnv`, pero no puede identificar todas sus posibles transformaciones ni secretos escritos directamente: revisa las respuestas y el curl antes de compartirlos. Las dependencias entre peticiones todavía deben ejecutarse manualmente.
@@ -74,7 +76,10 @@ make test-image-overlay
 make test-fnote
 make test-fnote-gui
 make test-req
+make asan
 ```
+
+`make asan` compila en `build-asan` y ejecuta las pruebas C y de shell con AddressSanitizer y LeakSanitizer; no incluye las pruebas gráficas.
 
 La prueba gráfica requiere una pantalla disponible; sin ella puede omitirse. Para ejecutar específicamente el ciclo de vida de pestañas con Xvfb instalado:
 
@@ -82,6 +87,14 @@ La prueba gráfica requiere una pantalla disponible; sin ella puede omitirse. Pa
 G_DEBUG=fatal-criticals NIEVES_TEST_TABS_ONLY=1 xvfb-run -a make test-image-overlay
 G_DEBUG=fatal-criticals xvfb-run -a make test-fnote-gui
 ```
+
+Para medir una carga simultánea aislada en Linux:
+
+```sh
+G_DEBUG=fatal-criticals xvfb-run -a make test-performance
+```
+
+Ejecuta tres rondas en una aplicación: dos ventanas con cuatro grupos cada una, ocho terminales, dos compilaciones, notas, capturas `fnote` y peticiones REST locales. Comprueba los resultados y muestra RSS del proceso gráfico, suma de RSS del árbol de procesos, descriptores, tiempos y tiempo máximo de despacho observado. Compara el RSS tras cerrar las ventanas en las rondas 1 y 3; esta diferencia por sí sola no demuestra una fuga. La suma de RSS incluye memoria compartida contada más de una vez; el máximo de despacho no es una medición de latencia de fotogramas. En glibc se muestra además el RSS después de `malloc_trim` como diagnóstico, sin aplicarlo a la aplicación; se llama entre rondas, por lo que las condiciones del asignador pueden diferir. Los archivos de prueba quedan en los directorios temporales indicados por `artifacts`.
 
 ## Licencia
 

@@ -2,6 +2,8 @@
 
 Esta guía recoge los comandos propios de la shell de Nieves Terminal. Los demás comandos, como `ls` o `git`, se ejecutan mediante `/bin/sh` o, si está configurado, Bash con `~/.bashrc_nt`; sus opciones dependen de cada programa.
 
+Cada comando propio admite `-h` y `--help` para mostrar su ayuda en inglés. Los textos se mantienen en archivos INI independientes en `lang/en/`, por ejemplo [fnote.ini](../lang/en/fnote.ini), y se instalan junto a la shell; todavía no hay selector de idioma. Esta separación cubre las ayudas, no todos los mensajes ni la salida de los comandos.
+
 ## Propuestas para implementar
 
 ### Monitoreo
@@ -119,6 +121,8 @@ icat [-w ANCHO | --width ANCHO] [-h ALTO | --height ALTO] [--] RUTA
 
 `ANCHO` y `ALTO` son enteros positivos en píxeles. Con solo uno de ellos se conserva la proporción; con ambos se usa el tamaño indicado, ajustándolo al espacio de la terminal si es necesario. Sin opciones, se mantiene el ajuste predeterminado. Las opciones pueden ir antes o después de la ruta; usa `--` antes de una ruta que empiece por `-`.
 
+`icat -h` sin más argumentos muestra la ayuda; `icat -h ALTO RUTA` conserva su significado de altura. `icat --help` también muestra la ayuda.
+
 Muestra la imagen de `RUTA` en una terminal interactiva. Acepta rutas relativas o absolutas y `~`; usa comillas si contienen espacios. Fuera de la ventana de Nieves utiliza una representación compatible con terminales de texto: las dimensiones se refieren a los píxeles de esa representación, no necesariamente a los píxeles físicos de pantalla. No admite redirigir la salida a un archivo o tubería.
 
 ## mon
@@ -161,39 +165,41 @@ NIEVES_MON_LANGUAGE_FILE="$PWD/modules/mon/lang/es.ini" ./build/nieves-terminal
 Notas asociadas al directorio de trabajo actual.
 
 ```text
-fnote [-l | -o N | -f TEXTO | --find TEXTO | [-c NOMBRE] [-e COMANDO] [--open] | -h]
+fnote | fnote -c NOMBRE | fnote -e NOMBRE|N | fnote -i NOMBRE|N
+fnote -l | fnote -f TEXTO | fnote -rm NOMBRE|N [-y]
+fnote --run COMANDO [-c NOMBRE] [--open] [--append | --force] [-q]
+COMANDO 2>&1 | fnote [-c NOMBRE] [--open] [--append | --force]
 ```
 
-| Comando                                 | Descripción                                                       |
-| --------------------------------------- | ----------------------------------------------------------------- |
-| `fnote`                                 | Abre una nota nueva para el proyecto actual.                      |
-| `fnote -l`                              | Lista las notas guardadas del proyecto con sus números y rutas.   |
-| `fnote -o N`                            | Abre la nota guardada identificada por el número `N` de la lista. |
-| `fnote -f TEXTO` o `fnote --find TEXTO` | Busca texto literal en las notas guardadas del proyecto.          |
-| `fnote -c NOMBRE`                       | Crea una nota vacía con ese nombre.                               |
-| `fnote -e COMANDO`                      | Ejecuta el comando, muestra su salida y la guarda en una nota.    |
-| `fnote -c NOMBRE -e COMANDO`            | Captura la salida en una nota con nombre.                         |
-| `fnote -h`                              | Muestra la ayuda.                                                 |
+| Comando                     | Descripción                                                     |
+| --------------------------- | --------------------------------------------------------------- |
+| `fnote`                     | Abre una nota nueva; con stdin redirigido captura su contenido. |
+| `fnote -c NOMBRE`           | Crea y abre una nota con nombre.                                |
+| `fnote -e NOMBRE\|N`        | Abre una nota existente.                                        |
+| `fnote -i NOMBRE\|N`        | Muestra el contenido de una nota.                               |
+| `fnote -l`                  | Lista las notas del proyecto.                                   |
+| `fnote -f TEXTO`            | Busca texto literal; también se admite `--find`.                |
+| `fnote -rm NOMBRE\|N [-y]`  | Elimina una nota tras confirmar; `-y` omite la confirmación.    |
+| `fnote -h` o `fnote --help` | Muestra la ayuda.                                               |
 
-La búsqueda distingue mayúsculas y minúsculas y muestra `N:LÍNEA: fragmento` por cada línea coincidente. `N` corresponde al listado de ese momento, por lo que `fnote -o N` permite abrir la nota. `TEXTO` no puede estar vacío ni contener saltos de línea; usa comillas si contiene espacios.
+Los números corresponden al listado actual de `fnote -l`; los nombres numéricos se interpretan como números de lista. La búsqueda distingue mayúsculas y muestra `N:LÍNEA: fragmento`. Los nombres no pueden contener barras ni caracteres de control.
 
-`N` es un número entero positivo obtenido de `fnote -l`. Las opciones de listado, apertura y búsqueda no se combinan.
-
-Para crear una nota con nombre o capturar un comando nuevo, entrecomilla los argumentos que contengan espacios. `--open` abre la nota ya guardada en la ventana de Nieves; fuera de ella utiliza `$EDITOR` o `nano`. Sin `--open`, la nota queda guardada sin abrirse:
+Para capturar un comando nuevo o la salida de una tubería:
 
 ```sh
 fnote -c "notas rapidas"
-fnote -e "make test"
-fnote -c "node" -e "npm install" --open
-fnote --capture --command "make test"
-fnote --capture --open -- make test
+fnote --run "make test" -c temporal --open
+make test 2>&1 | fnote -c temporal --append
+fnote --run "make test" -c temporal --force -q
 ```
 
-El nombre indicado con `-c` se usa para el archivo Markdown de la nota; no puede contener barras ni caracteres de control. Si ya existe, se informa del error sin sobrescribirla ni ejecutar el comando. Sin `-c`, la captura usa un nombre automático con fecha. La captura ejecuta el texto con `/bin/sh`, muestra juntas la salida normal y los errores mientras se producen y guarda texto sin secuencias de color. La nota se asocia al directorio actual y su contenido comienza con el proyecto y la fecha, que también son buscables. Después se puede encontrar con `fnote -l` o `fnote -f TEXTO`. No recupera la salida de comandos ya terminados. La nota se limita a 10 MB: el resto se sigue mostrando, pero se recorta del archivo y se avisa. Los programas capturados no ven una terminal en su salida y pueden cambiar su formato o colores. La salida puede contener datos sensibles y se guarda en un archivo privado (`0600`).
+Sin `-c`, el nombre usa `run-<comando>-<fecha>` o `stdin-<fecha>`. Si existe una nota con el nombre indicado, la captura falla con código 2 antes de ejecutar el comando; `--append` añade una sección y `--force` reemplaza la nota. Ambas opciones requieren un nombre y son incompatibles entre sí.
 
-Se devuelve el código del comando; si el comando tuvo éxito pero fallan la captura, el guardado o la apertura solicitada, se devuelve un error. Con `--capture -- ...`, los argumentos posteriores a `--` se pasan como argumentos literales; para operadores de shell usa la forma entrecomillada con `-e` o `--command`.
+`--run` utiliza el despachador de Nieves, incluidos sus alias y `~/.bashrc_nt` cuando está disponible. Conserva stdin, muestra stdout y stderr en sus respectivos canales y guarda el texto sin ANSI ni OSC, resolviendo retornos de carro y reemplazando UTF-8 inválido. `-q` o `--quiet` suprime la salida mostrada, solo con `--run`. El resultado es el código del comando; SIGINT se registra como interrupción y devuelve 130. Si falla el guardado o la apertura solicitada después de un comando exitoso, devuelve error. Una captura desde stdin indica su origen y no conoce el código ni la duración del productor.
 
-Al abrir una nota dentro de Nieves Terminal se usa el editor gráfico. Fuera de la ventana se usa `$EDITOR` o `nano`; con `fnote` sin opciones, una nota nueva se conserva como borrador y se muestra su ruta al cerrar el editor.
+Las notas se guardan con permisos privados (`0600`) y se actualizan atómicamente aproximadamente cada segundo. Cada captura se limita a 10 MB; al superar ese tamaño se conservan hasta las primeras y últimas 2000 líneas, con un aviso de las omitidas. Líneas individuales muy largas también pueden recortarse. Las notas acumuladas tienen un límite técnico cercano a 2 GB. La salida puede contener datos sensibles y los programas pueden cambiar su formato al no escribir en una TTY.
+
+`--open` abre la captura en Nieves durante su ejecución: la pestaña es de solo lectura y pasa a editable al terminar. Fuera de Nieves muestra la ruta al terminar y usa `$EDITOR` si está definido. `fnote_run_open=true` en `nieves.conf` activa esta apertura por defecto. `fnote --run` no recupera la salida de comandos anteriores.
 
 ## req
 

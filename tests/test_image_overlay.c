@@ -5,6 +5,10 @@
 
 #include <glib/gstdio.h>
 #include <signal.h>
+#include <sys/resource.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #if defined(GDK_WINDOWING_X11)
 #include <gdk/x11/gdkx.h>
 #include <X11/Xatom.h>
@@ -1648,6 +1652,20 @@ static int test_opacity_config(void)
     if (!g_file_set_contents(path, "tab_opacity=25\ntabbar_opacity=60\neditor_opacity=70\ntab_opacity=101\n", -1, NULL)) goto done;
     theme_load(&theme, path);
     if (theme.tab_opacity != 25 || theme.tabbar_opacity != 60 || theme.editor_opacity != 70) goto done;
+    if (!g_file_set_contents(path, "scrollback_lines=0\n", -1, NULL)) goto done;
+    theme_load(&theme, path);
+    if (theme.scrollback_lines != 0) goto done;
+    {
+        GtkWidget *widget = vte_terminal_new();
+        g_object_ref_sink(widget);
+        app_apply_terminal_theme(VTE_TERMINAL(widget), &theme);
+        if (vte_terminal_get_scrollback_lines(VTE_TERMINAL(widget)) != 0) { g_object_unref(widget); goto done; }
+        if (!g_file_set_contents(path, "scrollback_lines=321\nscrollback_lines=-1\n", -1, NULL)) { g_object_unref(widget); goto done; }
+        theme_load(&theme, path);
+        app_apply_terminal_theme(VTE_TERMINAL(widget), &theme);
+        if (theme.scrollback_lines != 321 || vte_terminal_get_scrollback_lines(VTE_TERMINAL(widget)) != 321) { g_object_unref(widget); goto done; }
+        g_object_unref(widget);
+    }
     result = 0;
 done:
     if (previous_profile != NULL) g_setenv("NIEVES_PROFILE", previous_profile, TRUE);
@@ -2787,6 +2805,246 @@ static int test_tab_indicators(void)
     return result;
 }
 
+typedef struct {
+    guint parent;
+    guint64 rss_kib;
+} PerfProcess;
+
+static guint64 perf_process_tree_rss(guint64 *own_rss, guint *process_count)
+{
+    GHashTable *processes = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+    GDir *directory = g_dir_open("/proc", 0, NULL);
+    const char *entry;
+    GHashTableIter iterator;
+    gpointer key, value;
+    guint64 total = 0;
+    *own_rss = 0;
+    *process_count = 0;
+    if (directory == NULL) { g_hash_table_unref(processes); return 0; }
+    while ((entry = g_dir_read_name(directory)) != NULL) {
+        char *path, *contents = NULL;
+        PerfProcess *process;
+        guint pid;
+        if (!g_ascii_isdigit(entry[0]) || strspn(entry, "0123456789") != strlen(entry)) continue;
+        pid = (guint)g_ascii_strtoull(entry, NULL, 10);
+        path = g_build_filename("/proc", entry, "status", NULL);
+        if (!g_file_get_contents(path, &contents, NULL, NULL)) { g_free(path); continue; }
+        process = g_new0(PerfProcess, 1);
+        {
+            char **lines = g_strsplit(contents, "\n", -1);
+            for (guint index = 0; lines[index] != NULL; index++) {
+                guint64 rss;
+                if (sscanf(lines[index], "PPid: %u", &process->parent) == 1) continue;
+                if (sscanf(lines[index], "VmRSS: %" G_GUINT64_FORMAT, &rss) == 1) process->rss_kib = rss;
+            }
+            g_strfreev(lines);
+        }
+        g_hash_table_insert(processes, GUINT_TO_POINTER(pid), process);
+        g_free(contents);
+        g_free(path);
+    }
+    g_dir_close(directory);
+    g_hash_table_iter_init(&iterator, processes);
+    while (g_hash_table_iter_next(&iterator, &key, &value)) {
+        guint ancestor = GPOINTER_TO_UINT(key);
+        PerfProcess *process = value;
+        for (guint depth = 0; ancestor != 0 && depth < 64; depth++) {
+            PerfProcess *parent;
+            if (ancestor == (guint)getpid()) {
+                total += process->rss_kib;
+                (*process_count)++;
+                if (key == GUINT_TO_POINTER((guint)getpid())) *own_rss = process->rss_kib;
+                break;
+            }
+            parent = g_hash_table_lookup(processes, GUINT_TO_POINTER(ancestor));
+            if (parent == NULL || parent->parent == ancestor) break;
+            ancestor = parent->parent;
+        }
+    }
+    g_hash_table_unref(processes);
+    return total;
+}
+
+static guint64 perf_snapshot(const char *phase)
+{
+    guint64 own, total;
+    guint processes;
+    total = perf_process_tree_rss(&own, &processes);
+    g_print("PERF %s gui_rss_kib=%" G_GUINT64_FORMAT " tree_rss_kib=%" G_GUINT64_FORMAT " processes=%u fds=%u\n",
+            phase, own, total, processes, count_descriptors());
+    return own;
+}
+
+static void perf_http_response(SoupServer *server, SoupServerMessage *message, const char *path,
+                               GHashTable *query, gpointer data)
+{
+    guint *requests = data;
+    (void)server; (void)path; (void)query;
+    (*requests)++;
+    soup_server_message_set_status(message, SOUP_STATUS_OK, NULL);
+    soup_server_message_set_response(message, "text/plain", SOUP_MEMORY_STATIC, "performance-ok", 14);
+}
+
+static int test_multitasking_performance(GtkApplication *application, guint64 *closed_rss)
+{
+    GtkWindow *windows[2] = {NULL, NULL};
+    ImageSession *terminals[8] = {NULL};
+    Note *rest_notes[2] = {NULL};
+    SoupServer *server = soup_server_new(NULL, NULL);
+    GError *error = NULL;
+    char *directory = g_dir_make_tmp("nieves-performance-XXXXXX", &error);
+    char *source = NULL, *source_path = NULL, *request = NULL, *config_dir = NULL, *config_path = NULL, *config = NULL;
+    guint requests = 0, port = 0;
+    GSList *uris = NULL;
+    gint64 started = g_get_monotonic_time(), workload_start, deadline;
+    gint64 longest_dispatch = 0;
+    guint64 peak_own = 0, peak_tree = 0;
+    guint peak_processes = 0;
+    struct rusage usage, initial_usage;
+    int result = 1;
+    if (directory == NULL) goto done;
+    g_setenv("XDG_CONFIG_HOME", directory, TRUE);
+    g_setenv("XDG_CACHE_HOME", directory, TRUE);
+    g_setenv("XDG_STATE_HOME", directory, TRUE);
+    g_setenv("HOME", directory, TRUE);
+    config_dir = g_build_filename(directory, "nieves-terminal", NULL);
+    config_path = g_build_filename(config_dir, "nieves.conf", NULL);
+    config = g_strdup_printf("fnote_dir = %s\n", directory);
+    if (g_mkdir_with_parents(config_dir, 0700) != 0 || !g_file_set_contents(config_path, config, -1, &error)) goto done;
+    soup_server_add_handler(server, NULL, perf_http_response, &requests, NULL);
+    if (!soup_server_listen_local(server, 0, SOUP_SERVER_LISTEN_IPV4_ONLY, &error)) goto done;
+    uris = soup_server_get_uris(server);
+    if (uris == NULL) goto done;
+    port = g_uri_get_port(uris->data);
+    request = g_strdup_printf("GET http://127.0.0.1:%u/\n", port);
+    source_path = g_build_filename(directory, "workload.c", NULL);
+    {
+        GString *builder = g_string_new("#include <stdint.h>\n");
+        for (guint index = 0; index < 1200; index++)
+            g_string_append_printf(builder, "uint64_t function_%u(uint64_t value) { return (value * %u + %u) ^ (value >> 3); }\n", index, index + 3, index);
+        source = g_string_free(builder, FALSE);
+    }
+    if (!g_file_set_contents(source_path, source, -1, &error)) goto done;
+    perf_snapshot("baseline");
+    getrusage(RUSAGE_SELF, &initial_usage);
+    for (guint window_index = 0; window_index < 2; window_index++) {
+        GtkNotebook *group;
+        activate(application, directory);
+        windows[window_index] = gtk_application_get_active_window(application);
+        if (windows[window_index] == NULL) goto done;
+        g_object_ref(windows[window_index]);
+        group = window_notebook(windows[window_index], FALSE);
+        terminals[window_index * 4] = g_object_get_data(G_OBJECT(gtk_notebook_get_nth_page(group, 0)), "nieves-session");
+        for (guint index = 1; index < 4; index++) {
+            GtkWidget *page = add_terminal_tab_in_group(windows[window_index], group, directory);
+            terminals[window_index * 4 + index] = g_object_get_data(G_OBJECT(page), "nieves-session");
+        }
+        if (!add_note_tab_internal(windows[window_index], directory, NULL, source, NULL, -1, FALSE) ||
+            !add_note_tab_internal(windows[window_index], directory, NULL, request, NULL, -1, TRUE)) goto done;
+        rest_notes[window_index] = active_session(windows[window_index])->note;
+        if (rest_notes[window_index] == NULL || !rest_notes[window_index]->is_rest || !layout_apply(windows[window_index], 7)) goto done;
+        {
+            GtkNotebook *groups[4];
+            if (window_groups(windows[window_index], groups) != 4) goto done;
+        }
+    }
+    deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+    for (;;) {
+        gboolean ready = TRUE;
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        for (guint index = 0; index < 8; index++)
+            if (terminals[index]->child_pid <= 0 || session_has_active_process(terminals[index])) ready = FALSE;
+        if (ready) break;
+        if (g_get_monotonic_time() >= deadline) goto done;
+        g_usleep(1000);
+    }
+    perf_snapshot("windows_ready");
+    workload_start = g_get_monotonic_time();
+    for (guint index = 0; index < 8; index++) {
+        char *command = (index == 0 || index == 4) ? g_strdup_printf("cc -O2 -c workload.c -o build-%u.o\n", index) :
+            (index == 2 || index == 6) ? g_strdup_printf("fnote --run 'seq 1 8000' -c capture-%u --open -q\n", index) :
+                                         g_strdup("seq 1 8000\n");
+        vte_terminal_feed_child(terminals[index]->terminal, command, -1);
+        g_free(command);
+    }
+    for (guint index = 0; index < 2; index++) rest_send_current(rest_notes[index]);
+    deadline = g_get_monotonic_time() + 45 * G_USEC_PER_SEC;
+    for (;;) {
+        gboolean complete = requests == 2;
+        guint64 own, tree;
+        guint processes;
+        gint64 dispatch_start = g_get_monotonic_time();
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        longest_dispatch = MAX(longest_dispatch, g_get_monotonic_time() - dispatch_start);
+        for (guint index = 0; index < 8; index++)
+            if (terminals[index]->command_finished < workload_start) complete = FALSE;
+        for (guint index = 0; index < 2; index++)
+            if (rest_notes[index]->request_cancel != NULL) complete = FALSE;
+        tree = perf_process_tree_rss(&own, &processes);
+        peak_own = MAX(peak_own, own);
+        peak_tree = MAX(peak_tree, tree);
+        peak_processes = MAX(peak_processes, processes);
+        if (complete) break;
+        if (g_get_monotonic_time() >= deadline) goto done;
+        g_usleep(100000);
+    }
+    for (guint index = 0; index < 8; index++) if (terminals[index]->command_status != 0) goto done;
+    for (guint index = 0; index < 2; index++) {
+        GtkTextIter start, end;
+        GtkTextBuffer *buffer;
+        char *response, *note_directory, *note_path, *capture;
+        if (rest_notes[index]->response_view == NULL) goto done;
+        buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(rest_notes[index]->response_view));
+        gtk_text_buffer_get_bounds(buffer, &start, &end);
+        response = gtk_text_buffer_get_text(buffer, &start, &end, FALSE);
+        if (strstr(response, "performance-ok") == NULL) { g_free(response); goto done; }
+        g_free(response);
+        note_directory = fnote_project_directory(directory, directory);
+        note_path = g_strdup_printf("%s/capture-%u.md", note_directory, index == 0 ? 2 : 6);
+        capture = fnote_read(note_path, directory, &error);
+        g_free(note_directory);
+        g_free(note_path);
+        if (capture == NULL) goto done;
+        if (strstr(capture, "8000\n") == NULL) { g_free(capture); goto done; }
+        g_free(capture);
+    }
+    getrusage(RUSAGE_SELF, &usage);
+        g_print("PERF workload windows=2 groups=8 terminals=8 notes=2 captures=2 rest=2 requests=%u compilations=2 elapsed_ms=%" G_GINT64_FORMAT
+            " peak_gui_rss_kib=%" G_GUINT64_FORMAT " peak_tree_rss_kib=%" G_GUINT64_FORMAT " peak_processes=%u gui_setup_and_work_cpu_ms=%ld max_dispatch_ms=%" G_GINT64_FORMAT "\n",
+            requests, (g_get_monotonic_time() - workload_start) / 1000, peak_own, peak_tree, peak_processes,
+            (long)((usage.ru_utime.tv_sec - initial_usage.ru_utime.tv_sec + usage.ru_stime.tv_sec - initial_usage.ru_stime.tv_sec) * 1000 +
+               (usage.ru_utime.tv_usec - initial_usage.ru_utime.tv_usec + usage.ru_stime.tv_usec - initial_usage.ru_stime.tv_usec) / 1000),
+            longest_dispatch / 1000);
+    perf_snapshot("work_complete");
+    result = 0;
+done:
+    if (error != NULL) { g_printerr("PERF error: %s\n", error->message); g_clear_error(&error); }
+    if (result != 0) g_printerr("PERF fallo o tiempo agotado: requests=%u\n", requests);
+    for (guint index = 0; index < 2; index++) if (windows[index] != NULL) {
+        g_object_set_data(G_OBJECT(windows[index]), "nieves-closing-window", GINT_TO_POINTER(1));
+        gtk_window_destroy(windows[index]);
+        g_object_unref(windows[index]);
+    }
+    while (g_main_context_iteration(NULL, FALSE)) {}
+    *closed_rss = perf_snapshot("windows_closed");
+#if defined(__GLIBC__)
+    malloc_trim(0);
+    perf_snapshot("windows_trimmed");
+#endif
+    g_print("PERF total_ms=%" G_GINT64_FORMAT " artifacts=%s\n", (g_get_monotonic_time() - started) / 1000, directory != NULL ? directory : "none");
+    soup_server_disconnect(server);
+    g_object_unref(server);
+    g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+    g_free(request);
+    g_free(config);
+    g_free(config_path);
+    g_free(config_dir);
+    g_free(source);
+    g_free(source_path);
+    g_free(directory);
+    return result;
+}
+
 static int test_layout_designs(void)
 {
     static const guint masks[8][4] = {
@@ -2906,7 +3164,30 @@ int main(void)
         g_printerr("SKIP: no hay sesión gráfica disponible\n");
         return 77;
     }
+    if (g_getenv("NIEVES_TEST_PERF") != NULL) {
+        GtkApplication *application = gtk_application_new("dev.nieves.terminal.performance", G_APPLICATION_NON_UNIQUE);
+        GError *error = NULL;
+        guint64 closed_rss[3] = {0, 0, 0};
+        if (!g_application_register(G_APPLICATION(application), NULL, &error)) {
+            g_printerr("PERF error: %s\n", error->message);
+            g_clear_error(&error);
+            g_object_unref(application);
+            return 1;
+        }
+        for (guint round = 1; round <= 3; round++) {
+            g_print("PERF round=%u\n", round);
+            if (test_multitasking_performance(application, &closed_rss[round - 1]) != 0) {
+                g_object_unref(application);
+                return 1;
+            }
+        }
+        g_print("PERF round_growth closed_1_kib=%" G_GUINT64_FORMAT " closed_3_kib=%" G_GUINT64_FORMAT " delta_kib=%" G_GINT64_FORMAT "\n",
+            closed_rss[0], closed_rss[2], (gint64)closed_rss[2] - (gint64)closed_rss[0]);
+        g_object_unref(application);
+        return 0;
+    }
     if (g_getenv("NIEVES_TEST_LAYOUT_ONLY") != NULL) return test_layout_slots() || test_layout_designs() || test_layout_ratios() || test_tab_indicators();
+    if (g_getenv("NIEVES_TEST_CONFIG_ONLY") != NULL) return test_opacity_config();
     if (g_getenv("NIEVES_TEST_LINKS_ONLY") != NULL) return test_terminal_links();
     if (g_getenv("NIEVES_TEST_SHORTCUTS_ONLY") != NULL) return test_terminal_shortcuts();
     if (g_getenv("NIEVES_TEST_CLIPBOARD_ONLY") != NULL) return test_native_clipboard();

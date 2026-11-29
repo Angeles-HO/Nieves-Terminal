@@ -42,7 +42,7 @@ class CompletionTests(unittest.TestCase):
         environment.pop("XDG_CONFIG_HOME", None)
         environment.pop("XDG_STATE_HOME", None)
         environment.pop("NIEVES_PROFILE", None)
-        environment.update(HOME=str(self.directory), PATH=str(self.bin_directory))
+        environment.update(HOME=str(self.directory), PATH=str(self.bin_directory), EDITOR="/bin/true")
         self.process = subprocess.Popen(
             [str(ROOT / "build/nieves-shell")],
             cwd=self.directory,
@@ -241,20 +241,21 @@ class CompletionTests(unittest.TestCase):
         config = self.directory / ".config/nieves-terminal/nieves.conf"
         config.parent.mkdir(parents=True, exist_ok=True)
         config.write_text(f"fnote_dir = {self.directory}\n", encoding="utf-8")
-        output = self.send(b'fnote --capture --command "printf capture-pty; exit 7"\r')
+        output = self.send(b'fnote --run "printf capture-pty; exit 7"\r')
         self.assertIn(b"\x1b]133;D;7\x07", output)
         note_directory = self.directory / (self.directory.name + "-fnote")
         notes = list(note_directory.glob("*.md"))
         self.assertEqual(len(notes), 1)
         contents = notes[0].read_text(encoding="utf-8")
-        self.assertIn(f"Proyecto: {self.directory.name}\n", contents)
-        self.assertIn("Fecha: ", contents)
+        self.assertIn(f"<!-- fnote: {self.directory} -->", contents)
+        self.assertIn("- inicio: ", contents)
+        self.assertIn("✗ código 7", contents)
         self.assertIn("capture-pty", contents)
         output = ANSI.sub(b"", self.send(b"fnote -f capture-pty\r"))
-        self.assertIn(b"1:4: capture-pty", output)
+        self.assertRegex(output, rb"1:\d+: capture-pty")
         self.assertIn(b"\x1b]133;D;0\x07", self.send(b'fnote -c "notas rapidas"\r'))
         self.assertTrue((note_directory / "notas rapidas.md").is_file())
-        self.assertIn(b"\x1b]133;D;0\x07", self.send(b'fnote -c node -e "printf named-capture"\r'))
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b'fnote --run "printf named-capture" -c node\r'))
         self.assertIn("named-capture", (note_directory / "node.md").read_text(encoding="utf-8"))
 
     @unittest.skipUnless(shutil.which("pdftoppm"), "Poppler no está instalado")

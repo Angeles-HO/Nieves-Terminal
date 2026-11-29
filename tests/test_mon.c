@@ -745,6 +745,9 @@ static void test_processes(void)
         }
         g_string_free(joined, TRUE);
         g_ptr_array_free(lines, TRUE);
+        view.before_processes = NULL;
+        view.processes = NULL;
+        view_free(&view);
     }
     g_hash_table_unref(first);
     g_hash_table_unref(second);
@@ -1628,7 +1631,7 @@ static void test_interactive_refresh(void)
             dup2(slave, STDIN_FILENO) < 0 || dup2(slave, STDOUT_FILENO) < 0 ||
             dup2(slave, STDERR_FILENO) < 0) _exit(125);
         if (slave > STDERR_FILENO) close(slave);
-        execl("./build/nieves-shell", "nieves-shell", (char *)NULL);
+        execl(g_getenv("NIEVES_TEST_SHELL"), "nieves-shell", (char *)NULL);
         _exit(127);
     }
     close(slave);
@@ -1658,7 +1661,7 @@ static void test_interactive_refresh(void)
     }
     g_assert_cmpint(write(master, "help\r", 5), ==, 5);
     text = read_until(master, "Comandos internos:", 5000000);
-    g_assert_nonnull(strstr(text, "Comandos internos:"));
+    g_assert_nonnull(strstr(text, "Nieves shell commands:"));
     g_free(text);
     g_assert_cmpint(write(master, "exit\r", 5), ==, 5);
     close(master);
@@ -2276,6 +2279,11 @@ static void test_terminal_exit_modes(void)
 int main(int argc, char **argv)
 {
     int result;
+    if (g_getenv("NIEVES_TEST_SHELL") == NULL) {
+        char *shell = g_canonicalize_filename("build/nieves-shell", NULL);
+        g_setenv("NIEVES_TEST_SHELL", shell, TRUE);
+        g_free(shell);
+    }
     g_test_init(&argc, &argv, NULL);
     root = g_dir_make_tmp("nieves-mon-test-XXXXXX", NULL);
     g_assert_nonnull(root);

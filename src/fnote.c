@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "fnote.h"
 
 #include <errno.h>
@@ -70,6 +71,14 @@ gboolean fnote_open_in_tab(void)
     return result;
 }
 
+gboolean fnote_run_open(void)
+{
+    char *value = fnote_config_value("fnote_run_open");
+    gboolean result = g_strcmp0(value, "true") == 0;
+    g_free(value);
+    return result;
+}
+
 static gint compare_paths(gconstpointer first, gconstpointer second)
 {
     return g_strcmp0(*(char * const *)first, *(char * const *)second);
@@ -114,13 +123,15 @@ GPtrArray *fnote_list(const char *base, const char *cwd, GError **error)
     return notes;
 }
 
-gboolean fnote_write(const char *path, const char *cwd, const char *text, GError **error)
+gboolean fnote_write_capture(const char *path, const char *cwd, const char *text, int capture_status, GError **error)
 {
-    char *directory, *contents;
+    char *directory, *contents, *header;
     gboolean result;
+    gsize header_length, text_length;
     if (path == NULL || !g_path_is_absolute(path) || !valid_project(cwd) || text == NULL ||
-        !g_utf8_validate(text, -1, NULL) || strlen(text) > FNOTE_MAX_BYTES) {
-        g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Nota o proyecto inválido, o nota mayor de 10 MB");
+        !g_utf8_validate(text, -1, NULL) || strlen(text) > FNOTE_MAX_NOTE_BYTES ||
+        capture_status < FNOTE_CAPTURE_NONE || capture_status > 255) {
+        g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Nota o proyecto inválido, o nota demasiado grande");
         return FALSE;
     }
     directory = g_path_get_dirname(path);
@@ -130,14 +141,92 @@ gboolean fnote_write(const char *path, const char *cwd, const char *text, GError
         return FALSE;
     }
     g_free(directory);
-    contents = g_strdup_printf("<!-- fnote: %s -->\n%s", cwd, text);
+    header = capture_status == FNOTE_CAPTURE_NONE ? g_strdup_printf("<!-- fnote: %s -->\n", cwd) :
+        capture_status == FNOTE_CAPTURE_ACTIVE ? g_strdup_printf("<!-- fnote: [capture=active] %s -->\n", cwd) :
+        g_strdup_printf("<!-- fnote: [capture=%d] %s -->\n", capture_status, cwd);
+    header_length = strlen(header);
+    text_length = strlen(text);
+    contents = g_try_malloc(header_length + text_length + 1);
+    if (contents == NULL) {
+        g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_NOMEM, "No hay memoria para guardar la nota");
+        g_free(header);
+        return FALSE;
+    }
+    memcpy(contents, header, header_length);
+    g_free(header);
+    memcpy(contents + header_length, text, text_length + 1);
     result = g_file_set_contents_full(path, contents, -1,
         G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE, 0600, error);
     g_free(contents);
     return result;
 }
 
-char *fnote_read(const char *path, const char *cwd, GError **error)
+gboolean fnote_write(const char *path, const char *cwd, const char *text, GError **error)
+{
+    return fnote_write_capture(path, cwd, text, FNOTE_CAPTURE_NONE, error);
+}
+
+gboolean fnote_write_capture_parts(const char *path, const char *cwd, const char *const *parts, int capture_status, GError **error)
+{
+    char *directory = NULL, *temporary = NULL, *header = NULL;
+    gsize total = 0;
+    int descriptor = -1, directory_fd = -1, saved_errno = 0;
+    gboolean created = FALSE, renamed = FALSE, result = FALSE;
+    if (path == NULL || !g_path_is_absolute(path) || !valid_project(cwd) || parts == NULL ||
+        capture_status < FNOTE_CAPTURE_NONE || capture_status > 255) goto invalid;
+    for (guint index = 0; parts[index] != NULL; index++) {
+        gsize length = strlen(parts[index]);
+        if (!g_utf8_validate(parts[index], length, NULL) || length > FNOTE_MAX_NOTE_BYTES - total) goto invalid;
+        total += length;
+    }
+    directory = g_path_get_dirname(path);
+    if (g_mkdir_with_parents(directory, 0700) != 0) goto io_error;
+    temporary = g_strconcat(path, ".XXXXXX", NULL);
+    descriptor = g_mkstemp_full(temporary, O_RDWR | O_CLOEXEC, 0600);
+    if (descriptor < 0) goto io_error;
+    created = TRUE;
+    header = capture_status == FNOTE_CAPTURE_NONE ? g_strdup_printf("<!-- fnote: %s -->\n", cwd) :
+        capture_status == FNOTE_CAPTURE_ACTIVE ? g_strdup_printf("<!-- fnote: [capture=active] %s -->\n", cwd) :
+        g_strdup_printf("<!-- fnote: [capture=%d] %s -->\n", capture_status, cwd);
+    for (gsize index = 0;; index++) {
+        const char *part = index == 0 ? header : parts[index - 1];
+        gsize remaining;
+        if (part == NULL) break;
+        remaining = strlen(part);
+        while (remaining > 0) {
+            ssize_t count = write(descriptor, part, remaining);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) { if (count == 0) errno = EIO; goto io_error; }
+            part += count;
+            remaining -= (gsize)count;
+        }
+    }
+    if (fsync(descriptor) != 0) goto io_error;
+    if (close(descriptor) != 0) { descriptor = -1; goto io_error; }
+    descriptor = -1;
+    if (g_rename(temporary, path) != 0) goto io_error;
+    renamed = TRUE;
+    directory_fd = g_open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (directory_fd < 0 || fsync(directory_fd) != 0) goto io_error;
+    result = TRUE;
+    goto done;
+invalid:
+    g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Nota o proyecto inválido, o nota demasiado grande");
+    goto done;
+io_error:
+    saved_errno = errno;
+    g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(saved_errno), "%s", g_strerror(saved_errno));
+done:
+    if (descriptor >= 0) close(descriptor);
+    if (directory_fd >= 0) close(directory_fd);
+    if (created && !renamed) g_unlink(temporary);
+    g_free(header);
+    g_free(temporary);
+    g_free(directory);
+    return result;
+}
+
+char *fnote_read_capture(const char *path, const char *cwd, int *capture_status, GError **error)
 {
     char *contents = NULL, *header, *text = NULL;
     int descriptor;
@@ -148,7 +237,7 @@ char *fnote_read(const char *path, const char *cwd, GError **error)
         return NULL;
     }
     header = g_strdup_printf("<!-- fnote: %s -->\n", cwd);
-    capacity = strlen(header) + FNOTE_MAX_BYTES + 1;
+    if (capture_status != NULL) *capture_status = FNOTE_CAPTURE_NONE;
     descriptor = g_open(path, O_RDONLY | O_NONBLOCK, 0);
     if (descriptor < 0) {
         g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno), "%s", g_strerror(errno));
@@ -161,7 +250,20 @@ char *fnote_read(const char *path, const char *cwd, GError **error)
         g_free(header);
         return NULL;
     }
-    contents = g_malloc(capacity + 1);
+    if (status.st_size < 0 || (guint64)status.st_size > (guint64)strlen(header) + 32 + FNOTE_MAX_NOTE_BYTES) {
+        g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Nota demasiado grande");
+        close(descriptor);
+        g_free(header);
+        return NULL;
+    }
+    capacity = (gsize)status.st_size + 1;
+    contents = g_try_malloc(capacity + 1);
+    if (contents == NULL) {
+        g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_NOMEM, "No hay memoria para leer la nota");
+        close(descriptor);
+        g_free(header);
+        return NULL;
+    }
     while (length < capacity) {
         ssize_t count = read(descriptor, contents + length, capacity - length);
         if (count < 0 && errno == EINTR) continue;
@@ -177,14 +279,41 @@ char *fnote_read(const char *path, const char *cwd, GError **error)
     }
     close(descriptor);
     contents[length] = '\0';
-    if (length < strlen(header) || length - strlen(header) > FNOTE_MAX_BYTES ||
+    if (g_str_has_prefix(contents, "<!-- fnote: [capture=")) {
+        const char *value = contents + strlen("<!-- fnote: [capture=");
+        const char *separator = strstr(value, "] ");
+        int parsed = FNOTE_CAPTURE_NONE;
+        if (separator != NULL) {
+            if (separator - value == 6 && strncmp(value, "active", 6) == 0) parsed = FNOTE_CAPTURE_ACTIVE;
+            else {
+                char *end;
+                gint64 number = g_ascii_strtoll(value, &end, 10);
+                if (end == separator && end != value && number >= 0 && number <= 255) parsed = (int)number;
+            }
+            if (parsed != FNOTE_CAPTURE_NONE) {
+                g_free(header);
+                header = g_strdup_printf("<!-- fnote: [capture=%.*s] %s -->\n", (int)(separator - value), value, cwd);
+                if (capture_status != NULL) *capture_status = parsed;
+            }
+        }
+    }
+    if (length < strlen(header) || length > (gsize)status.st_size || length - strlen(header) > FNOTE_MAX_NOTE_BYTES ||
         memchr(contents, '\0', length) != NULL || !g_utf8_validate(contents, length, NULL) ||
         !g_str_has_prefix(contents, header)) {
         g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Nota inválida o de otro proyecto");
-    } else text = g_strdup(contents + strlen(header));
+    } else {
+        memmove(contents, contents + strlen(header), length - strlen(header) + 1);
+        text = contents;
+        contents = NULL;
+    }
     g_free(header);
     g_free(contents);
     return text;
+}
+
+char *fnote_read(const char *path, const char *cwd, GError **error)
+{
+    return fnote_read_capture(path, cwd, NULL, error);
 }
 
 char *fnote_read_project(const char *path, GError **error)
@@ -218,7 +347,12 @@ char *fnote_read_project(const char *path, GError **error)
     end = strchr(header, '\n');
     if (end != NULL && g_str_has_prefix(header, prefix) && end - header >= (gssize)sizeof(prefix) + 3 &&
         memcmp(end - 4, " -->", 4) == 0 && memchr(header, '\0', end - header) == NULL) {
-        project = g_strndup(header + sizeof(prefix) - 1, (end - 4) - (header + sizeof(prefix) - 1));
+        const char *start = header + sizeof(prefix) - 1;
+        if (g_str_has_prefix(start, "[capture=")) {
+            const char *separator = strstr(start, "] ");
+            if (separator != NULL && separator < end) start = separator + 2;
+        }
+        project = g_strndup(start, (end - 4) - start);
         if (!valid_project(project)) g_clear_pointer(&project, g_free);
     }
     if (project == NULL) g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Encabezado de nota inválido");

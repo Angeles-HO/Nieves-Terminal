@@ -33,10 +33,9 @@ static void send_command_event(const char *event)
 
 static int print_help(const char *program_name)
 {
-    printf("Nieves Terminal %s\nUso: %s [--help|--version|--profile NOMBRE|--save-profile NOMBRE|--list-profiles|--delete-profile NOMBRE]\n", VERSION, program_name);
-    puts("Alias de perfiles: -p, --p, --sp, --lp, --dp");
-    registry_print_help();
-    return EXIT_SUCCESS;
+    (void)program_name;
+    printf("Nieves Terminal %s\n", VERSION);
+    return registry_print_command_help("shell", "text");
 }
 
 static int parse_options(int argc, char **argv)
@@ -66,8 +65,26 @@ int main(int argc, char **argv)
     int last_status = EXIT_SUCCESS;
 
     if (argc >= 2 && strcmp(argv[1], "--req") == 0) {
+        if (argc == 3 && (strcmp(argv[2], "-h") == 0 || strcmp(argv[2], "--help") == 0))
+            return registry_print_command_help("req", "text");
         theme_load(&theme, "theme.conf");
         return req_run(argc - 1, argv + 1, &theme);
+    }
+    if (argc >= 2 && strcmp(argv[1], "--fnote") == 0) {
+        if (argc == 3 && (strcmp(argv[2], "-h") == 0 || strcmp(argv[2], "--help") == 0))
+            return registry_print_command_help("fnote", "text");
+        theme_load(&theme, "theme.conf");
+        return fnote_run(argc - 1, argv + 1, &theme);
+    }
+    if (argc == 3 && strcmp(argv[1], "--fnote-command") == 0) {
+        int status = 0, signal_number = 0;
+        theme_load(&theme, "theme.conf");
+        shell_command_execute(argv[2], &theme, &status, &signal_number);
+        return status < 0 ? 0 : status;
+    }
+    if (argc == 3 && strcmp(argv[1], "--fnote-external") == 0) {
+        theme_load(&theme, "theme.conf");
+        return shell_execute_external(argv[2], &theme);
     }
     option_status = theme_profile_options(argc, argv);
 

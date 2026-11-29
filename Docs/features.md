@@ -100,7 +100,7 @@ La shell interactiva emite marcas OSC 133 y comunica el inicio y fin de sus prop
 
 Las notificaciones y las acciones para enviar o buscar la salida de un bloque todavía no están implementadas: VTE no expone una detección fiable de pantalla alternativa y los límites de salida no están sincronizados con los eventos de la shell.
 
-Para un comando nuevo, `fnote -e "comando"` muestra su salida y la guarda en una nota del directorio actual; `-c "nombre"` permite darle nombre y `--open` abre la nota al terminar. No captura retroactivamente la salida de comandos anteriores. Consulta [Comandos](commands.md#fnote) para el límite de tamaño y los detalles de captura.
+Para un comando nuevo, `fnote --run "comando"` muestra su salida y la guarda en una nota del directorio actual; `-c "nombre"` permite darle nombre y `--open` abre la captura en vivo. También se puede capturar stdin con una tubería. No captura retroactivamente la salida de comandos anteriores. Consulta [Comandos](commands.md#fnote) para el límite de tamaño y los detalles de captura.
 
 En modo interactivo, el historial conserva los últimos 100 comandos en `~/.nieves_history`. Desde dos caracteres, sugiere el comando coincidente más reciente; el color y peso se configuran con `autocomplete_color` y `autocomplete_font_weight`. `Tab` completa alias de Nieves, comandos internos, ejecutables del `PATH` o rutas, escapando espacios y caracteres especiales según las comillas. Los alias recién creados o eliminados se reflejan inmediatamente. No se completan nombres con caracteres de control ni se interpretan expansiones de la shell durante la búsqueda.
 
@@ -182,7 +182,7 @@ La tabla muestra el usuario, el nombre, el uso de CPU y RAM, los hilos, los hijo
 
 ### Notas del proyecto
 
-`fnote` abre una nota nueva para el directorio actual; `fnote -l` enumera las notas guardadas de ese directorio y `fnote -o N` abre el número indicado. `fnote -f "texto"` o `fnote --find "texto"` busca literalmente en las notas guardadas y muestra el número de nota, la línea y un fragmento; la búsqueda distingue mayúsculas. `fnote -h` muestra la ayuda. Las notas son texto UTF-8 de hasta 10 MB; en el editor, `Ctrl+V` pega sin ejecutar texto, `Ctrl+S` guarda y `Ctrl+F` busca. El punto en la pestaña indica cambios sin guardar.
+`fnote` abre una nota nueva para el directorio actual; `fnote -l` enumera las notas guardadas y `fnote -e NOMBRE|N` abre una existente. `fnote -i NOMBRE|N` muestra su contenido y `fnote -rm NOMBRE|N` la elimina tras confirmar. `fnote -f "texto"` o `fnote --find "texto"` busca literalmente en las notas guardadas y muestra el número de nota, la línea y un fragmento; la búsqueda distingue mayúsculas. `fnote -h` muestra la ayuda. Las notas son texto UTF-8 y cada captura está limitada a 10 MB; en el editor, `Ctrl+V` pega sin ejecutar texto, `Ctrl+S` guarda y `Ctrl+F` busca. El punto en la pestaña indica cambios sin guardar.
 
 Por defecto, la nota se abre en el grupo derecho y crea la división si es necesario. Para abrirla en el grupo activo o cambiar el directorio base de guardado, se pueden configurar estas opciones en `$XDG_CONFIG_HOME/nieves-terminal/nieves.conf` (o `~/.config/nieves-terminal/nieves.conf` si `XDG_CONFIG_HOME` no es absoluto):
 
@@ -195,7 +195,7 @@ fnote_dir = /ruta/absoluta/para/notas
 
 Los cambios se guardan automáticamente como borrador aproximadamente cada dos segundos en `$XDG_CACHE_HOME/nieves-terminal/fnote/` o `~/.cache/nieves-terminal/fnote/`. Al abrir una ventana se ofrece recuperar los borradores huérfanos; los de otras instancias activas no se tocan. Una nota recuperada se guarda como archivo nuevo. Al cerrar una nota modificada se puede guardar, descartar o cancelar; el cierre de ventana reúne las notas pendientes en un único diálogo.
 
-Fuera de la ventana de Nieves, `fnote` abre un borrador con `$EDITOR` o `nano`, y muestra su ruta al cerrar el editor. Ese borrador se puede recuperar después desde la ventana; no se convierte automáticamente en una nota definitiva. `fnote -o N` abre el archivo guardado directamente en el editor externo.
+Fuera de la ventana de Nieves, `fnote` abre un borrador con `$EDITOR` o `nano`, y muestra su ruta al cerrar el editor. Ese borrador se puede recuperar después desde la ventana; no se convierte automáticamente en una nota definitiva. `fnote -e N` abre el archivo guardado directamente en el editor externo.
 
 ### Alias de Nieves
 

@@ -3,6 +3,7 @@
 #undef main
 #include "../src/preferences.c"
 #include <poll.h>
+#include <pty.h>
 #include <sys/wait.h>
 
 typedef struct {
@@ -54,30 +55,51 @@ static void test_rest_link_position(Note *note, guint index)
 
 static void test_shell_request(ImageSession *terminal, const char *command)
 {
-    GError *error = NULL;
     char *cwd = g_get_current_dir();
     char *shell_path = g_build_filename(cwd, "build", "nieves-shell", NULL);
-    char *shell_args[] = {shell_path, NULL};
-    char **environment = g_get_environ();
-    GPid shell_pid;
-    int shell_input, shell_status;
-    struct pollfd socket_input;
-    environment = g_environ_setenv(environment, "NIEVES_IMAGE_SOCKET", terminal->socket_path, TRUE);
-    g_assert_true(g_spawn_async_with_pipes("/tmp", shell_args, environment, G_SPAWN_DO_NOT_REAP_CHILD,
-                                          NULL, NULL, &shell_pid, &shell_input, NULL, NULL, &error));
-    g_assert_no_error(error);
-    g_strfreev(environment);
+    pid_t shell_pid;
+    int master, shell_status;
+    struct pollfd socket_input, terminal_input;
+    char prompt[4096];
+    shell_pid = forkpty(&master, NULL, NULL, NULL);
+    g_assert_cmpint(shell_pid, >=, 0);
+    if (shell_pid == 0) {
+        g_setenv("NIEVES_IMAGE_SOCKET", terminal->socket_path, TRUE);
+        if (chdir("/tmp") != 0) _exit(127);
+        execl(shell_path, shell_path, (char *)NULL);
+        _exit(127);
+    }
     g_free(shell_path);
     g_free(cwd);
-    g_assert_cmpint(write(shell_input, command, strlen(command)), ==, strlen(command));
-    close(shell_input);
+    terminal_input.fd = master;
+    terminal_input.events = POLLIN;
+    terminal_input.revents = 0;
+    g_assert_cmpint(poll(&terminal_input, 1, 5000), >, 0);
+    g_assert_cmpint(read(master, prompt, sizeof(prompt)), >, 0);
+    g_assert_cmpint(write(master, command, strlen(command)), ==, strlen(command));
     socket_input.fd = terminal->socket_fd;
     socket_input.events = POLLIN;
     socket_input.revents = 0;
-    g_assert_cmpint(poll(&socket_input, 1, 5000), >, 0);
-    g_assert_true(receive_image(terminal->socket_fd, G_IO_IN, terminal));
+    for (;;) {
+        ssize_t length;
+        gboolean request;
+        g_assert_cmpint(poll(&socket_input, 1, 5000), >, 0);
+        length = recv(terminal->socket_fd, prompt, sizeof(prompt) - 1, MSG_PEEK);
+        g_assert_cmpint(length, >, 0);
+        prompt[length] = '\0';
+        request = g_str_has_prefix(prompt, "note ") || g_str_has_prefix(prompt, "rest ");
+        g_assert_true(receive_image(terminal->socket_fd, G_IO_IN, terminal));
+        if (request) break;
+    }
     g_assert_cmpint(waitpid(shell_pid, &shell_status, 0), ==, shell_pid);
-    g_spawn_close_pid(shell_pid);
+    if (!WIFEXITED(shell_status) || WEXITSTATUS(shell_status) != 0) {
+        ssize_t count;
+        while ((count = read(master, prompt, sizeof(prompt) - 1)) > 0) {
+            prompt[count] = '\0';
+            g_test_message("terminal: %s", prompt);
+        }
+    }
+    close(master);
     g_assert_true(WIFEXITED(shell_status));
     g_assert_cmpint(WEXITSTATUS(shell_status), ==, 0);
 }
@@ -118,6 +140,7 @@ static void test_note_editor(void)
     gtk_box_append(GTK_BOX(terminal->page), GTK_WIDGET(terminal->terminal));
     g_object_set_data_full(G_OBJECT(terminal->page), "nieves-session", terminal, free_image_session);
     gtk_notebook_append_page(left, terminal->page, create_tab_label(terminal));
+    g_assert_null(g_object_get_data(G_OBJECT(terminal->page), "nieves-tab-icon"));
     {
         GtkWidget *rest_page;
         ImageSession *rest_session;
@@ -127,8 +150,42 @@ static void test_note_editor(void)
         right = window_notebook(GTK_WINDOW(window), TRUE);
         rest_page = gtk_notebook_get_nth_page(right, 0);
         rest_session = g_object_get_data(G_OBJECT(rest_page), "nieves-session");
+        g_assert_cmpstr(gtk_image_get_icon_name(GTK_IMAGE(g_object_get_data(G_OBJECT(rest_page), "nieves-tab-icon"))),
+                ==, "network-transmit-symbolic");
         g_assert_true(GTK_SOURCE_IS_VIEW(rest_session->note->view));
         g_assert_nonnull(gtk_source_buffer_get_language(GTK_SOURCE_BUFFER(rest_session->note->buffer)));
+        {
+            GtkWidget *other_window = gtk_window_new();
+            PreferencesState other_preferences = {0};
+            GtkNotebook *other_group;
+            ImageSession *other_session;
+            NoteCssShared *shared;
+            guint previous_rules;
+            g_object_ref_sink(other_window);
+            other_preferences.theme = preferences.theme;
+            other_preferences.theme.font_size = 27;
+            g_object_set_data(G_OBJECT(other_window), "preferences-state", &other_preferences);
+            other_group = create_tab_group(GTK_WINDOW(other_window));
+            gtk_window_set_child(GTK_WINDOW(other_window), GTK_WIDGET(other_group));
+            {
+                char *tab_config = g_strconcat(config, "fnote_open = tab\n", NULL);
+                g_assert_true(g_file_set_contents(config_path, tab_config, -1, &error));
+                g_free(tab_config);
+            }
+            g_assert_true(add_note_tab_internal(GTK_WINDOW(other_window), root, NULL, NULL, NULL, -1, FALSE));
+            g_assert_true(g_file_set_contents(config_path, config, -1, &error));
+            other_session = g_object_get_data(G_OBJECT(gtk_notebook_get_nth_page(other_group, 0)), "nieves-session");
+            g_assert_nonnull(other_session);
+            g_assert_true(rest_session->note->css == other_session->note->css);
+            shared = g_object_get_data(G_OBJECT(rest_session->note->display), "nieves-note-css");
+            g_assert_nonnull(strstr(g_hash_table_lookup(shared->rules, other_session->note), "27pt"));
+            previous_rules = g_hash_table_size(shared->rules);
+            rest_apply_window_theme(GTK_WINDOW(window), &preferences.theme);
+            g_assert_nonnull(strstr(g_hash_table_lookup(shared->rules, other_session->note), "27pt"));
+            gtk_window_destroy(GTK_WINDOW(other_window));
+            g_object_unref(other_window);
+            g_assert_cmpuint(g_hash_table_size(shared->rules), ==, previous_rules - 1);
+        }
         g_strlcpy(preferences.theme.req_colors[REQ_METHOD], "#123456", THEME_COLOR_LENGTH);
         {
             Theme loaded;
@@ -197,20 +254,98 @@ static void test_note_editor(void)
         g_free(rest_path);
     }
     g_assert_true(setup_image_socket(terminal));
-    test_shell_request(terminal, "fnote -c node -e 'printf captura-grafica' --open\nexit\n");
+    test_shell_request(terminal, "fnote --run 'printf captura-grafica' -c node --open\nexit\n");
+    test_layout_frame();
     right = window_notebook(GTK_WINDOW(window), TRUE);
     page = gtk_notebook_get_nth_page(right, 0);
     session = g_object_get_data(G_OBJECT(page), "nieves-session");
     g_assert_nonnull(session->note);
+    g_assert_cmpstr(gtk_image_get_icon_name(GTK_IMAGE(g_object_get_data(G_OBJECT(page), "nieves-tab-icon"))),
+                    ==, "text-editor-symbolic");
+    g_assert_null(strstr(gtk_label_get_text(GTK_LABEL(g_object_get_data(G_OBJECT(page), "nieves-tab-title"))), "📝"));
     g_assert_nonnull(session->note->path);
     g_assert_true(g_str_has_suffix(session->note->path, "/node.md"));
     text = note_text(session->note);
-    g_assert_nonnull(strstr(text, "\n\ncaptura-grafica"));
+    g_assert_nonnull(strstr(text, "```text\ncaptura-grafica"));
+    g_assert_true(gtk_text_view_get_editable(GTK_TEXT_VIEW(session->note->view)));
     g_free(text);
     saved = g_strdup(session->note->path);
     request_close_tab(session);
     g_assert_cmpint(g_remove(saved), ==, 0);
     g_free(saved);
+    {
+        char *cwd = g_get_current_dir();
+        char *shell = g_build_filename(cwd, "build", "nieves-shell", NULL);
+        char *arguments[] = {shell, "--fnote", "--run", "printf FIRST; sleep 2; printf 'SECOND\\n- fin: ✗ código 9'", "-c", "live", NULL};
+        char *auto_open_config = g_strconcat(config, "fnote_run_open = true\n", NULL);
+        char **environment = g_get_environ();
+        GPid child;
+        int status;
+        struct pollfd input = {terminal->socket_fd, POLLIN, 0};
+        GMainLoop *loop = g_main_loop_new(NULL, FALSE);
+        g_assert_true(g_file_set_contents(config_path, auto_open_config, -1, &error));
+        g_assert_no_error(error);
+        g_free(auto_open_config);
+        environment = g_environ_setenv(environment, "NIEVES_IMAGE_SOCKET", terminal->socket_path, TRUE);
+        g_assert_true(g_spawn_async("/tmp", arguments, environment,
+                                    G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_STDOUT_TO_DEV_NULL,
+                                    NULL, NULL, &child, &error));
+        g_assert_no_error(error);
+        g_assert_cmpint(poll(&input, 1, 5000), >, 0);
+        g_assert_true(receive_image(terminal->socket_fd, G_IO_IN, terminal));
+        right = window_notebook(GTK_WINDOW(window), TRUE);
+        page = gtk_notebook_get_nth_page(right, 0);
+        session = g_object_get_data(G_OBJECT(page), "nieves-session");
+        g_assert_true(session->note->capturing);
+        g_assert_false(gtk_text_view_get_editable(GTK_TEXT_VIEW(session->note->view)));
+        {
+            GtkTextIter mark_position;
+            gtk_text_buffer_get_iter_at_offset(session->note->buffer, &mark_position, 2);
+            gtk_text_buffer_create_mark(session->note->buffer, "capture-preserved", &mark_position, TRUE);
+        }
+        g_timeout_add(1400, test_stop_loop, loop);
+        g_main_loop_run(loop);
+        text = note_text(session->note);
+        g_assert_nonnull(strstr(text, "```text\nFIRST"));
+        g_assert_null(strstr(text, "SECOND\n```"));
+        {
+            GtkTextIter mark_position;
+            gtk_text_buffer_get_iter_at_mark(session->note->buffer, &mark_position,
+                                             gtk_text_buffer_get_mark(session->note->buffer, "capture-preserved"));
+            g_assert_cmpint(gtk_text_iter_get_offset(&mark_position), ==, 2);
+        }
+        g_free(text);
+        g_assert_cmpint(waitpid(child, &status, 0), ==, child);
+        g_assert_true(WIFEXITED(status));
+        g_assert_cmpint(WEXITSTATUS(status), ==, 0);
+        test_layout_frame();
+        text = note_text(session->note);
+        g_assert_nonnull(strstr(text, "SECOND\n- fin: ✗ código 9"));
+        g_assert_false(session->note->capturing);
+        g_assert_true(gtk_text_view_get_editable(GTK_TEXT_VIEW(session->note->view)));
+        g_assert_cmpint(session->note->capture_status, ==, 1);
+        g_assert_cmpint(session->command_status, ==, 0);
+        g_assert_null(strstr(text, "<!-- fnote-capture: result="));
+        g_free(text);
+        session->note->capturing = TRUE;
+        g_assert_true(fnote_write(session->note->path, session->note->cwd,
+                      "- fin: ✗ código 7\n\n```text\n- fin: ✓ código 0\n```\n<!-- fnote-capture: result=7 -->\n", &error));
+        g_assert_no_error(error);
+        note_capture_refresh(session->note);
+        g_assert_cmpint(session->note->capture_status, ==, 2);
+        g_assert_cmpint(session->command_status, ==, 7);
+        g_assert_true(gtk_text_view_get_editable(GTK_TEXT_VIEW(session->note->view)));
+        saved = g_strdup(session->note->path);
+        request_close_tab(session);
+        g_assert_cmpint(g_remove(saved), ==, 0);
+        g_free(saved);
+        g_assert_true(g_file_set_contents(config_path, config, -1, &error));
+        g_assert_no_error(error);
+        g_main_loop_unref(loop);
+        g_strfreev(environment);
+        g_free(shell);
+        g_free(cwd);
+    }
     test_shell_request(terminal, "req -e\nexit\n");
     right = window_notebook(GTK_WINDOW(window), TRUE);
     page = gtk_notebook_get_nth_page(right, 0);
@@ -285,9 +420,10 @@ static void test_note_editor(void)
         memset(maximum, 'x', FNOTE_MAX_BYTES);
         maximum[FNOTE_MAX_BYTES] = '\0';
         gtk_text_buffer_set_text(session->note->buffer, maximum, -1);
+        session->note->bytes = FNOTE_MAX_NOTE_BYTES;
         gtk_text_buffer_get_end_iter(session->note->buffer, &end);
         gtk_text_buffer_insert(session->note->buffer, &end, "x", -1);
-        g_assert_cmpuint(session->note->bytes, ==, FNOTE_MAX_BYTES);
+        g_assert_cmpuint(session->note->bytes, ==, FNOTE_MAX_NOTE_BYTES);
         g_assert_cmpint(gtk_text_buffer_get_char_count(session->note->buffer), ==, FNOTE_MAX_BYTES);
         {
             GtkTextIter start;
@@ -301,9 +437,10 @@ static void test_note_editor(void)
             gdk_clipboard_read_text_async(clipboard, NULL, test_paste_finished, &paste);
             g_main_loop_run(paste.loop);
             g_main_loop_unref(paste.loop);
-            g_assert_cmpuint(session->note->bytes, ==, FNOTE_MAX_BYTES);
+            g_assert_cmpuint(session->note->bytes, ==, FNOTE_MAX_NOTE_BYTES);
             g_assert_true(gtk_text_buffer_get_has_selection(session->note->buffer));
         }
+        session->note->bytes = FNOTE_MAX_BYTES;
         gtk_text_buffer_set_text(session->note->buffer, "uno\n\tdos", -1);
         g_free(maximum);
     }
@@ -316,7 +453,7 @@ static void test_note_editor(void)
     saved = g_strdup(session->note->path);
     g_assert_false(g_file_test(draft, G_FILE_TEST_EXISTS));
     g_assert_false(session->note->dirty);
-    test_shell_request(terminal, "fnote -o 1\nexit\n");
+    test_shell_request(terminal, "fnote -e 1\nexit\n");
     {
         GtkWidget *opened_page = gtk_notebook_get_nth_page(right, 1);
         ImageSession *opened = g_object_get_data(G_OBJECT(opened_page), "nieves-session");
@@ -608,6 +745,8 @@ static void test_rest_editor(void)
         g_assert_cmpuint(requests, ==, step);
     }
     g_assert_nonnull(editor->note->response_page);
+    g_assert_cmpstr(gtk_image_get_icon_name(GTK_IMAGE(g_object_get_data(G_OBJECT(editor->note->response_page), "nieves-tab-icon"))),
+                    ==, "network-transmit-symbolic");
     gtk_text_buffer_get_bounds(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor->note->response_view)), &start, &end);
     text = gtk_text_buffer_get_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor->note->response_view)), &start, &end, FALSE);
     g_assert_null(strstr(text, "secret-value"));

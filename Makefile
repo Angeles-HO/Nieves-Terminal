@@ -20,19 +20,22 @@ SHELL_LIBS := $(shell $(PKG_CONFIG) --libs $(SHELL_PACKAGES) 2>/dev/null) -lm
 SHELL_SOURCES := src/main.c src/theme.c src/fnote.c src/shell/prompt.c src/shell/history.c src/shell/visits.c src/shell/input.c src/shell/commands.c src/shell/aliases.c modules/registry.c modules/fnote/fnote.c modules/icat/icat.c modules/icat/preview.c modules/icat/sixel.c modules/mon/mon.c modules/ts/ts.c modules/todo/todo.c modules/wallpaper/wallpaper.c modules/req/req.c modules/req/core/http.c modules/req/core/rest.c modules/req/core/history.c
 SHELL_OBJECTS := $(SHELL_SOURCES:%.c=$(BUILD_DIR)/%.o)
 
-TEST_TARGETS := test-image-overlay test-prompt test-mon test-fnote test-fnote-gui test-req test-todo test-ts test-python
+TEST_TARGETS := test-image-overlay test-performance test-prompt test-mon test-fnote test-fnote-gui test-req test-todo test-ts test-python
 
-.PHONY: all gui shell install run run-shell $(TEST_TARGETS) clean
+.PHONY: all gui shell install run run-shell $(TEST_TARGETS) asan clean
 
 $(TEST_TARGETS): export PYTHONDONTWRITEBYTECODE := 1
+$(TEST_TARGETS): export NIEVES_TEST_SHELL := $(abspath $(SHELL_TARGET))
 
 all: gui shell
 
 install: all
 	install -d "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/build" "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/include/imgs"
+	install -d "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/lang/en"
 	install -d "$(DESTDIR)$(PREFIX)/bin" "$(DESTDIR)$(PREFIX)/share/applications" "$(DESTDIR)$(PREFIX)/share/pixmaps"
 	install -m 755 $(GUI_TARGET) $(SHELL_TARGET) "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/build/"
 	install -m 644 theme.conf "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/theme.conf"
+	install -m 644 lang/en/*.ini "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/lang/en/"
 	install -m 644 include/imgs/nt.png "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/include/imgs/nt.png"
 	install -m 644 include/imgs/nt.png "$(DESTDIR)$(PREFIX)/share/pixmaps/nieves-terminal.png"
 	install -m 644 dev.nieves.terminal.desktop "$(DESTDIR)$(PREFIX)/share/applications/dev.nieves.terminal.desktop"
@@ -75,9 +78,14 @@ run: gui shell
 run-shell: shell
 	./$(SHELL_TARGET)
 
-test-image-overlay: $(GUI_TARGET) $(SHELL_TARGET)
+$(BUILD_DIR)/test-image-overlay: tests/test_image_overlay.c $(GUI_TARGET) $(SHELL_TARGET) Makefile
 	$(CC) $(CFLAGS) $(GUI_CFLAGS) tests/test_image_overlay.c src/fnote.c src/submodules/init.c src/theme.c $(REQ_CORE) $(REQ_RESOURCE) $(GUI_LIBS) -o $(BUILD_DIR)/test-image-overlay
+
+test-image-overlay: $(BUILD_DIR)/test-image-overlay
 	@./$(BUILD_DIR)/test-image-overlay; status=$$?; [ $$status -eq 0 ] || [ $$status -eq 77 ]
+
+test-performance: $(BUILD_DIR)/test-image-overlay
+	NIEVES_TEST_PERF=1 ./$(BUILD_DIR)/test-image-overlay
 
 test-prompt: $(SHELL_TARGET)
 	$(CC) $(CFLAGS) $(SHELL_CFLAGS) tests/test_prompt.c src/shell/prompt.c src/theme.c $(SHELL_LIBS) -o $(BUILD_DIR)/test-prompt
@@ -87,7 +95,7 @@ test-mon: $(SHELL_TARGET)
 	$(CC) $(CFLAGS) $(SHELL_CFLAGS) tests/test_mon.c src/theme.c $(SHELL_LIBS) -o $(BUILD_DIR)/test-mon
 	./$(BUILD_DIR)/test-mon
 
-test-fnote:
+test-fnote: $(SHELL_TARGET)
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(SHELL_CFLAGS) tests/test_fnote.c src/fnote.c modules/fnote/fnote.c modules/registry.c $(SHELL_LIBS) -o $(BUILD_DIR)/test-fnote
 	./$(BUILD_DIR)/test-fnote
@@ -111,6 +119,9 @@ test-ts: $(SHELL_TARGET)
 
 test-python: $(SHELL_TARGET)
 	$(PYTHON) -m unittest $(PYTHON_TESTS)
+
+asan:
+		ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 $(MAKE) -k BUILD_DIR=build-asan CFLAGS="$(CFLAGS) -O1 -g -fsanitize=address -fno-omit-frame-pointer" test-prompt test-mon test-fnote test-req test-todo test-ts
 
 clean:
 	rm -rf $(BUILD_DIR)

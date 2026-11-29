@@ -66,6 +66,7 @@ void app_apply_terminal_theme(VteTerminal *terminal, const Theme *theme)
 	pango_font_description_set_size(font, theme->font_size * PANGO_SCALE);
 	vte_terminal_set_font(terminal, font);
 	pango_font_description_free(font);
+	vte_terminal_set_scrollback_lines(terminal, theme->scrollback_lines);
 }
 
 void app_apply_window_opacity(GtkWindow *window, const Theme *theme)
@@ -99,7 +100,6 @@ void app_initialize_terminal(GtkWindow *window, VteTerminal *terminal, Theme *th
 	gtk_window_set_default_size(window, theme->window_width, theme->window_height);
 	app_apply_window_opacity(window, theme);
 	app_apply_terminal_theme(terminal, theme);
-	vte_terminal_set_scrollback_lines(terminal, 10000);
 }
 
 void app_set_window_icon(GtkWindow *window)

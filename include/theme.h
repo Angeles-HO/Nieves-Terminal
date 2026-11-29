@@ -61,6 +61,7 @@ typedef struct {
     char font_family[THEME_TEXT_LENGTH];
     int font_bold;
     int font_size;
+    int scrollback_lines;
     int section_font_height;
     int window_width;
     int window_height;

@@ -14,6 +14,8 @@ typedef struct {
 } InternalCommand;
 
 int registry_run(int argc, char **argv, const Theme *theme);
+int registry_command_help(int argc, char **argv);
+int registry_print_command_help(const char *command, const char *key);
 void registry_print_help(void);
 size_t registry_completion_count(void);
 const char *registry_completion_name(size_t index);

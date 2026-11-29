@@ -310,7 +310,7 @@ static void test_cli_pipe(void)
         char *command = variant == 0 ? g_strdup_printf("req GET %s | %s\nexit\n", url, jq != NULL ? "jq -c ." : "cat") :
                 variant == 1 ? g_strdup_printf("req GET %sescape | cat\nexit\n", url) :
                            g_strdup_printf("req GET %s -H 'Authorization: Bearer abc' | cat\nexit\n", url);
-        process = g_subprocess_launcher_spawn(launcher, &error, "./build/nieves-shell", NULL);
+        process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), NULL);
         g_assert_no_error(error);
         state.loop = g_main_loop_new(NULL, FALSE);
         g_subprocess_communicate_utf8_async(process, command, NULL, shell_finished, &state);
@@ -338,7 +338,7 @@ static void test_cli_pipe(void)
         GSubprocess *process;
         g_assert_true(g_file_set_contents(rest_path, document, -1, &error));
         g_assert_no_error(error);
-        process = g_subprocess_launcher_spawn(launcher, &error, "./build/nieves-shell", "--req", "-r", rest_path, "--all", NULL);
+        process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), "--req", "-r", rest_path, "--all", NULL);
         g_assert_no_error(error);
         state.loop = g_main_loop_new(NULL, FALSE);
         g_subprocess_communicate_utf8_async(process, NULL, NULL, shell_finished, &state);
@@ -377,7 +377,7 @@ static void test_cli_pipe(void)
         g_assert_nonnull(file_id);
         {
             ShellResult state = {0};
-            process = g_subprocess_launcher_spawn(launcher, &error, "./build/nieves-shell", "--req", "-l", file_id, "-s", NULL);
+            process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), "--req", "-l", file_id, "-s", NULL);
             g_assert_no_error(error);
             state.loop = g_main_loop_new(NULL, FALSE);
             g_subprocess_communicate_utf8_async(process, "s\n", NULL, shell_finished, &state);
@@ -390,7 +390,7 @@ static void test_cli_pipe(void)
             g_main_loop_unref(state.loop);
             g_object_unref(process);
         }
-        process = g_subprocess_launcher_spawn(launcher, &error, "./build/nieves-shell", "--req", "-l", masked_id, "-s", NULL);
+        process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), "--req", "-l", masked_id, "-s", NULL);
         g_assert_no_error(error);
         g_assert_true(g_subprocess_communicate_utf8(process, "s\n", NULL, &output, &errors, &error));
         g_assert_no_error(error);
@@ -400,7 +400,7 @@ static void test_cli_pipe(void)
         g_free(errors);
         g_object_unref(process);
         for (guint confirm = 0; confirm < 2; confirm++) {
-            process = g_subprocess_launcher_spawn(launcher, &error, "./build/nieves-shell", "--req", "-l", "--clear", NULL);
+            process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), "--req", "-l", "--clear", NULL);
             g_assert_no_error(error);
             output = errors = NULL;
             g_assert_true(g_subprocess_communicate_utf8(process, confirm == 0 ? "n\n" : "s\n", NULL, &output, &errors, &error));
@@ -476,7 +476,7 @@ static void test_cli_tty(void)
         g_subprocess_launcher_setenv(launcher, "NIEVES_PROFILE", "config", TRUE);
         if (variant == 0) g_subprocess_launcher_unsetenv(launcher, "NO_COLOR");
         else g_subprocess_launcher_setenv(launcher, "NO_COLOR", "", TRUE);
-        process = g_subprocess_launcher_spawn(launcher, &error, "./build/nieves-shell", "--req", "GET", url, NULL);
+        process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), "--req", "GET", url, NULL);
         g_assert_no_error(error);
         state.loop = g_main_loop_new(NULL, FALSE);
         g_subprocess_communicate_utf8_async(process, NULL, NULL, shell_finished, &state);
@@ -555,6 +555,11 @@ static void test_cli(void)
 
 int main(int argc, char **argv)
 {
+    if (g_getenv("NIEVES_TEST_SHELL") == NULL) {
+        char *shell = g_canonicalize_filename("build/nieves-shell", NULL);
+        g_setenv("NIEVES_TEST_SHELL", shell, TRUE);
+        g_free(shell);
+    }
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/req/http", test_http);
     g_test_add_func("/req/rest", test_rest);

@@ -348,6 +348,7 @@ void theme_load(Theme *theme, const char *path)
     snprintf(theme->font_family, sizeof(theme->font_family), "%s", "Monospace");
     theme->font_bold = 0;
     theme->font_size = 11;
+    theme->scrollback_lines = 10000;
     theme->section_font_height = 11;
     theme->window_width = 1000;
     theme->window_height = 650;
@@ -435,6 +436,10 @@ void theme_load(Theme *theme, const char *path)
 
             valid = set_integer(&ignored, value, 5, 96);
             expected = "un entero entre 5 y 96";
+        } else if (strcmp(key, "scrollback_lines") == 0) {
+            int ignored;
+            valid = set_integer(&ignored, value, 0, 10000000);
+            expected = "un entero entre 0 y 10000000";
         } else if (strcmp(key, "git_show_dirty") == 0 || strcmp(key, "git_show_ahead_behind") == 0 || strcmp(key, "status_show") == 0 || strcmp(key, "req_history") == 0 || strcmp(key, "wallpaper_pause_on_battery") == 0 || strcmp(key, "tab_indicators") == 0 || strcmp(key, "tab_indicator_animate") == 0) {
             valid = strcmp(value, "true") == 0 || strcmp(value, "false") == 0;
             expected = "true o false";
@@ -584,6 +589,8 @@ void theme_load(Theme *theme, const char *path)
             set_font_weight(&theme->font_bold, value);
         } else if (strcmp(key, "font_size") == 0) {
             set_integer(&theme->font_size, value, 5, 96);
+        } else if (strcmp(key, "scrollback_lines") == 0) {
+            set_integer(&theme->scrollback_lines, value, 0, 10000000);
         } else if (strcmp(key, "normal_text_font_size") == 0) {
             set_integer(&theme->font_size, value, 5, 96);
         } else if (strcmp(key, "section_font_height") == 0) {
@@ -713,6 +720,7 @@ static int write_profile(const Theme *theme, const char *name, int replace)
         if (theme->tab_opacity >= 0) fprintf(file, "tab_opacity=%d\n", theme->tab_opacity);
         fprintf(file, "tabbar_opacity=%d\neditor_opacity=%d\n", theme->tabbar_opacity, theme->editor_opacity);
         fprintf(file, "pane_min_cols=%d\npane_min_rows=%d\n", theme->pane_min_cols, theme->pane_min_rows);
+        fprintf(file, "scrollback_lines=%d\n", theme->scrollback_lines);
         if (theme->tab_indicator_color[0] != '\0') fprintf(file, "tab_indicator_color=%s\n", theme->tab_indicator_color);
         g_ascii_dtostr(duration, sizeof(duration), theme->notify_min_duration);
         fprintf(file, "tab_indicators=%s\ntab_indicator_animate=%s\nnotify_min_duration=%s\nnotify=%s\n",

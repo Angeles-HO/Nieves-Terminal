@@ -43,7 +43,7 @@ static int check_shell_status(const char *input, int expected)
     g_subprocess_launcher_setenv(launcher, "HOME", "/nonexistent-nieves-test-home", TRUE);
     g_subprocess_launcher_unsetenv(launcher, "NIEVES_PROFILE");
     g_subprocess_launcher_unsetenv(launcher, "NIEVES_IMAGE_SOCKET");
-    process = g_subprocess_launcher_spawn(launcher, &error, "./build/nieves-shell", NULL);
+    process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), NULL);
     g_object_unref(launcher);
     if (process == NULL) {
         fprintf(stderr, "No se pudo iniciar la shell: %s\n", error->message);
@@ -56,6 +56,74 @@ static int check_shell_status(const char *input, int expected)
     g_clear_error(&error);
     g_object_unref(process);
     return matches;
+}
+
+static int help_run(const char *input, const char *direct_option, const char *flag, char **output)
+{
+    GSubprocessLauncher *launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDIN_PIPE |
+                                                              G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                                                              G_SUBPROCESS_FLAGS_STDERR_PIPE);
+    GSubprocess *process;
+    GError *error = NULL;
+    char *stderr_text = NULL;
+    int success;
+    g_subprocess_launcher_set_cwd(launcher, "/");
+    g_subprocess_launcher_setenv(launcher, "HOME", "/nonexistent-nieves-test-home", TRUE);
+    g_subprocess_launcher_unsetenv(launcher, "NIEVES_PROFILE");
+    g_subprocess_launcher_unsetenv(launcher, "NIEVES_IMAGE_SOCKET");
+    g_subprocess_launcher_unsetenv(launcher, "NIEVES_MON_LANGUAGE_FILE");
+    if (direct_option != NULL)
+        process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), direct_option, flag, NULL);
+    else process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), NULL);
+    g_object_unref(launcher);
+    success = process != NULL && g_subprocess_communicate_utf8(process, input, NULL, output, &stderr_text, &error) &&
+              g_subprocess_get_if_exited(process) && g_subprocess_get_exit_status(process) == 0;
+    if (!success) fprintf(stderr, "Help failed: %s %s\n", input != NULL ? input : direct_option,
+                          error != NULL ? error->message : stderr_text != NULL ? stderr_text : "");
+    g_clear_error(&error);
+    g_free(stderr_text);
+    if (process != NULL) g_object_unref(process);
+    return success;
+}
+
+static int check_command_help(void)
+{
+    static const struct { const char *command; const char *detail; } cases[] = {
+        {"icat", "--height"}, {"preview", "pdftoppm"}, {"alias", "-ed"}, {"mon", "--top"},
+        {"killport", "SIGTERM"}, {"fnote", "--append"}, {"req", "--history"}, {"ts", "MILLISECONDS"},
+        {"todo", "-d"}, {"wallpaper", "--clear"}, {"cd", "HOME"}, {"exit", "status"},
+        {"help", "killport"}, {"profile", "-c"}, {"reload", "--reload"}, {"nt", "--reload"}, {"z", "-o"}
+    };
+    int success = 1;
+    for (size_t index = 0; index < G_N_ELEMENTS(cases); index++) {
+        char *short_input = g_strdup_printf("%s -h\n", cases[index].command);
+        char *long_input = g_strdup_printf("%s --help\n", cases[index].command);
+        char *short_output = NULL, *long_output = NULL;
+        if (!help_run(short_input, NULL, NULL, &short_output) || !help_run(long_input, NULL, NULL, &long_output) ||
+            g_strcmp0(short_output, long_output) != 0 || !g_str_has_prefix(short_output, "Usage:") ||
+            strstr(short_output, cases[index].detail) == NULL) {
+            fprintf(stderr, "Invalid help for %s\n", cases[index].command);
+            success = 0;
+        }
+        g_free(short_input); g_free(long_input); g_free(short_output); g_free(long_output);
+    }
+    {
+        const char *direct[] = {"--req", "--fnote"};
+        for (size_t index = 0; index < G_N_ELEMENTS(direct); index++) {
+            char *short_output = NULL, *long_output = NULL;
+            if (!help_run(NULL, direct[index], "-h", &short_output) ||
+                !help_run(NULL, direct[index], "--help", &long_output) ||
+                g_strcmp0(short_output, long_output) != 0 || !g_str_has_prefix(short_output, "Usage:")) success = 0;
+            g_free(short_output); g_free(long_output);
+        }
+    }
+    {
+        char *output = NULL;
+        if (!help_run("exit -h\nnt   --help\nmon --help -n\n", NULL, NULL, &output) ||
+            strstr(output, "Usage: nt") == NULL || strstr(output, "Ctrl+T") == NULL) success = 0;
+        g_free(output);
+    }
+    return success;
 }
 
 static int run_alias_editor_test(const char *directory, const char *editor, const char *shell,
@@ -97,7 +165,7 @@ static int check_alias_editor(void)
     if (directory == NULL) { g_key_file_unref(aliases); return 0; }
     editor = g_build_filename(directory, "editor", NULL);
     cwd = g_get_current_dir();
-    shell = g_build_filename(cwd, "build", "nieves-shell", NULL);
+    shell = g_strdup(g_getenv("NIEVES_TEST_SHELL"));
     g_free(cwd);
     config = g_build_filename(directory, "nieves-terminal", NULL);
     path = g_build_filename(config, "aliases.conf", NULL);
@@ -148,7 +216,8 @@ static int check_wallpaper_profile(void)
     theme_load(&original, "/nonexistent-nieves-test-theme");
     success = original.wallpaper_path[0] == '\0' && strcmp(original.wallpaper_mode, "fill") == 0 &&
               original.wallpaper_dim == 30 && strcmp(original.wallpaper_animate, "focus") == 0 &&
-              original.wallpaper_pause_on_battery == 1 && original.pane_min_cols == 20 && original.pane_min_rows == 5;
+              original.wallpaper_pause_on_battery == 1 && original.pane_min_cols == 20 && original.pane_min_rows == 5 &&
+              original.scrollback_lines == 10000;
     g_strlcpy(original.wallpaper_path, "/tmp/image.png", sizeof(original.wallpaper_path));
     g_strlcpy(original.wallpaper_mode, "tile", sizeof(original.wallpaper_mode));
     g_strlcpy(original.wallpaper_animate, "never", sizeof(original.wallpaper_animate));
@@ -156,6 +225,7 @@ static int check_wallpaper_profile(void)
     original.wallpaper_pause_on_battery = 0;
     original.pane_min_cols = 37;
     original.pane_min_rows = 9;
+    original.scrollback_lines = 0;
     g_strlcpy(original.tab_indicator_color, "#123456", sizeof(original.tab_indicator_color));
     original.tab_indicators = 0;
     original.tab_indicator_animate = 0;
@@ -167,7 +237,7 @@ static int check_wallpaper_profile(void)
     success = success && strcmp(loaded.wallpaper_path, original.wallpaper_path) == 0 &&
               strcmp(loaded.wallpaper_mode, "tile") == 0 && loaded.wallpaper_dim == 42 &&
               strcmp(loaded.wallpaper_animate, "never") == 0 && loaded.wallpaper_pause_on_battery == 0 &&
-              loaded.pane_min_cols == 37 && loaded.pane_min_rows == 9 &&
+              loaded.pane_min_cols == 37 && loaded.pane_min_rows == 9 && loaded.scrollback_lines == 0 &&
               strcmp(loaded.tab_indicator_color, "#123456") == 0 && !loaded.tab_indicators &&
               !loaded.tab_indicator_animate && loaded.notify_min_duration == 23.5 && !loaded.notify_unfocused;
     if (previous_config != NULL) g_setenv("XDG_CONFIG_HOME", previous_config, TRUE); else g_unsetenv("XDG_CONFIG_HOME");
@@ -186,13 +256,18 @@ int main(void)
 {
     Theme theme;
 
+    if (g_getenv("NIEVES_TEST_SHELL") == NULL) {
+        char *shell = g_canonicalize_filename("build/nieves-shell", NULL);
+        g_setenv("NIEVES_TEST_SHELL", shell, TRUE);
+        g_free(shell);
+    }
     theme_load(&theme, "/nonexistent-nieves-test-theme");
     return !(check_prompt(&theme, 0, 0.2, NULL) &&
              check_prompt(&theme, 0, 2.4, "[✓ 2.4s]") &&
              check_prompt(&theme, 1, 0.3, "[✗ 1]") &&
              check_prompt(&theme, 1, 754.2, "[✗ 1 · 12m 34s]") &&
              check_prompt(&theme, 0, 3720, "[✓ 1h 02m]") &&
-             check_alias_editor() && check_wallpaper_profile() &&
+             check_alias_editor() && check_wallpaper_profile() && check_command_help() &&
              check_shell_status("", 0) &&
              check_shell_status("false\n", 1) &&
              check_shell_status("true\nfalse\n\nexit\n", 1) &&

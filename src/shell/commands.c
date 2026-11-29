@@ -107,6 +107,15 @@ static int change_directory(int argc, char **argv)
 
 static int notify_image_visibility(const char *socket_path, pid_t process, int visible);
 
+static volatile sig_atomic_t forwarded_child = 0;
+static volatile sig_atomic_t forwarded_interrupt = 0;
+
+static void forward_interrupt(int signal_number)
+{
+    forwarded_interrupt = 1;
+    if (forwarded_child > 0) kill((pid_t)forwarded_child, signal_number);
+}
+
 static int run_external_command(const char *command, const Theme *theme, pid_t *hidden_child, int *term_signal)
 {
     static const char bash_wrapper[] =
@@ -137,8 +146,9 @@ static int run_external_command(const char *command, const Theme *theme, pid_t *
     *hidden_child = 0;
     ls_color_overrides(theme, ls_overrides, sizeof(ls_overrides));
     memset(&ignore_interrupt, 0, sizeof(ignore_interrupt));
-    ignore_interrupt.sa_handler = SIG_IGN;
+    ignore_interrupt.sa_handler = getenv("NIEVES_FNOTE_FORWARD_INT") != NULL ? forward_interrupt : SIG_IGN;
     sigemptyset(&ignore_interrupt.sa_mask);
+    forwarded_interrupt = 0;
     sigaction(SIGINT, &ignore_interrupt, &previous_interrupt);
     child = fork();
 
@@ -164,6 +174,9 @@ static int run_external_command(const char *command, const Theme *theme, pid_t *
         _exit(127);
     }
 
+    forwarded_child = child;
+    if (forwarded_interrupt) kill(child, SIGINT);
+
     if (isatty(STDOUT_FILENO) && notify_image_visibility(getenv("NIEVES_IMAGE_SOCKET"), child, 0))
         *hidden_child = child;
     while (waitpid(child, &status, 0) < 0) {
@@ -174,6 +187,7 @@ static int run_external_command(const char *command, const Theme *theme, pid_t *
         }
     }
     sigaction(SIGINT, &previous_interrupt, NULL);
+    forwarded_child = 0;
     if (WIFEXITED(status)) {
         return WEXITSTATUS(status);
     }
@@ -182,6 +196,21 @@ static int run_external_command(const char *command, const Theme *theme, pid_t *
         return 128 + *term_signal;
     }
     return 1;
+}
+
+int shell_execute_external(const char *line, const Theme *theme)
+{
+    char *expanded = NULL;
+    pid_t hidden_child = 0;
+    int term_signal = 0, status;
+    if (!shell_alias_expand(line, &expanded)) {
+        g_free(expanded);
+        return 1;
+    }
+    status = run_external_command(expanded, theme, &hidden_child, &term_signal);
+    if (hidden_child != 0) notify_image_visibility(getenv("NIEVES_IMAGE_SOCKET"), hidden_child, 1);
+    g_free(expanded);
+    return status;
 }
 
 static void notify_profile_changed(const char *name, int refresh_only)
@@ -384,13 +413,17 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_
             break;
         }
     }
-    if (strcmp(token, "nt") == 0 && g_strcmp0(g_strstrip(save_pointer), "--reload") != 0)
-        internal = 0;
-    if (internal && strcmp(token, "req") == 0 && has_shell_operator(command)) {
+    if (strcmp(token, "nt") == 0) {
+        const char *remainder = g_strstrip(save_pointer);
+        if (strcmp(remainder, "--reload") != 0 && strcmp(remainder, "-h") != 0 && strcmp(remainder, "--help") != 0)
+            internal = 0;
+    }
+    if (has_shell_operator(command) &&
+        ((internal && strcmp(token, "req") == 0) || strstr(command, "fnote") != NULL)) {
         char *executable = g_file_read_link("/proc/self/exe", NULL);
         if (executable != NULL) {
             char *quoted = g_shell_quote(executable);
-            char *wrapped = g_strdup_printf("req() { %s --req \"$@\"; }; %s", quoted, command);
+            char *wrapped = g_strdup_printf("req() { %s --req \"$@\"; }; fnote() { %s --fnote \"$@\"; }; %s", quoted, quoted, command);
             pid_t hidden_child = 0;
             *exit_status = run_external_command(wrapped, theme, &hidden_child, term_signal);
             if (hidden_child != 0) notify_image_visibility(getenv("NIEVES_IMAGE_SOCKET"), hidden_child, 1);
@@ -440,6 +473,16 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_
             *exit_status = 2;
             fprintf(stderr, "Nieves: argumentos no válidos: %s\n", error->message);
             g_error_free(error);
+            free(command);
+            g_free(line);
+            return 1;
+        }
+    }
+    {
+        int help = registry_command_help(argument_count, arguments);
+        if (help >= 0) {
+            *exit_status = help;
+            g_strfreev(arguments);
             free(command);
             g_free(line);
             return 1;

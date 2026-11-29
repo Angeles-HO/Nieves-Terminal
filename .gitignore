@@ -31,6 +31,9 @@
 !modules/req/core/history.h
 !modules/req/core/history.c
 !include/
+!lang/
+!lang/en/
+!lang/en/*.ini
 !include/fnote.h
 !include/shell/
 !include/shell/visits.h
