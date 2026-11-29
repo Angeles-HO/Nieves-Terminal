@@ -59,6 +59,8 @@ Para instalar el ejecutable `nt`, su archivo de escritorio y el icono en `/usr/l
 
 Con una sola pestaña, usa `Ctrl+Shift+T` o el menú contextual para abrir otra. `Ctrl+Shift+N` abre una ventana y `Ctrl+W` cierra la pestaña activa. La [guía de funcionalidades](Docs/features.md) describe los demás atajos, perfiles, alias y configuración.
 
+Cada instancia usa un único socket privado en `$XDG_RUNTIME_DIR/nieves/app-<pid>.sock` para sus ventanas. La shell recibe `NIEVES_APP_SOCKET` y un `NIEVES_TAB_ID` estable por terminal; el servidor comprueba las credenciales del cliente y rechaza los ID de pestañas cerradas. `NIEVES_IMAGE_SOCKET` es un alias de la misma ruta, no un socket adicional. Si el directorio runtime no es privado o el socket no puede crearse, la aplicación no abre ventanas.
+
 `scrollback_lines` controla las líneas de historial de cada terminal: por defecto son 10000, `0` lo desactiva y se admiten valores hasta 10000000. Se puede guardar en el perfil del tema.
 
 Para editar peticiones HTTP, ejecuta `req -e [archivo.rest]` dentro de Nieves o selecciona «Nueva pestaña REST» en el menú contextual. Envía la petición actual con `Ctrl+Enter` o el margen; `Ctrl+Shift+Enter` ejecuta todas en orden y solicita confirmación para métodos distintos de GET y HEAD. `Esc` cancela el envío. El panel mantiene hasta 20 respuestas y permite copiar el cuerpo o una plantilla curl con valores de cabecera y cuerpo sustituidos por variables. Fuera de Nieves, `req -e` usa `$EDITOR`.

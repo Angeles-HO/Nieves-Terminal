@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "cmd.h"
+#include "instance_ipc.h"
 #include "sixel.h"
 
 #include <gdk-pixbuf/gdk-pixbuf.h>
@@ -121,11 +122,6 @@ static unsigned long long image_sequence;
 
 static int send_image_to_gui(const char *socket_path, const char *image_path, int width, int height)
 {
-    struct sockaddr_un address = {0};
-    struct sockaddr_un local_address = {0};
-    struct pollfd input;
-    char *directory;
-    size_t socket_path_length = strlen(socket_path);
     char clear_request[80];
     g_autofree char *sized_request = NULL;
     unsigned long long sequence = ++image_sequence;
@@ -144,61 +140,22 @@ static int send_image_to_gui(const char *socket_path, const char *image_path, in
     int rows = 0;
     ssize_t sent;
 
-    if (socket_path_length >= sizeof(address.sun_path)) {
-        errno = ENAMETOOLONG;
-        return 0;
-    }
-    socket_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
-    if (socket_fd < 0) {
-        return 0;
-    }
-    address.sun_family = AF_UNIX;
-    memcpy(address.sun_path, socket_path, socket_path_length + 1);
-    if (image_path == NULL) {
-        sent = sendto(socket_fd, request, image_path_length, MSG_DONTWAIT,
-                      (struct sockaddr *)&address, sizeof(address));
-        close(socket_fd);
-        return sent >= 0 && (size_t)sent == image_path_length;
-    }
-    directory = g_dir_make_tmp("nieves-icat-XXXXXX", NULL);
-    if (directory == NULL ||
-        snprintf(local_address.sun_path, sizeof(local_address.sun_path), "%s/socket",
-                 directory) >= (int)sizeof(local_address.sun_path)) {
-        g_free(directory);
-        close(socket_fd);
-        errno = ENAMETOOLONG;
-        return 0;
-    }
-    local_address.sun_family = AF_UNIX;
-    if (bind(socket_fd, (struct sockaddr *)&local_address, sizeof(local_address)) != 0) {
-        rmdir(directory);
-        g_free(directory);
-        close(socket_fd);
-        return 0;
-    }
-    sent = sendto(socket_fd, request, image_path_length, 0,
-                  (struct sockaddr *)&address, sizeof(address));
-    if (sent >= 0 && (size_t)sent == image_path_length) {
-        printf("\033]2;NIEVES_ICAT_%ld_%llu\007", (long)getpid(), sequence);
+    (void)socket_path;
+    if (!nieves_instance_available()) { errno = ENOTCONN; return 0; }
+    socket_fd = nieves_instance_connect();
+    if (socket_fd < 0) return 0;
+    sent = nieves_instance_send(socket_fd, request, image_path_length, MSG_DONTWAIT, -1);
+    if (sent != (ssize_t)image_path_length) { close(socket_fd); return 0; }
+    if (image_path == NULL) { close(socket_fd); return 1; }
+    printf("\033]2;NIEVES_ICAT_%ld_%llu\007", (long)getpid(), sequence);
+    fflush(stdout);
+    if (nieves_instance_receive(socket_fd, &rows, sizeof(rows), 5000) == (ssize_t)sizeof(rows) && rows > 0) {
+        for (int row = 0; row < rows; row++) printf("\n");
         fflush(stdout);
-        input.fd = socket_fd;
-        input.events = POLLIN;
-        if (poll(&input, 1, 5000) > 0 &&
-            recv(socket_fd, &rows, sizeof(rows), 0) == (ssize_t)sizeof(rows) && rows > 0) {
-            int row;
-
-            for (row = 0; row < rows; row++) {
-                printf("\n");
-            }
-            fflush(stdout);
-        } else {
-            rows = 0;
-            errno = EIO;
-        }
+    } else {
+        rows = 0;
+        errno = EIO;
     }
-    unlink(local_address.sun_path);
-    rmdir(directory);
-    g_free(directory);
     close(socket_fd);
     return rows > 0;
 }
@@ -281,7 +238,7 @@ int icat_run(int argc, char **argv, const Theme *theme)
         requested_height = (int)fmax(1.0, floor(height * limit));
     }
     image_socket_path = g_getenv("NIEVES_IMAGE_SOCKET");
-    if (image_socket_path != NULL && image_socket_path[0] != '\0') {
+    if (nieves_instance_available()) {
         char *absolute_path = g_canonicalize_filename(image_path, NULL);
         int sent = absolute_path != NULL &&
                send_image_to_gui(image_socket_path, absolute_path, requested_width, requested_height);

@@ -802,13 +802,18 @@ static void test_process_actions(void)
         g_assert_true(handle_mon_key(&view, 1, &quit, &next_update));
         g_assert_nonnull(strstr(view.action_message, "reused"));
         {
-            char *previous_socket = g_strdup(g_getenv("NIEVES_IMAGE_SOCKET"));
-            g_setenv("NIEVES_IMAGE_SOCKET", "/tmp/nieves-test-unused.sock", TRUE);
+            char *previous_socket = g_strdup(g_getenv("NIEVES_APP_SOCKET"));
+            char *previous_tab = g_strdup(g_getenv("NIEVES_TAB_ID"));
+            g_setenv("NIEVES_APP_SOCKET", "/tmp/nieves-test-unused.sock", TRUE);
+            g_setenv("NIEVES_TAB_ID", "01234567-89ab-4cde-8fab-0123456789ab", TRUE);
             g_assert_true(handle_mon_key(&view, 7, &quit, &next_update));
             g_assert_nonnull(strstr(view.action_message, "reused"));
-            if (previous_socket != NULL) g_setenv("NIEVES_IMAGE_SOCKET", previous_socket, TRUE);
-            else g_unsetenv("NIEVES_IMAGE_SOCKET");
+            if (previous_socket != NULL) g_setenv("NIEVES_APP_SOCKET", previous_socket, TRUE);
+            else g_unsetenv("NIEVES_APP_SOCKET");
+            if (previous_tab != NULL) g_setenv("NIEVES_TAB_ID", previous_tab, TRUE);
+            else g_unsetenv("NIEVES_TAB_ID");
             g_free(previous_socket);
+            g_free(previous_tab);
         }
         view.selected_started--;
     }
@@ -915,10 +920,12 @@ static void test_process_open_executable(void)
 static void test_process_open_tab(void)
 {
     char *previous_root = test_proc_root;
-    char *previous_socket = g_strdup(g_getenv("NIEVES_IMAGE_SOCKET"));
+    char *previous_socket = g_strdup(g_getenv("NIEVES_APP_SOCKET"));
+    char *previous_tab = g_strdup(g_getenv("NIEVES_TAB_ID"));
+    const char *tab = "01234567-89ab-4cde-8fab-0123456789ab";
     char *directory = g_build_filename(root, "directorio con espacios", NULL);
     char *socket_path = g_build_filename(root, "open-tab.sock", NULL);
-    char *expected = g_strconcat("OPEN_TAB:", directory, NULL);
+    char *expected = g_strconcat(tab, "\nOPEN_TAB:", directory, NULL);
     char *cwd = g_get_current_dir();
     struct sockaddr_un address = {0};
     MonView view = {0};
@@ -933,35 +940,40 @@ static void test_process_open_tab(void)
     test_proc_root = "/proc";
     select_action_child(&view, target);
     g_unsetenv("NIEVES_IMAGE_SOCKET");
+    g_unsetenv("NIEVES_APP_SOCKET");
+    g_unsetenv("NIEVES_TAB_ID");
     g_assert_true(handle_mon_key(&view, 7, &quit, &next_update));
     g_assert_nonnull(strstr(view.action_message, "only available"));
-    server = socket(AF_UNIX, SOCK_DGRAM, 0);
+    server = socket(AF_UNIX, SOCK_SEQPACKET, 0);
     g_assert_cmpint(server, >=, 0);
     address.sun_family = AF_UNIX;
     g_assert_cmpuint(strlen(socket_path), <, sizeof(address.sun_path));
     g_strlcpy(address.sun_path, socket_path, sizeof(address.sun_path));
     g_assert_cmpint(bind(server, (struct sockaddr *)&address, sizeof(address)), ==, 0);
+    g_assert_cmpint(listen(server, 4), ==, 0);
     receiver = fork();
     g_assert_cmpint(receiver, >=, 0);
     if (receiver == 0) {
         if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() == 1) _exit(125);
         for (int attempt = 0; attempt < 2; attempt++) {
             char packet[4096];
-            struct sockaddr_un sender = {0};
-            socklen_t sender_length = sizeof(sender);
             struct pollfd input = {server, POLLIN, 0};
             int acknowledged = attempt == 0;
+            int connection;
             ssize_t count;
             if (poll(&input, 1, 5000) <= 0) _exit(1);
-            count = recvfrom(server, packet, sizeof(packet), 0, (struct sockaddr *)&sender, &sender_length);
+            connection = accept(server, NULL, NULL);
+            if (connection < 0) _exit(1);
+            count = recv(connection, packet, sizeof(packet), 0);
             if (count != (ssize_t)strlen(expected) || memcmp(packet, expected, (size_t)count) != 0) _exit(2);
-            if (sendto(server, &acknowledged, sizeof(acknowledged), 0,
-                       (struct sockaddr *)&sender, sender_length) != (ssize_t)sizeof(acknowledged)) _exit(3);
+            if (send(connection, &acknowledged, sizeof(acknowledged), 0) != (ssize_t)sizeof(acknowledged)) _exit(3);
+            close(connection);
         }
         _exit(0);
     }
     close(server);
-    g_setenv("NIEVES_IMAGE_SOCKET", socket_path, TRUE);
+    g_setenv("NIEVES_APP_SOCKET", socket_path, TRUE);
+    g_setenv("NIEVES_TAB_ID", tab, TRUE);
     g_assert_true(handle_mon_key(&view, 7, &quit, &next_update));
     g_assert_nonnull(strstr(view.action_message, "sent"));
     g_assert_true(handle_mon_key(&view, 7, &quit, &next_update));
@@ -974,11 +986,14 @@ static void test_process_open_tab(void)
     g_assert_cmpint(waitpid(target, &status, 0), ==, target);
     clear_process_selection(&view);
     g_free(view.action_message);
-    if (previous_socket != NULL) g_setenv("NIEVES_IMAGE_SOCKET", previous_socket, TRUE);
-    else g_unsetenv("NIEVES_IMAGE_SOCKET");
+    if (previous_socket != NULL) g_setenv("NIEVES_APP_SOCKET", previous_socket, TRUE);
+    else g_unsetenv("NIEVES_APP_SOCKET");
+    if (previous_tab != NULL) g_setenv("NIEVES_TAB_ID", previous_tab, TRUE);
+    else g_unsetenv("NIEVES_TAB_ID");
     g_unlink(socket_path);
     g_rmdir(directory);
     g_free(previous_socket);
+    g_free(previous_tab);
     g_free(directory);
     g_free(socket_path);
     g_free(expected);
@@ -988,7 +1003,7 @@ static void test_process_open_tab(void)
 
 static pid_t start_clipboard_receiver(const char *path, const char *first, const char *second)
 {
-    int server = socket(AF_UNIX, SOCK_DGRAM, 0);
+    int server = socket(AF_UNIX, SOCK_SEQPACKET, 0);
     struct sockaddr_un address = {0};
     pid_t child;
     g_assert_cmpint(server, >=, 0);
@@ -996,6 +1011,7 @@ static pid_t start_clipboard_receiver(const char *path, const char *first, const
     g_assert_cmpuint(strlen(path), <, sizeof(address.sun_path));
     g_strlcpy(address.sun_path, path, sizeof(address.sun_path));
     g_assert_cmpint(bind(server, (struct sockaddr *)&address, sizeof(address)), ==, 0);
+    g_assert_cmpint(listen(server, 4), ==, 0);
     child = fork();
     g_assert_cmpint(child, >=, 0);
     if (child == 0) {
@@ -1004,21 +1020,19 @@ static pid_t start_clipboard_receiver(const char *path, const char *first, const
         for (guint index = 0; index < G_N_ELEMENTS(expected); index++) {
             char packet[64], text[8192];
             union { struct cmsghdr alignment; char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
-            struct sockaddr_un sender = {0};
             struct iovec payload = {packet, sizeof(packet)};
             struct msghdr message = {0};
             struct cmsghdr *header;
             struct pollfd input = {server, POLLIN, 0};
-            int descriptor = -1, acknowledged = 1;
+            int descriptor = -1, acknowledged = 1, connection;
             ssize_t count;
-            message.msg_name = &sender;
-            message.msg_namelen = sizeof(sender);
             message.msg_iov = &payload;
             message.msg_iovlen = 1;
             message.msg_control = control.bytes;
             message.msg_controllen = sizeof(control.bytes);
-            if (poll(&input, 1, 5000) <= 0 || recvmsg(server, &message, 0) != (ssize_t)sizeof("CLIPBOARD") ||
-                strcmp(packet, "CLIPBOARD") != 0) _exit(1);
+            if (poll(&input, 1, 5000) <= 0 || (connection = accept(server, NULL, NULL)) < 0 ||
+                recvmsg(connection, &message, 0) != (ssize_t)(37 + sizeof("CLIPBOARD")) ||
+                memcmp(packet, "01234567-89ab-4cde-8fab-0123456789ab\nCLIPBOARD", 37 + sizeof("CLIPBOARD")) != 0) _exit(1);
             header = CMSG_FIRSTHDR(&message);
             if (header == NULL || header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
                 header->cmsg_len != CMSG_LEN(sizeof(descriptor))) _exit(2);
@@ -1029,8 +1043,8 @@ static pid_t start_clipboard_receiver(const char *path, const char *first, const
             if (count < 0) _exit(4);
             text[count] = '\0';
             if (strcmp(text, expected[index]) != 0) _exit(5);
-            if (sendto(server, &acknowledged, sizeof(acknowledged), 0,
-                       (struct sockaddr *)&sender, message.msg_namelen) != (ssize_t)sizeof(acknowledged)) _exit(6);
+            if (send(connection, &acknowledged, sizeof(acknowledged), 0) != (ssize_t)sizeof(acknowledged)) _exit(6);
+            close(connection);
         }
         close(server);
         _exit(0);
@@ -1047,7 +1061,8 @@ static void test_process_clipboard(void)
     char *program = g_build_filename(directory, "wl-copy", NULL);
     char *output = g_build_filename(root, "clipboard-output", NULL);
     char *socket_path = g_build_filename(root, "clipboard.sock", NULL);
-    char *previous_socket = g_strdup(g_getenv("NIEVES_IMAGE_SOCKET"));
+    char *previous_socket = g_strdup(g_getenv("NIEVES_APP_SOCKET"));
+    char *previous_tab = g_strdup(g_getenv("NIEVES_TAB_ID"));
     char *previous_native = g_strdup(g_getenv("NIEVES_NATIVE_CLIPBOARD"));
     char *copied = NULL;
     MonView view = {0};
@@ -1061,7 +1076,8 @@ static void test_process_clipboard(void)
     g_setenv("NIEVES_TEST_CLIPBOARD", output, TRUE);
     {
         pid_t receiver = start_clipboard_receiver(socket_path, view.selected_pid, view.selected_snapshot->command_quoted);
-        g_setenv("NIEVES_IMAGE_SOCKET", socket_path, TRUE);
+        g_setenv("NIEVES_APP_SOCKET", socket_path, TRUE);
+        g_setenv("NIEVES_TAB_ID", "01234567-89ab-4cde-8fab-0123456789ab", TRUE);
         g_setenv("NIEVES_NATIVE_CLIPBOARD", "1", TRUE);
         g_assert_true(copy_process_text(&view, FALSE));
         g_assert_true(copy_process_text(&view, TRUE));
@@ -1093,12 +1109,14 @@ static void test_process_clipboard(void)
     if (previous_path != NULL) g_setenv("PATH", previous_path, TRUE);
     else g_unsetenv("PATH");
     g_unsetenv("NIEVES_TEST_CLIPBOARD");
-    if (previous_socket != NULL) g_setenv("NIEVES_IMAGE_SOCKET", previous_socket, TRUE);
-    else g_unsetenv("NIEVES_IMAGE_SOCKET");
+    if (previous_socket != NULL) g_setenv("NIEVES_APP_SOCKET", previous_socket, TRUE);
+    else g_unsetenv("NIEVES_APP_SOCKET");
+    if (previous_tab != NULL) g_setenv("NIEVES_TAB_ID", previous_tab, TRUE);
+    else g_unsetenv("NIEVES_TAB_ID");
     if (previous_native != NULL) g_setenv("NIEVES_NATIVE_CLIPBOARD", previous_native, TRUE);
     else g_unsetenv("NIEVES_NATIVE_CLIPBOARD");
     test_proc_root = previous_root;
-    g_free(previous_socket); g_free(previous_native); g_free(socket_path);
+    g_free(previous_socket); g_free(previous_tab); g_free(previous_native); g_free(socket_path);
     g_free(previous_path); g_free(directory); g_free(program); g_free(output);
 }
 

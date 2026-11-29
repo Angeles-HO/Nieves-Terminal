@@ -26,6 +26,9 @@ TEST_TARGETS := test-image-overlay test-image-instance-isolation test-performanc
 
 $(TEST_TARGETS): export PYTHONDONTWRITEBYTECODE := 1
 $(TEST_TARGETS): export NIEVES_TEST_SHELL := $(abspath $(SHELL_TARGET))
+$(TEST_TARGETS): export NIEVES_APP_SOCKET :=
+$(TEST_TARGETS): export NIEVES_TAB_ID :=
+$(TEST_TARGETS): export NIEVES_IMAGE_SOCKET :=
 
 all: gui shell
 
@@ -67,6 +70,7 @@ $(BUILD_DIR)/%.o: %.c
 	$(CC) $(CFLAGS) $(SHELL_CFLAGS) -c $< -o $@
 
 $(SHELL_OBJECTS): Makefile include/cmd.h include/theme.h include/shell/aliases.h include/shell/commands.h include/shell/history.h include/shell/visits.h include/shell/input.h include/shell/prompt.h
+$(BUILD_DIR)/src/main.o $(BUILD_DIR)/src/shell/commands.o $(BUILD_DIR)/modules/fnote/fnote.o $(BUILD_DIR)/modules/req/req.o $(BUILD_DIR)/modules/mon/mon.o $(BUILD_DIR)/modules/icat/icat.o $(BUILD_DIR)/modules/wallpaper/wallpaper.o: include/instance_ipc.h
 $(BUILD_DIR)/modules/mon/mon.o $(BUILD_DIR)/modules/todo/todo.o $(BUILD_DIR)/modules/req/req.o: include/structured_json.h
 $(BUILD_DIR)/modules/icat/icat.o $(BUILD_DIR)/modules/icat/sixel.o: modules/icat/sixel.h
 $(BUILD_DIR)/modules/mon/mon.o: modules/mon/lang/en.h

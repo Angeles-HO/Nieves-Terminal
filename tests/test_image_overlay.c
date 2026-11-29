@@ -43,6 +43,34 @@ static guint count_descriptors(void)
     return count;
 }
 
+static ssize_t test_instance_request(ImageSession *current, const void *request, size_t length,
+                                     int passed_fd, void *response, size_t capacity)
+{
+    int pair[2];
+    char *prefix = g_strconcat(current->tab_id, "\n", NULL);
+    struct iovec parts[] = {{prefix, strlen(prefix)}, {(void *)request, length}};
+    union { struct cmsghdr alignment; char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
+    struct msghdr message = {0};
+    ssize_t received = -1;
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) != 0) { g_free(prefix); return -1; }
+    message.msg_iov = parts; message.msg_iovlen = G_N_ELEMENTS(parts);
+    if (passed_fd >= 0) {
+        struct cmsghdr *header;
+        message.msg_control = control.bytes; message.msg_controllen = sizeof(control.bytes);
+        header = CMSG_FIRSTHDR(&message);
+        header->cmsg_level = SOL_SOCKET; header->cmsg_type = SCM_RIGHTS; header->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(header), &passed_fd, sizeof(passed_fd));
+    }
+    if (sendmsg(pair[0], &message, 0) == (ssize_t)(strlen(prefix) + length) &&
+        !receive_instance_request(pair[1], G_IO_IN, NULL)) {
+        if (response != NULL) received = recv(pair[0], response, capacity, MSG_DONTWAIT);
+        else received = 0;
+    }
+    close(pair[0]); close(pair[1]);
+    g_free(prefix);
+    return received;
+}
+
 #if defined(GDK_WINDOWING_X11)
 static void drag_dispatch(void)
 {
@@ -180,9 +208,8 @@ static gboolean test_real_drag_designs(GtkWindow *window, ImageSession *first, I
 static int send_wallpaper_test(ImageSession *current, int sender, const char *request)
 {
     int acknowledged = -1;
-    if (send(sender, request, strlen(request), 0) != (ssize_t)strlen(request) ||
-        !receive_image(current->socket_fd, G_IO_IN, current) ||
-        recv(sender, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT) != (ssize_t)sizeof(acknowledged)) return -1;
+    (void)sender;
+    if (test_instance_request(current, request, strlen(request), -1, &acknowledged, sizeof(acknowledged)) != sizeof(acknowledged)) return -1;
     return acknowledged;
 }
 
@@ -285,8 +312,15 @@ static gboolean shell_command_test(ImageSession *current, const char *prefix, co
     char *input = g_strdup_printf("%s %s\n", prefix, command);
     guint timeout;
     gboolean passed;
-    if (current != NULL) g_subprocess_launcher_setenv(launcher, "NIEVES_IMAGE_SOCKET", current->socket_path, TRUE);
-    else g_subprocess_launcher_unsetenv(launcher, "NIEVES_IMAGE_SOCKET");
+    if (current != NULL) {
+        g_subprocess_launcher_setenv(launcher, "NIEVES_IMAGE_SOCKET", instance_socket_path, TRUE);
+        g_subprocess_launcher_setenv(launcher, "NIEVES_APP_SOCKET", instance_socket_path, TRUE);
+        g_subprocess_launcher_setenv(launcher, "NIEVES_TAB_ID", current->tab_id, TRUE);
+    } else {
+        g_subprocess_launcher_unsetenv(launcher, "NIEVES_IMAGE_SOCKET");
+        g_subprocess_launcher_unsetenv(launcher, "NIEVES_APP_SOCKET");
+        g_subprocess_launcher_unsetenv(launcher, "NIEVES_TAB_ID");
+    }
     g_subprocess_launcher_setenv(launcher, "HOME", "/nonexistent-nieves-test-home", TRUE);
     g_subprocess_launcher_unsetenv(launcher, "NIEVES_PROFILE");
     process = g_subprocess_launcher_spawn(launcher, NULL, "./build/nieves-shell", NULL);
@@ -551,9 +585,8 @@ static gboolean wallpaper_animation_test(const Theme *base)
 
 static int test_wallpaper(void)
 {
-    ImageSession current = {.socket_fd = -1};
+    ImageSession current = {0};
     PreferencesState state = {0};
-    struct sockaddr_un destination = {0}, local = {0};
     GdkPixbuf *pixbuf = NULL;
     char *path = NULL, *request = NULL, *quoted = NULL, *config = g_dir_make_tmp("nieves-wallpaper-config-XXXXXX", NULL);
     char *previous_config = g_strdup(g_getenv("XDG_CONFIG_HOME"));
@@ -580,12 +613,6 @@ static int test_wallpaper(void)
     pixbuf = gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, 4, 4);
     gdk_pixbuf_fill(pixbuf, 0xff0000ff);
     if (!gdk_pixbuf_save(pixbuf, path, "png", NULL, NULL) || !setup_image_socket(&current)) goto done;
-    sender = socket(AF_UNIX, SOCK_DGRAM, 0);
-    local.sun_family = AF_UNIX;
-    destination.sun_family = AF_UNIX;
-    g_strlcpy(destination.sun_path, current.socket_path, sizeof(destination.sun_path));
-    if (sender < 0 || bind(sender, (struct sockaddr *)&local, offsetof(struct sockaddr_un, sun_path)) != 0 ||
-        connect(sender, (struct sockaddr *)&destination, sizeof(destination)) != 0) goto done;
     request = g_strconcat("WALLPAPER ", path, NULL);
     quoted = g_shell_quote(path);
     if (!wallpaper_shell_command(&current, quoted, NULL, TRUE) ||
@@ -725,35 +752,16 @@ static int test_native_clipboard(void)
     const char expected[] = "'program' 'argument with spaces'\nsegunda línea";
     GtkWidget *terminal = vte_terminal_new();
     FILE *source = tmpfile();
-    struct sockaddr_un destination = {0};
-    struct iovec payload = {(void *)"CLIPBOARD", sizeof("CLIPBOARD")};
-    union { struct cmsghdr alignment; char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
-    struct msghdr message = {0};
-    struct cmsghdr *header;
-    int sender = -1, descriptor, result = 1;
+    int descriptor, acknowledged = 0, result = 1;
     ClipboardTest test = {0};
     guint timeout;
     g_object_ref_sink(terminal);
     if (source == NULL || fwrite(expected, 1, sizeof(expected) - 1, source) != sizeof(expected) - 1 ||
         fflush(source) != 0 || !setup_image_socket(session)) goto done;
     image_terminal = VTE_TERMINAL(terminal);
-    sender = socket(AF_UNIX, SOCK_DGRAM, 0);
-    if (sender < 0) goto done;
-    destination.sun_family = AF_UNIX;
-    g_strlcpy(destination.sun_path, image_socket_path, sizeof(destination.sun_path));
-    message.msg_name = &destination;
-    message.msg_namelen = sizeof(destination);
-    message.msg_iov = &payload;
-    message.msg_iovlen = 1;
-    message.msg_control = control.bytes;
-    message.msg_controllen = sizeof(control.bytes);
-    header = CMSG_FIRSTHDR(&message);
-    header->cmsg_level = SOL_SOCKET;
-    header->cmsg_type = SCM_RIGHTS;
-    header->cmsg_len = CMSG_LEN(sizeof(descriptor));
     descriptor = fileno(source);
-    memcpy(CMSG_DATA(header), &descriptor, sizeof(descriptor));
-    if (sendmsg(sender, &message, 0) < 0 || !receive_image(image_socket_fd, G_IO_IN, NULL)) goto done;
+    if (test_instance_request(session, "CLIPBOARD", sizeof("CLIPBOARD"), descriptor,
+                              &acknowledged, sizeof(acknowledged)) != sizeof(acknowledged) || acknowledged != 1) goto done;
     test.loop = g_main_loop_new(NULL, FALSE);
     gdk_clipboard_read_text_async(gdk_display_get_clipboard(gtk_widget_get_display(terminal)),
                                   NULL, clipboard_read_finished, &test);
@@ -765,14 +773,32 @@ static int test_native_clipboard(void)
     g_free(test.text);
     if (result == 0) {
         guint before = count_descriptors();
-        payload.iov_len = 0;
-        if (before == 0 || sendmsg(sender, &message, 0) < 0 ||
-            !receive_image(image_socket_fd, G_IO_IN, NULL) || count_descriptors() != before) result = 1;
+        char response[64];
+        if (before == 0 || test_instance_request(session, "", 0, descriptor, response, sizeof(response)) !=
+                           (ssize_t)strlen("err invalid_request") || count_descriptors() != before) result = 1;
+    }
+    if (result == 0) {
+        int pair[2];
+        guint before = count_descriptors();
+        union { struct cmsghdr alignment; char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
+        struct msghdr message = {0};
+        struct cmsghdr *header;
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) != 0) goto done;
+        message.msg_control = control.bytes;
+        message.msg_controllen = sizeof(control.bytes);
+        header = CMSG_FIRSTHDR(&message);
+        header->cmsg_level = SOL_SOCKET;
+        header->cmsg_type = SCM_RIGHTS;
+        header->cmsg_len = CMSG_LEN(sizeof(descriptor));
+        memcpy(CMSG_DATA(header), &descriptor, sizeof(descriptor));
+        if (sendmsg(pair[0], &message, 0) != 0 || receive_instance_request(pair[1], G_IO_IN, NULL)) result = 1;
+        close(pair[0]);
+        close(pair[1]);
+        if (count_descriptors() != before) result = 1;
     }
 done:
     if (result != 0) g_printerr("La copia nativa al portapapeles falló\n");
     image_terminal = NULL;
-    if (sender >= 0) close(sender);
     if (source != NULL) fclose(source);
     release_image_channel(session);
     g_object_unref(terminal);
@@ -781,11 +807,9 @@ done:
 
 static int test_session_image_isolation(void)
 {
-    ImageSession first = {.socket_fd = -1}, second = {.socket_fd = -1};
+    ImageSession first = {0}, second = {0};
     ImageSession *sessions[] = {&first, &second};
-    int sender = socket(AF_UNIX, SOCK_DGRAM, 0), result = 1;
-    struct sockaddr_un destination = {0};
-    if (sender < 0) return 1;
+    int acknowledged = 0, result = 1;
     for (guint index = 0; index < G_N_ELEMENTS(sessions); index++) {
         ImageSession *current = sessions[index];
         TerminalImage *image = g_new0(TerminalImage, 1);
@@ -796,11 +820,9 @@ static int test_session_image_isolation(void)
         current->images = g_list_append(NULL, image);
         if (!setup_image_socket(current)) goto done;
     }
-    if (strcmp(first.socket_path, second.socket_path) == 0) goto done;
-    destination.sun_family = AF_UNIX;
-    g_strlcpy(destination.sun_path, first.socket_path, sizeof(destination.sun_path));
-    if (sendto(sender, "CLEAR", 6, 0, (struct sockaddr *)&destination, sizeof(destination)) != 6 ||
-        !receive_image(first.socket_fd, G_IO_IN, &first)) goto done;
+    if (g_strcmp0(first.tab_id, second.tab_id) == 0 ||
+        test_instance_request(&first, "CLEAR", 6, -1, &acknowledged, sizeof(acknowledged)) != sizeof(acknowledged) ||
+        acknowledged != 1) goto done;
     if (first.images != NULL || second.images == NULL) goto done;
     result = 0;
 done:
@@ -812,16 +834,15 @@ done:
         }
         release_image_channel(current);
     }
-    close(sender);
     if (result != 0) g_printerr("Las imágenes de las sesiones no están aisladas\n");
     return result;
 }
 
-static gboolean session_has_own_socket(ImageSession *session)
+static gboolean session_has_instance_socket(ImageSession *session)
 {
     char *path = g_strdup_printf("/proc/%ld/environ", (long)session->child_pid);
     char *contents = NULL;
-    char *expected = g_strdup_printf("NIEVES_IMAGE_SOCKET=%s", session->socket_path);
+    char *expected = g_strdup_printf("NIEVES_APP_SOCKET=%s", instance_socket_path);
     char *expected_id = g_strdup_printf("NIEVES_TAB_ID=%s", session->tab_id != NULL ? session->tab_id : "");
     gsize length = 0;
     gboolean found = FALSE, found_id = FALSE;
@@ -844,37 +865,18 @@ static gboolean session_has_own_socket(ImageSession *session)
 
 static int send_test_tab_request(ImageSession *session, const char *request, size_t length)
 {
-    struct sockaddr_un destination = {0}, local = {0};
-    int sender = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0), acknowledged = -1;
-    if (sender < 0) return -1;
-    local.sun_family = AF_UNIX;
-    destination.sun_family = AF_UNIX;
-    g_strlcpy(destination.sun_path, session->socket_path, sizeof(destination.sun_path));
-    if (bind(sender, (struct sockaddr *)&local, offsetof(struct sockaddr_un, sun_path)) == 0 &&
-        sendto(sender, request, length, 0, (struct sockaddr *)&destination, sizeof(destination)) == (ssize_t)length &&
-        receive_image(session->socket_fd, G_IO_IN, session))
-        recv(sender, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT);
-    close(sender);
+    int acknowledged = -1;
+    test_instance_request(session, request, length, -1, &acknowledged, sizeof(acknowledged));
     return acknowledged;
 }
 
 static gboolean test_layout_socket(ImageSession *session)
 {
-    struct sockaddr_un destination = {0}, local = {0};
-    int sender = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     char response[4096];
     ssize_t length;
     JsonParser *parser = json_parser_new();
     gboolean result = FALSE;
-    if (sender < 0) goto done;
-    local.sun_family = AF_UNIX;
-    destination.sun_family = AF_UNIX;
-    g_strlcpy(destination.sun_path, session->socket_path, sizeof(destination.sun_path));
-    if (bind(sender, (struct sockaddr *)&local, offsetof(struct sockaddr_un, sun_path)) != 0 ||
-        sendto(sender, "LAYOUT_STATUS", strlen("LAYOUT_STATUS"), 0,
-               (struct sockaddr *)&destination, sizeof(destination)) < 0 ||
-        !receive_image(session->socket_fd, G_IO_IN, session)) goto done;
-    length = recv(sender, response, sizeof(response) - 1, MSG_DONTWAIT);
+    length = test_instance_request(session, "LAYOUT_STATUS", strlen("LAYOUT_STATUS"), -1, response, sizeof(response) - 1);
     if (length <= 0) goto done;
     response[length] = '\0';
     if (json_parser_load_from_data(parser, response, length, NULL)) {
@@ -884,7 +886,6 @@ static gboolean test_layout_socket(ImageSession *session)
                  json_array_get_length(json_object_get_array_member(root, "children")) == 2;
     }
 done:
-    if (sender >= 0) close(sender);
     g_object_unref(parser);
     if (!result) g_printerr("Falló la consulta de diseño por socket\n");
     return result;
@@ -1079,7 +1080,7 @@ static int test_tab_sessions(void)
     char *gif_path = NULL;
     int gif_fd;
     char *directory = g_dir_make_tmp("nieves tab-XXXXXX", NULL);
-    char *first_socket, *second_socket, *actual;
+    char *first_id, *second_id, *actual;
     GtkWidget *dialog;
     GPid first_pid, second_pid, command_pid;
     gint64 deadline;
@@ -1132,13 +1133,12 @@ static int test_tab_sessions(void)
         while (g_main_context_iteration(NULL, FALSE)) {}
         g_usleep(1000);
     }
-    first_socket = g_strdup(first->socket_path);
-    second_socket = g_strdup(second->socket_path);
+    first_id = g_strdup(first->tab_id);
+    second_id = g_strdup(second->tab_id);
     actual = session_directory(second);
     if (first->child_pid <= 0 || second->child_pid <= 0 || first->child_pid == second->child_pid ||
-        g_strcmp0(first->tab_id, second->tab_id) == 0 ||
-        strcmp(first_socket, second_socket) == 0 || strcmp(actual, directory) != 0 ||
-        !session_has_own_socket(first) || !session_has_own_socket(second)) goto cleanup;
+        g_strcmp0(first_id, second_id) == 0 || strcmp(actual, directory) != 0 ||
+        !session_has_instance_socket(first) || !session_has_instance_socket(second)) goto cleanup;
     stage = 1;
     deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
     while (session_has_active_process(second) && g_get_monotonic_time() < deadline) {
@@ -1448,8 +1448,8 @@ static int test_tab_sessions(void)
         }
         stage = 2;
         other_directory = session_directory(other_session);
-        if (other_session->child_pid <= 0 || strcmp(other_directory, directory) != 0 || !session_has_own_socket(other_session) ||
-            strcmp(other_session->socket_path, second_socket) == 0) {
+        if (other_session->child_pid <= 0 || strcmp(other_directory, directory) != 0 || !session_has_instance_socket(other_session) ||
+            g_strcmp0(other_session->tab_id, second_id) == 0) {
             g_free(other_directory);
             gtk_window_destroy(other);
             g_object_unref(other);
@@ -1568,24 +1568,23 @@ static int test_tab_sessions(void)
     dialog = g_object_get_data(G_OBJECT(window), "nieves-confirm-close");
     if (dialog != NULL) goto cleanup;
     deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
-    while ((gtk_application_get_windows(application) != NULL ||
-            g_file_test(first_socket, G_FILE_TEST_EXISTS) || g_file_test(second_socket, G_FILE_TEST_EXISTS) ||
-            kill(first_pid, 0) == 0) &&
+        while ((gtk_application_get_windows(application) != NULL || find_terminal_session(first_id) != NULL ||
+            find_terminal_session(second_id) != NULL || kill(first_pid, 0) == 0) &&
            g_get_monotonic_time() < deadline) {
         while (g_main_context_iteration(NULL, FALSE)) {}
         g_usleep(1000);
     }
-    if (gtk_application_get_windows(application) != NULL ||
-        g_file_test(first_socket, G_FILE_TEST_EXISTS) || g_file_test(second_socket, G_FILE_TEST_EXISTS) || kill(first_pid, 0) == 0) {
-        g_printerr("Ventanas: %u, sockets restantes: %d %d\n", g_list_length(gtk_application_get_windows(application)),
-                   g_file_test(first_socket, G_FILE_TEST_EXISTS), g_file_test(second_socket, G_FILE_TEST_EXISTS));
+    if (gtk_application_get_windows(application) != NULL || find_terminal_session(first_id) != NULL ||
+        find_terminal_session(second_id) != NULL || !g_file_test(instance_socket_path, G_FILE_TEST_EXISTS) || kill(first_pid, 0) == 0) {
+        g_printerr("Ventanas: %u, sesiones restantes: %d %d\n", g_list_length(gtk_application_get_windows(application)),
+                   find_terminal_session(first_id) != NULL, find_terminal_session(second_id) != NULL);
         goto cleanup;
     }
     result = 0;
 cleanup:
     g_free(actual);
-    g_free(first_socket);
-    g_free(second_socket);
+    g_free(first_id);
+    g_free(second_id);
 cleanup_window:
     if (gtk_application_get_windows(application) != NULL) gtk_window_destroy(window);
     g_object_unref(window);
@@ -1694,8 +1693,7 @@ static int test_clear_and_image_ordering(void)
     GdkPixbuf *pixbuf = gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, 8, 8);
     GtkWidget *window = gtk_window_new();
     GtkWidget *terminal = vte_terminal_new();
-    struct sockaddr_un destination = {0};
-    int sender = -1;
+    int connected[2] = {-1, -1};
     int result = 1;
 
     g_object_ref_sink(window);
@@ -1710,25 +1708,28 @@ static int test_clear_and_image_ordering(void)
     last_clear_sequence = 0;
     marker_received = FALSE;
     g_signal_connect(terminal, "window-title-changed", G_CALLBACK(on_terminal_title_changed), NULL);
-    sender = socket(AF_UNIX, SOCK_DGRAM, 0);
-    if (sender < 0) goto done;
-    destination.sun_family = AF_UNIX;
-    g_strlcpy(destination.sun_path, image_socket_path, sizeof(destination.sun_path));
     feed_title(image_terminal, "\033]2;NIEVES_ICAT_123_2\007");
     if (!marker_received ||
-        sendto(sender, "CLEAR_123_1", sizeof("CLEAR_123_1"), 0,
-               (struct sockaddr *)&destination, sizeof(destination)) < 0 ||
-        !receive_image(image_socket_fd, G_IO_IN, NULL) || !marker_received) goto done;
-    if (sendto(sender, path, strlen(path) + 1, 0,
-               (struct sockaddr *)&destination, sizeof(destination)) < 0 ||
-        !receive_image(image_socket_fd, G_IO_IN, NULL) || terminal_images == NULL) goto done;
-    if (sendto(sender, "CLEAR_123_3", sizeof("CLEAR_123_3"), 0,
-               (struct sockaddr *)&destination, sizeof(destination)) < 0 ||
-        !receive_image(image_socket_fd, G_IO_IN, NULL) || terminal_images != NULL) goto done;
+        test_instance_request(session, "CLEAR_123_1", sizeof("CLEAR_123_1"), -1, NULL, 0) != 0 || !marker_received) goto done;
+    if (test_instance_request(session, path, strlen(path) + 1, -1, NULL, 0) != 0 || terminal_images == NULL) goto done;
+    if (test_instance_request(session, "CLEAR_123_3", sizeof("CLEAR_123_3"), -1, NULL, 0) != 0 || terminal_images != NULL) goto done;
     feed_title(image_terminal, "\033]2;NIEVES_ICAT_123_1\007");
     if (marker_received) goto done;
     feed_title(image_terminal, "\033]2;NIEVES_ICAT_123_4\007");
     if (!marker_received) goto done;
+    marker_received = FALSE;
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, connected) != 0) goto done;
+    {
+        int descriptors[16], rows = 0;
+        struct sockaddr_un peer = {0};
+        dispatch_image_request(connected[0], session, path, strlen(path) + 1, descriptors, 0,
+                               getuid(), getpid(), peer, 0, TRUE);
+        close(connected[0]);
+        connected[0] = -1;
+        if (recv(connected[1], &rows, sizeof(rows), MSG_DONTWAIT) >= 0 || errno != EAGAIN) goto done;
+        feed_title(image_terminal, "\033]2;NIEVES_ICAT_123_5\007");
+        if (recv(connected[1], &rows, sizeof(rows), MSG_DONTWAIT) != sizeof(rows) || rows <= 0) goto done;
+    }
     result = 0;
 done:
     if (result != 0) g_printerr("La limpieza no respetó el orden de las imágenes\n");
@@ -1738,7 +1739,8 @@ done:
     }
     image_layer = NULL;
     image_terminal = NULL;
-    if (sender >= 0) close(sender);
+    if (connected[0] >= 0) close(connected[0]);
+    if (connected[1] >= 0) close(connected[1]);
     release_image_channel(session);
     gtk_window_destroy(GTK_WINDOW(window));
     g_object_unref(window);
@@ -2390,7 +2392,9 @@ static int test_real_image_commands(void)
     gtk_window_present(GTK_WINDOW(window));
     environment = g_environ_setenv(environment, "HOME", directory, TRUE);
     environment = g_environ_setenv(environment, "TERM", "xterm-256color", TRUE);
-    environment = g_environ_setenv(environment, "NIEVES_IMAGE_SOCKET", image_socket_path, TRUE);
+    environment = g_environ_setenv(environment, "NIEVES_IMAGE_SOCKET", instance_socket_path, TRUE);
+    environment = g_environ_setenv(environment, "NIEVES_APP_SOCKET", instance_socket_path, TRUE);
+    environment = g_environ_setenv(environment, "NIEVES_TAB_ID", session->tab_id, TRUE);
     environment = g_environ_unsetenv(environment, "NIEVES_PROFILE");
     environment = g_environ_unsetenv(environment, "XDG_CONFIG_HOME");
     test.terminal = VTE_TERMINAL(terminal);
@@ -3152,6 +3156,8 @@ int main(void)
         g_printerr("SKIP: no hay sesión gráfica disponible\n");
         return 77;
     }
+    if (!setup_instance_socket(g_getenv("XDG_RUNTIME_DIR"))) return 1;
+    atexit(close_instance_socket);
     if (g_getenv("NIEVES_TEST_PERF") != NULL) {
         GtkApplication *application = gtk_application_new("dev.nieves.terminal.performance", G_APPLICATION_NON_UNIQUE);
         GError *error = NULL;
@@ -3225,15 +3231,10 @@ int main(void)
     gtk_fixed_put(image_layer, image->picture, 0, 0);
     terminal_images = g_list_append(terminal_images, image);
     {
-        int sender = socket(AF_UNIX, SOCK_DGRAM, 0);
-        struct sockaddr_un destination = {0};
-
-        if (sender < 0 || !setup_image_socket(session)) return 1;
-        destination.sun_family = AF_UNIX;
-        g_strlcpy(destination.sun_path, image_socket_path, sizeof(destination.sun_path));
-        if (sendto(sender, "CLEAR", 6, 0, (struct sockaddr *)&destination, sizeof(destination)) != 6 ||
-            !receive_image(image_socket_fd, G_IO_IN, NULL)) return 1;
-        close(sender);
+        int acknowledged = 0;
+        if (!setup_image_socket(session) ||
+            test_instance_request(session, "CLEAR", 6, -1, &acknowledged, sizeof(acknowledged)) != sizeof(acknowledged) ||
+            acknowledged != 1) return 1;
         release_image_channel(session);
     }
     feed_title(VTE_TERMINAL(terminal_widget), "\033]2;NIEVES_ICAT_test_1\007");

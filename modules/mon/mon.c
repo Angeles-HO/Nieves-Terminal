@@ -4,6 +4,7 @@
 #include "lang/en.h"
 #include "metrics.h"
 #include "structured_json.h"
+#include "instance_ipc.h"
 
 #include <glib.h>
 #include <gio/gio.h>
@@ -3220,12 +3221,9 @@ static gboolean open_executable_directory(MonView *view)
 
 static gboolean open_process_tab(MonView *view)
 {
-    const char *socket_path = g_getenv("NIEVES_IMAGE_SOCKET");
-    struct sockaddr_un destination = {0}, local = {0};
-    struct pollfd input;
     char *directory, *request;
     int socket_fd = -1, acknowledged = 0;
-    if (socket_path == NULL || socket_path[0] == '\0' || strlen(socket_path) >= sizeof(destination.sun_path)) {
+    if (!nieves_instance_available()) {
         set_action_message(view, MON_TEXT_TAB_ONLY_NIEVES);
         return FALSE;
     }
@@ -3233,19 +3231,9 @@ static gboolean open_process_tab(MonView *view)
     if (directory == NULL) return FALSE;
     request = g_strconcat("OPEN_TAB:", directory, NULL);
     if (strlen(request) >= 4096) goto done;
-    socket_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (socket_fd < 0) goto done;
-    local.sun_family = AF_UNIX;
-    if (bind(socket_fd, (struct sockaddr *)&local, offsetof(struct sockaddr_un, sun_path)) != 0) goto done;
-    destination.sun_family = AF_UNIX;
-    g_strlcpy(destination.sun_path, socket_path, sizeof(destination.sun_path));
-    if (connect(socket_fd, (struct sockaddr *)&destination, sizeof(destination)) != 0 ||
-        send(socket_fd, request, strlen(request), MSG_DONTWAIT) != (ssize_t)strlen(request)) goto done;
-    input.fd = socket_fd;
-    input.events = POLLIN;
-    input.revents = 0;
-    if (poll(&input, 1, 1500) <= 0 ||
-        recv(socket_fd, &acknowledged, sizeof(acknowledged), 0) != (ssize_t)sizeof(acknowledged)) acknowledged = 0;
+    socket_fd = nieves_instance_connect();
+    if (socket_fd < 0 || nieves_instance_send(socket_fd, request, strlen(request), MSG_DONTWAIT, -1) != (ssize_t)strlen(request) ||
+        nieves_instance_receive(socket_fd, &acknowledged, sizeof(acknowledged), 1500) != (ssize_t)sizeof(acknowledged)) acknowledged = 0;
 done:
     if (socket_fd >= 0) close(socket_fd);
     g_free(request);
@@ -3425,17 +3413,9 @@ static void clipboard_finished(GObject *source, GAsyncResult *result, gpointer d
 static gboolean copy_to_native_clipboard(const char *text)
 {
 #if defined(SYS_memfd_create)
-    const char *path = g_getenv("NIEVES_IMAGE_SOCKET");
-    struct sockaddr_un destination = {0}, local = {0};
-    struct iovec payload = {(void *)"CLIPBOARD", sizeof("CLIPBOARD")};
-    union { struct cmsghdr alignment; char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
-    struct msghdr message = {0};
-    struct cmsghdr *header;
-    struct pollfd input;
     size_t length = strlen(text), offset = 0;
     int descriptor = -1, socket_fd = -1, acknowledged = 0;
-    if (g_strcmp0(g_getenv("NIEVES_NATIVE_CLIPBOARD"), "1") != 0 || path == NULL ||
-        path[0] == '\0' || strlen(path) >= sizeof(destination.sun_path) ||
+    if (g_strcmp0(g_getenv("NIEVES_NATIVE_CLIPBOARD"), "1") != 0 || !nieves_instance_available() ||
         length > 16 * 1024 * 1024 || !g_utf8_validate(text, -1, NULL)) return FALSE;
     descriptor = (int)syscall(SYS_memfd_create, "nieves-clipboard", 1U);
     if (descriptor < 0) goto done;
@@ -3445,27 +3425,9 @@ static gboolean copy_to_native_clipboard(const char *text)
         if (written <= 0) goto done;
         offset += (size_t)written;
     }
-    socket_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (socket_fd < 0) goto done;
-    local.sun_family = AF_UNIX;
-    if (bind(socket_fd, (struct sockaddr *)&local, offsetof(struct sockaddr_un, sun_path)) != 0) goto done;
-    destination.sun_family = AF_UNIX;
-    g_strlcpy(destination.sun_path, path, sizeof(destination.sun_path));
-    if (connect(socket_fd, (struct sockaddr *)&destination, sizeof(destination)) != 0) goto done;
-    message.msg_iov = &payload;
-    message.msg_iovlen = 1;
-    message.msg_control = control.bytes;
-    message.msg_controllen = sizeof(control.bytes);
-    header = CMSG_FIRSTHDR(&message);
-    header->cmsg_level = SOL_SOCKET;
-    header->cmsg_type = SCM_RIGHTS;
-    header->cmsg_len = CMSG_LEN(sizeof(descriptor));
-    memcpy(CMSG_DATA(header), &descriptor, sizeof(descriptor));
-    if (sendmsg(socket_fd, &message, MSG_DONTWAIT) != (ssize_t)sizeof("CLIPBOARD")) goto done;
-    input.fd = socket_fd;
-    input.events = POLLIN;
-    if (poll(&input, 1, 1500) <= 0 ||
-        recv(socket_fd, &acknowledged, sizeof(acknowledged), 0) != (ssize_t)sizeof(acknowledged)) acknowledged = 0;
+    socket_fd = nieves_instance_connect();
+    if (socket_fd < 0 || nieves_instance_send(socket_fd, "CLIPBOARD", sizeof("CLIPBOARD"), MSG_DONTWAIT, descriptor) != (ssize_t)sizeof("CLIPBOARD") ||
+        nieves_instance_receive(socket_fd, &acknowledged, sizeof(acknowledged), 1500) != (ssize_t)sizeof(acknowledged)) acknowledged = 0;
 done:
     if (socket_fd >= 0) close(socket_fd);
     if (descriptor >= 0) close(descriptor);

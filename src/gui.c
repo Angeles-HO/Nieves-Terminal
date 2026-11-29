@@ -240,6 +240,8 @@ typedef struct {
     int pending_height;
     struct sockaddr_un pending_sender;
     socklen_t pending_sender_length;
+    int pending_reply_fd_plus_one;
+    guint pending_reply_timeout;
     gboolean marker_received;
     glong marker_row;
     glong marker_column;
@@ -247,10 +249,7 @@ typedef struct {
     unsigned long long marker_sequence;
     long last_clear_pid;
     unsigned long long last_clear_sequence;
-    char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
     char *tab_id;
-    int socket_fd;
-    guint socket_source;
     GtkWindow *window;
     GtkWidget *page;
     GtkWidget *popover;
@@ -400,7 +399,7 @@ static void rest_gutter_init(RestGutter *gutter)
     gtk_widget_set_size_request(GTK_WIDGET(gutter), 26, -1);
 }
 
-static ImageSession default_session = {.socket_fd = -1};
+static ImageSession default_session = {0};
 static ImageSession *session G_GNUC_UNUSED = &default_session;
 
 #define image_layer (session->layer)
@@ -419,9 +418,6 @@ static ImageSession *session G_GNUC_UNUSED = &default_session;
 #define marker_sequence (session->marker_sequence)
 #define last_clear_pid (session->last_clear_pid)
 #define last_clear_sequence (session->last_clear_sequence)
-#define image_socket_path (session->socket_path)
-#define image_socket_fd (session->socket_fd)
-#define image_socket_source (session->socket_source)
 
 static gboolean terminal_search_set_text(VteTerminal *terminal, const char *text, GError **error)
 {
@@ -1309,6 +1305,33 @@ static void on_char_size_changed(VteTerminal *terminal, guint width, guint heigh
     position_images(user_data != NULL ? user_data : &default_session);
 }
 
+static ssize_t send_image_reply(int fd, const void *data, size_t length, int flags,
+                                const struct sockaddr_un *sender, socklen_t sender_length)
+{
+    (void)sender;
+    (void)sender_length;
+    return send(fd, data, length, flags | MSG_NOSIGNAL);
+}
+
+static void release_pending_reply(ImageSession *session)
+{
+    g_clear_handle_id(&session->pending_reply_timeout, g_source_remove);
+    if (session->pending_reply_fd_plus_one != 0) {
+        close(session->pending_reply_fd_plus_one - 1);
+        session->pending_reply_fd_plus_one = 0;
+    }
+}
+
+static gboolean expire_pending_reply(gpointer user_data)
+{
+    ImageSession *session = user_data;
+    session->pending_reply_timeout = 0;
+    release_pending_reply(session);
+    g_clear_pointer(&pending_image_path, g_free);
+    marker_received = FALSE;
+    return G_SOURCE_REMOVE;
+}
+
 static void display_pending_image(ImageSession *session)
 {
     GdkPixbuf *pixbuf;
@@ -1372,8 +1395,9 @@ static void display_pending_image(ImageSession *session)
     position_images(session);
 
 reply:
-    sendto(image_socket_fd, &rows, sizeof(rows), 0,
-           (struct sockaddr *)&pending_sender, pending_sender_length);
+    if (session->pending_reply_fd_plus_one != 0)
+        send_image_reply(session->pending_reply_fd_plus_one - 1, &rows, sizeof(rows), 0, &pending_sender, pending_sender_length);
+    release_pending_reply(session);
     g_clear_pointer(&pending_image_path, g_free);
     marker_received = FALSE;
 }
@@ -1389,6 +1413,7 @@ static void clear_terminal_images(ImageSession *session)
     g_list_free_full(terminal_images, g_free);
     terminal_images = NULL;
     history_origin = 0;
+    release_pending_reply(session);
     g_clear_pointer(&pending_image_path, g_free);
     marker_received = FALSE;
 }
@@ -2076,57 +2101,15 @@ static int wallpaper_change_option(ImageSession *session, PreferencesState *stat
     return state->profile == NULL ? 2 : 1;
 }
 
-static gboolean receive_image(gint fd, GIOCondition condition, gpointer user_data)
+static gboolean dispatch_image_request(gint fd, ImageSession *session, char *path, ssize_t length,
+                                       int descriptors[16], guint descriptor_count,
+                                       uid_t sender_uid, pid_t sender_pid,
+                                       struct sockaddr_un sender, socklen_t sender_length, gboolean connected)
 {
-    ImageSession *session = user_data != NULL ? user_data : &default_session;
-    char path[16384];
-    union { struct cmsghdr alignment; char bytes[CMSG_SPACE(sizeof(int) * 16) + CMSG_SPACE(sizeof(struct ucred))]; } control = {0};
-    ssize_t length;
-    struct sockaddr_un sender = {0};
-    struct iovec payload = {path, sizeof(path) - 1};
-    struct msghdr message = {0};
-    int descriptors[16];
-    guint descriptor_count = 0;
-    uid_t sender_uid = (uid_t)-1;
-    pid_t sender_pid = -1;
-    socklen_t sender_length;
     long clear_pid;
     unsigned long long clear_sequence;
     char extra;
 
-    if ((condition & (G_IO_ERR | G_IO_HUP | G_IO_NVAL)) != 0) {
-        return G_SOURCE_REMOVE;
-    }
-    message.msg_name = &sender;
-    message.msg_namelen = sizeof(sender);
-    message.msg_iov = &payload;
-    message.msg_iovlen = 1;
-    message.msg_control = control.bytes;
-    message.msg_controllen = sizeof(control.bytes);
-    length = recvmsg(fd, &message, MSG_CMSG_CLOEXEC);
-    if (length < 0) {
-        return G_SOURCE_CONTINUE;
-    }
-    sender_length = message.msg_namelen;
-    for (struct cmsghdr *header = CMSG_FIRSTHDR(&message); header != NULL; header = CMSG_NXTHDR(&message, header)) {
-        if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_CREDENTIALS &&
-            header->cmsg_len == CMSG_LEN(sizeof(struct ucred))) {
-            struct ucred credentials;
-            memcpy(&credentials, CMSG_DATA(header), sizeof(credentials));
-            sender_uid = credentials.uid;
-            sender_pid = credentials.pid;
-        }
-        if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS && header->cmsg_len >= CMSG_LEN(0)) {
-            size_t count = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-            for (size_t index = 0; index < count && descriptor_count < G_N_ELEMENTS(descriptors); index++)
-                memcpy(&descriptors[descriptor_count++], CMSG_DATA(header) + index * sizeof(int), sizeof(int));
-        }
-    }
-    if (length == 0 || message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
-        for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
-        return G_SOURCE_CONTINUE;
-    }
-    path[length] = '\0';
     if (g_str_has_prefix(path, "COMMAND_START ") || g_str_has_prefix(path, "COMMAND_START_DIR ") ||
         g_str_has_prefix(path, "COMMAND_END ")) {
         if (descriptor_count == 0 && strlen(path) == (size_t)length && sender_uid == getuid() &&
@@ -2182,7 +2165,7 @@ static gboolean receive_image(gint fd, GIOCondition condition, gpointer user_dat
         if (descriptor_count == 0 && strlen(path) == (size_t)length && sender_uid == getuid() &&
             !session->closing && session->window != NULL) {
             char *status = layout_status(session->window);
-            sendto(fd, status, strlen(status), MSG_DONTWAIT, (struct sockaddr *)&sender, sender_length);
+            send_image_reply(fd, status, strlen(status), MSG_DONTWAIT, &sender, sender_length);
             g_free(status);
         }
         for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
@@ -2202,7 +2185,7 @@ static gboolean receive_image(gint fd, GIOCondition condition, gpointer user_dat
             }
         }
         for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
-        sendto(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT, (struct sockaddr *)&sender, sender_length);
+        send_image_reply(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT, &sender, sender_length);
         return G_SOURCE_CONTINUE;
     }
     if (strcmp(path, "WALLPAPER_STATUS") == 0) {
@@ -2212,7 +2195,7 @@ static gboolean receive_image(gint fd, GIOCondition condition, gpointer user_dat
             char *status = g_strdup_printf("wallpaper_path=%s\nwallpaper_mode=%s\nwallpaper_dim=%d\nwallpaper_opacity=%d\nwallpaper_animate=%s\nwallpaper_pause_on_battery=%s\n",
                 state->theme.wallpaper_path, state->theme.wallpaper_mode, state->theme.wallpaper_dim, state->theme.wallpaper_opacity,
                 state->theme.wallpaper_animate, state->theme.wallpaper_pause_on_battery ? "true" : "false");
-            sendto(fd, status, strlen(status), MSG_DONTWAIT, (struct sockaddr *)&sender, sender_length);
+            send_image_reply(fd, status, strlen(status), MSG_DONTWAIT, &sender, sender_length);
             g_free(status);
         }
         for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
@@ -2226,7 +2209,7 @@ static gboolean receive_image(gint fd, GIOCondition condition, gpointer user_dat
             acknowledged = wallpaper_change_option(session, state, path + strlen("WALLPAPER_OPTION "));
         }
         for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
-        sendto(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT, (struct sockaddr *)&sender, sender_length);
+        send_image_reply(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT, &sender, sender_length);
         return G_SOURCE_CONTINUE;
     }
     if (g_str_has_prefix(path, "WALLPAPER ")) {
@@ -2238,46 +2221,41 @@ static gboolean receive_image(gint fd, GIOCondition condition, gpointer user_dat
             acknowledged = wallpaper_change(session, image_path, state);
         }
         for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
-        sendto(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT, (struct sockaddr *)&sender, sender_length);
+        send_image_reply(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT, &sender, sender_length);
         return G_SOURCE_CONTINUE;
     }
     if (strcmp(path, "RELOAD") == 0) {
         int acknowledged = descriptor_count == 0 && strlen(path) == (size_t)length &&
                            request_terminal_reload(session, sender_uid, sender_pid);
         for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
-        sendto(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT,
-               (struct sockaddr *)&sender, sender_length);
+        send_image_reply(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT, &sender, sender_length);
         return G_SOURCE_CONTINUE;
     }
     if (g_str_has_prefix(path, "rest ")) {
         int acknowledged = descriptor_count == 0 && strlen(path) == (size_t)length &&
                            open_requested_rest(session, path + strlen("rest "), sender_uid);
         for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
-        sendto(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT,
-               (struct sockaddr *)&sender, sender_length);
+        send_image_reply(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT, &sender, sender_length);
         return G_SOURCE_CONTINUE;
     }
     if (g_str_has_prefix(path, "note ")) {
         int acknowledged = descriptor_count == 0 && strlen(path) == (size_t)length &&
                            open_requested_note(session, path + strlen("note "), sender_uid);
         for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
-        sendto(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT,
-               (struct sockaddr *)&sender, sender_length);
+        send_image_reply(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT, &sender, sender_length);
         return G_SOURCE_CONTINUE;
     }
     if (g_str_has_prefix(path, "OPEN_TAB:")) {
         int acknowledged = descriptor_count == 0 && strlen(path) == (size_t)length &&
                            open_requested_tab(session, path + strlen("OPEN_TAB:"), sender_uid);
         for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
-        sendto(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT,
-               (struct sockaddr *)&sender, sender_length);
+        send_image_reply(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT, &sender, sender_length);
         return G_SOURCE_CONTINUE;
     }
     if (strcmp(path, "CLIPBOARD") == 0) {
         int acknowledged = descriptor_count == 1 && receive_clipboard(session, descriptors[0]);
         for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
-        sendto(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT,
-               (struct sockaddr *)&sender, sender_length);
+        send_image_reply(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT, &sender, sender_length);
         return G_SOURCE_CONTINUE;
     }
     for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
@@ -2327,10 +2305,10 @@ static gboolean receive_image(gint fd, GIOCondition condition, gpointer user_dat
         int acknowledged = 1;
 
         clear_terminal_images(session);
-        sendto(fd, &acknowledged, sizeof(acknowledged), 0,
-             (struct sockaddr *)&sender, sender_length);
+        send_image_reply(fd, &acknowledged, sizeof(acknowledged), 0, &sender, sender_length);
         return G_SOURCE_CONTINUE;
     }
+    release_pending_reply(session);
     session->pending_width = 0;
     session->pending_height = 0;
     if (g_str_has_prefix(path, "IMAGE_SIZE_")) {
@@ -2353,6 +2331,16 @@ static gboolean receive_image(gint fd, GIOCondition condition, gpointer user_dat
         g_free(pending_image_path);
         pending_image_path = g_strdup(path);
     }
+    (void)connected;
+    {
+        int reply_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        if (reply_fd < 0) {
+            g_clear_pointer(&pending_image_path, g_free);
+            return G_SOURCE_CONTINUE;
+        }
+        session->pending_reply_fd_plus_one = reply_fd + 1;
+        session->pending_reply_timeout = g_timeout_add_seconds(6, expire_pending_reply, session);
+    }
     pending_sender = sender;
     pending_sender_length = sender_length;
     display_pending_image(session);
@@ -2368,53 +2356,191 @@ static ImageSession *find_terminal_session(const char *tab_id)
     return session != NULL && !session->closing ? session : NULL;
 }
 
-static gboolean setup_image_socket(ImageSession *session)
+static void register_terminal_session(ImageSession *session)
+{
+    if (session->tab_id != NULL) return;
+    if (terminal_sessions == NULL) terminal_sessions = g_hash_table_new(g_str_hash, g_str_equal);
+    do {
+        g_free(session->tab_id);
+        session->tab_id = g_uuid_string_random();
+    } while (g_hash_table_contains(terminal_sessions, session->tab_id));
+    g_hash_table_insert(terminal_sessions, session->tab_id, session);
+}
+
+static gboolean receive_instance_request(gint fd, GIOCondition condition, gpointer user_data)
+{
+    char buffer[16421];
+    union { struct cmsghdr alignment; char bytes[CMSG_SPACE(sizeof(int) * 16)]; } control = {0};
+    struct iovec payload = {buffer, sizeof(buffer) - 1};
+    struct msghdr message = {0};
+    struct ucred credentials;
+    socklen_t credentials_length = sizeof(credentials);
+    struct sockaddr_un sender = {0};
+    int descriptors[16];
+    guint descriptor_count = 0;
+    ssize_t length;
+    char *separator;
+    ImageSession *session;
+    (void)user_data;
+    if (!(condition & G_IO_IN)) return G_SOURCE_REMOVE;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials, &credentials_length) != 0 ||
+        credentials_length != sizeof(credentials) || credentials.uid != getuid() || credentials.pid <= 0)
+        return G_SOURCE_REMOVE;
+    message.msg_iov = &payload;
+    message.msg_iovlen = 1;
+    message.msg_control = control.bytes;
+    message.msg_controllen = sizeof(control.bytes);
+    length = recvmsg(fd, &message, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+    if (length < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return G_SOURCE_CONTINUE;
+    if (length < 0) return G_SOURCE_REMOVE;
+    for (struct cmsghdr *header = CMSG_FIRSTHDR(&message); header != NULL; header = CMSG_NXTHDR(&message, header)) {
+        if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS && header->cmsg_len >= CMSG_LEN(0)) {
+            size_t count = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+            for (size_t index = 0; index < count && descriptor_count < G_N_ELEMENTS(descriptors); index++)
+                memcpy(&descriptors[descriptor_count++], CMSG_DATA(header) + index * sizeof(int), sizeof(int));
+        }
+    }
+    if (length == 0) goto done;
+    buffer[length] = '\0';
+    separator = memchr(buffer, '\n', (size_t)length);
+    if ((message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || separator == NULL || separator == buffer ||
+        separator == buffer + length - 1 || length - (separator + 1 - buffer) > 16383 ||
+        memchr(buffer, '\0', (size_t)(separator - buffer)) != NULL) {
+        send(fd, "err invalid_request", sizeof("err invalid_request") - 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+        goto done;
+    }
+    *separator = '\0';
+    if (!g_uuid_string_is_valid(buffer)) {
+        send(fd, "err invalid_request", sizeof("err invalid_request") - 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+        goto done;
+    }
+    session = find_terminal_session(buffer);
+    if (session == NULL) {
+        send(fd, "err tab_not_found", sizeof("err tab_not_found") - 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+        goto done;
+    }
+    dispatch_image_request(fd, session, separator + 1, length - (separator + 1 - buffer),
+                           descriptors, descriptor_count, credentials.uid, credentials.pid, sender, 0, TRUE);
+    return G_SOURCE_REMOVE;
+done:
+    for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
+    return G_SOURCE_REMOVE;
+}
+
+typedef struct {
+    int fd;
+    guint source;
+    guint timeout;
+} InstanceClient;
+
+static int instance_socket_fd = -1;
+static guint instance_socket_source;
+static char instance_socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+static dev_t instance_socket_device;
+static ino_t instance_socket_inode;
+static GHashTable *instance_clients;
+
+static void free_instance_client(gpointer data)
+{
+    InstanceClient *client = data;
+    if (instance_clients != NULL) g_hash_table_remove(instance_clients, client);
+    g_clear_handle_id(&client->timeout, g_source_remove);
+    close(client->fd);
+    g_free(client);
+}
+
+static gboolean expire_instance_client(gpointer data)
+{
+    InstanceClient *client = data;
+    client->timeout = 0;
+    g_source_remove(client->source);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean accept_instance_client(gint fd, GIOCondition condition, gpointer data)
+{
+    int accepted;
+    (void)data;
+    if (!(condition & G_IO_IN)) return G_SOURCE_REMOVE;
+    while ((accepted = accept4(fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK)) >= 0) {
+        InstanceClient *client;
+        if (g_hash_table_size(instance_clients) >= 64) { close(accepted); continue; }
+        client = g_new0(InstanceClient, 1);
+        client->fd = accepted;
+        client->source = g_unix_fd_add_full(G_PRIORITY_DEFAULT, accepted, G_IO_IN | G_IO_ERR | G_IO_HUP | G_IO_NVAL,
+                                            receive_instance_request, client, free_instance_client);
+        if (client->source == 0) { close(accepted); g_free(client); continue; }
+        g_hash_table_add(instance_clients, client);
+        client->timeout = g_timeout_add_seconds(6, expire_instance_client, client);
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static void close_instance_socket(void)
+{
+    struct stat status;
+    g_clear_handle_id(&instance_socket_source, g_source_remove);
+    if (instance_clients != NULL) {
+        while (g_hash_table_size(instance_clients) != 0) {
+            GHashTableIter iterator;
+            gpointer key;
+            g_hash_table_iter_init(&iterator, instance_clients);
+            if (!g_hash_table_iter_next(&iterator, &key, NULL)) break;
+            g_source_remove(((InstanceClient *)key)->source);
+        }
+        g_clear_pointer(&instance_clients, g_hash_table_unref);
+    }
+    if (instance_socket_fd >= 0) { close(instance_socket_fd); instance_socket_fd = -1; }
+    if (instance_socket_path[0] != '\0' && lstat(instance_socket_path, &status) == 0 &&
+        status.st_dev == instance_socket_device && status.st_ino == instance_socket_inode)
+        unlink(instance_socket_path);
+    instance_socket_path[0] = '\0';
+}
+
+static gboolean setup_instance_socket(const char *runtime)
 {
     struct sockaddr_un address = {0};
-    int length, passcred = 1;
-    static guint serial;
-
-    image_socket_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (image_socket_fd < 0) {
-        return FALSE;
-    }
-    if (setsockopt(image_socket_fd, SOL_SOCKET, SO_PASSCRED, &passcred, sizeof(passcred)) != 0) {
-        close(image_socket_fd);
-        image_socket_fd = -1;
-        return FALSE;
-    }
-    length = snprintf(image_socket_path, sizeof(image_socket_path),
-                      "/tmp/nieves-icat-%lu-%ld-%u.sock",
-                      (unsigned long)getuid(), (long)getpid(), ++serial);
-    if (length < 0 || (size_t)length >= sizeof(image_socket_path)) {
-        close(image_socket_fd);
-        image_socket_fd = -1;
-        image_socket_path[0] = '\0';
-        return FALSE;
-    }
+    struct stat status;
+    char *directory, *path;
+    gboolean ok = FALSE;
+    if (instance_socket_fd >= 0 || runtime == NULL || !g_path_is_absolute(runtime) || lstat(runtime, &status) != 0 ||
+        !S_ISDIR(status.st_mode) || status.st_uid != getuid() || (status.st_mode & 077) != 0) return FALSE;
+    directory = g_build_filename(runtime, "nieves", NULL);
+    if (g_mkdir(directory, 0700) != 0 && errno != EEXIST) goto done;
+    if (lstat(directory, &status) != 0 || !S_ISDIR(status.st_mode) ||
+        status.st_uid != getuid() || (status.st_mode & 077) != 0) goto done;
+    path = g_strdup_printf("%s/app-%ld.sock", directory, (long)getpid());
+    if (strlen(path) >= sizeof(address.sun_path)) { g_free(path); goto done; }
     address.sun_family = AF_UNIX;
-    memcpy(address.sun_path, image_socket_path, (size_t)length + 1);
-    unlink(image_socket_path);
-    if (bind(image_socket_fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
-        close(image_socket_fd);
-        image_socket_fd = -1;
-        image_socket_path[0] = '\0';
-        return FALSE;
-    }
-    image_socket_source = g_unix_fd_add(image_socket_fd, G_IO_IN, receive_image, session);
-    if (image_socket_source != 0 && session->tab_id == NULL) {
-        if (terminal_sessions == NULL) terminal_sessions = g_hash_table_new(g_str_hash, g_str_equal);
-        do {
-            g_free(session->tab_id);
-            session->tab_id = g_uuid_string_random();
-        } while (g_hash_table_contains(terminal_sessions, session->tab_id));
-        g_hash_table_insert(terminal_sessions, session->tab_id, session);
-    }
-    return image_socket_source != 0;
+    g_strlcpy(address.sun_path, path, sizeof(address.sun_path));
+    instance_socket_fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (instance_socket_fd < 0) { g_free(path); goto done; }
+    if (bind(instance_socket_fd, (struct sockaddr *)&address, sizeof(address)) != 0) { g_free(path); goto done; }
+    if (lstat(path, &status) != 0) { g_free(path); goto done; }
+    g_strlcpy(instance_socket_path, path, sizeof(instance_socket_path));
+    instance_socket_device = status.st_dev;
+    instance_socket_inode = status.st_ino;
+    g_free(path);
+    if (chmod(instance_socket_path, 0600) != 0 || listen(instance_socket_fd, 64) != 0) goto done;
+    instance_clients = g_hash_table_new(g_direct_hash, g_direct_equal);
+    instance_socket_source = g_unix_fd_add(instance_socket_fd, G_IO_IN | G_IO_ERR | G_IO_HUP | G_IO_NVAL,
+                                           accept_instance_client, NULL);
+    ok = instance_socket_source != 0;
+done:
+    if (!ok) close_instance_socket();
+    g_free(directory);
+    return ok;
+}
+
+static gboolean setup_image_socket(ImageSession *session)
+{
+    register_terminal_session(session);
+    return TRUE;
 }
 
 static void release_image_channel(ImageSession *session)
 {
+    release_pending_reply(session);
     if (session->tab_id != NULL) {
         if (find_terminal_session(session->tab_id) == session ||
             (terminal_sessions != NULL && g_hash_table_lookup(terminal_sessions, session->tab_id) == session))
@@ -2424,18 +2550,6 @@ static void release_image_channel(ImageSession *session)
     if (image_visibility_source != 0) {
         g_source_remove(image_visibility_source);
         image_visibility_source = 0;
-    }
-    if (image_socket_source != 0) {
-        g_source_remove(image_socket_source);
-        image_socket_source = 0;
-    }
-    if (image_socket_fd >= 0) {
-        close(image_socket_fd);
-        image_socket_fd = -1;
-    }
-    if (image_socket_path[0] != '\0') {
-        unlink(image_socket_path);
-        image_socket_path[0] = '\0';
     }
 }
 
@@ -4846,7 +4960,6 @@ static void rest_open_panel(Note *note)
     gtk_box_append(GTK_BOX(page), note->headers_expander);
     g_signal_connect(note->headers_reveal, "toggled", G_CALLBACK(rest_reveal_headers), note);
     gtk_box_append(GTK_BOX(page), scroll);
-    response->socket_fd = -1;
     response->window = window;
     response->page = page;
     response->focus_widget = view;
@@ -5385,7 +5498,6 @@ static gboolean add_note_tab_internal(GtkWindow *window, const char *cwd, const 
     scroll = gtk_scrolled_window_new();
     overlay = gtk_overlay_new();
     keys = gtk_event_controller_key_new();
-    session->socket_fd = -1;
     session->window = window;
     session->page = content;
     session->focus_widget = view;
@@ -5612,7 +5724,6 @@ static GtkWidget *add_terminal_tab_in_group(GtkWindow *window, GtkNotebook *note
     char **environment = g_get_environ();
     gboolean supports_sixel = (vte_get_feature_flags() & VTE_FEATURE_FLAG_SIXEL) != 0;
     int number;
-    session->socket_fd = -1;
     session->window = window;
     session->page = content;
     session->terminal = g_object_ref_sink(VTE_TERMINAL(terminal_widget));
@@ -5659,12 +5770,16 @@ static GtkWidget *add_terminal_tab_in_group(GtkWindow *window, GtkNotebook *note
     environment = g_environ_setenv(environment, "NIEVES_NATIVE_CLIPBOARD", "1", TRUE);
     if (state->profile != NULL) environment = g_environ_setenv(environment, "NIEVES_PROFILE", state->profile, TRUE);
     if (setup_image_socket(session)) {
-        environment = g_environ_setenv(environment, "NIEVES_IMAGE_SOCKET", image_socket_path, TRUE);
+        if (instance_socket_path[0] != '\0') environment = g_environ_setenv(environment, "NIEVES_IMAGE_SOCKET", instance_socket_path, TRUE);
+        else environment = g_environ_unsetenv(environment, "NIEVES_IMAGE_SOCKET");
         environment = g_environ_setenv(environment, "NIEVES_TAB_ID", session->tab_id, TRUE);
+        if (instance_socket_path[0] != '\0') environment = g_environ_setenv(environment, "NIEVES_APP_SOCKET", instance_socket_path, TRUE);
+        else environment = g_environ_unsetenv(environment, "NIEVES_APP_SOCKET");
     }
     else {
         environment = g_environ_unsetenv(environment, "NIEVES_IMAGE_SOCKET");
         environment = g_environ_unsetenv(environment, "NIEVES_TAB_ID");
+        environment = g_environ_unsetenv(environment, "NIEVES_APP_SOCKET");
     }
     if (shell_path != NULL)
         vte_terminal_spawn_async(session->terminal, VTE_PTY_DEFAULT, directory, command, environment,
@@ -5756,7 +5871,6 @@ static void activate(GtkApplication *application, gpointer user_data)
     char *command[2];
     char **environment;
 
-    session->socket_fd = -1;
     window = gtk_application_window_new(application);
     g_signal_connect(window, "notify::is-active", G_CALLBACK(on_window_active_changed), NULL);
     if (g_object_get_data(G_OBJECT(application), "nieves-split-css") == NULL) {
@@ -5865,11 +5979,15 @@ static void activate(GtkApplication *application, gpointer user_data)
     environment = g_environ_setenv(environment, "NIEVES_VTE_SIXEL", supports_sixel ? "1" : "0", TRUE);
     environment = g_environ_setenv(environment, "NIEVES_NATIVE_CLIPBOARD", "1", TRUE);
     if (setup_image_socket(session)) {
-        environment = g_environ_setenv(environment, "NIEVES_IMAGE_SOCKET", image_socket_path, TRUE);
+        if (instance_socket_path[0] != '\0') environment = g_environ_setenv(environment, "NIEVES_IMAGE_SOCKET", instance_socket_path, TRUE);
+        else environment = g_environ_unsetenv(environment, "NIEVES_IMAGE_SOCKET");
         environment = g_environ_setenv(environment, "NIEVES_TAB_ID", session->tab_id, TRUE);
+        if (instance_socket_path[0] != '\0') environment = g_environ_setenv(environment, "NIEVES_APP_SOCKET", instance_socket_path, TRUE);
+        else environment = g_environ_unsetenv(environment, "NIEVES_APP_SOCKET");
     } else {
         environment = g_environ_unsetenv(environment, "NIEVES_IMAGE_SOCKET");
         environment = g_environ_unsetenv(environment, "NIEVES_TAB_ID");
+        environment = g_environ_unsetenv(environment, "NIEVES_APP_SOCKET");
         g_warning("No se pudo iniciar el canal de imágenes de Nieves.");
     }
     gtk_window_present(GTK_WINDOW(window));
@@ -5891,6 +6009,10 @@ static int on_application_command_line(GApplication *application, GApplicationCo
     GtkApplication *gtk_application = GTK_APPLICATION(application);
     GtkWindow *window = gtk_application_get_active_window(gtk_application);
     (void)user_data;
+    if (instance_socket_path[0] == '\0') {
+        g_application_command_line_printerr(command_line, "Nieves: socket de instancia no disponible.\n");
+        return 1;
+    }
     if (g_variant_dict_lookup(options, "tab", "&s", &directory)) {
         char *path = g_canonicalize_filename(directory, g_application_command_line_get_cwd(command_line));
         if (!g_file_test(path, G_FILE_TEST_IS_DIR)) {
@@ -5909,6 +6031,21 @@ static int on_application_command_line(GApplication *application, GApplicationCo
         g_free(path);
     } else activate(gtk_application, (gpointer)g_application_command_line_get_cwd(command_line));
     return 0;
+}
+
+static void on_application_startup(GApplication *application, gpointer user_data)
+{
+    (void)application;
+    (void)user_data;
+    if (!setup_instance_socket(g_getenv("XDG_RUNTIME_DIR")))
+        g_printerr("Nieves: no se pudo iniciar el socket de instancia.\n");
+}
+
+static void on_application_shutdown(GApplication *application, gpointer user_data)
+{
+    (void)application;
+    (void)user_data;
+    close_instance_socket();
 }
 
 int main(int argc, char **argv)
@@ -5940,6 +6077,8 @@ int main(int argc, char **argv)
                                       (new_instance ? G_APPLICATION_NON_UNIQUE : G_APPLICATION_DEFAULT_FLAGS));
     g_application_add_main_option(G_APPLICATION(application), "tab", 0, G_OPTION_FLAG_NONE,
                                   G_OPTION_ARG_STRING, "Open a tab in the specified directory", "DIR");
+    g_signal_connect(application, "startup", G_CALLBACK(on_application_startup), NULL);
+    g_signal_connect(application, "shutdown", G_CALLBACK(on_application_shutdown), NULL);
     g_signal_connect(application, "command-line", G_CALLBACK(on_application_command_line), NULL);
     status = g_application_run(G_APPLICATION(application), count, arguments);
     g_object_unref(application);

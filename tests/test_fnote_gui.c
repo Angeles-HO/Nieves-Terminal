@@ -1,6 +1,7 @@
 #define main nieves_application_main
 #include "../src/gui.c"
 #undef main
+#include "instance_ipc.h"
 #include "../src/preferences.c"
 #include <poll.h>
 #include <pty.h>
@@ -32,6 +33,47 @@ static void test_layout_frame(void)
     g_main_loop_unref(loop);
 }
 
+static gboolean test_terminal_text_matches(VteTerminal *terminal, const char *needle, gboolean expected, int seconds)
+{
+    gint64 deadline = g_get_monotonic_time() + seconds * G_USEC_PER_SEC;
+    while (g_get_monotonic_time() < deadline) {
+        char *text;
+        gboolean found;
+        while (g_main_context_iteration(NULL, FALSE));
+#if VTE_CHECK_VERSION(0, 76, 0)
+        text = vte_terminal_get_text_format(terminal, VTE_FORMAT_TEXT);
+#else
+        text = vte_terminal_get_text(terminal, NULL, NULL, NULL);
+#endif
+        found = text != NULL && strstr(text, needle) != NULL;
+        g_free(text);
+        if (found == expected) return TRUE;
+        poll(NULL, 0, 10);
+    }
+    return FALSE;
+}
+
+static GPid test_selected_mon_pid(VteTerminal *terminal, GPid previous)
+{
+    gint64 deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+    while (g_get_monotonic_time() < deadline) {
+        char *text, *selected;
+        GPid pid = 0;
+        while (g_main_context_iteration(NULL, FALSE));
+#if VTE_CHECK_VERSION(0, 76, 0)
+        text = vte_terminal_get_text_format(terminal, VTE_FORMAT_TEXT);
+#else
+        text = vte_terminal_get_text(terminal, NULL, NULL, NULL);
+#endif
+        selected = text != NULL ? strstr(text, "▶") : NULL;
+        if (selected != NULL) pid = (GPid)g_ascii_strtoll(selected + strlen("▶"), NULL, 10);
+        g_free(text);
+        if (pid > 0 && pid != previous) return pid;
+        poll(NULL, 0, 10);
+    }
+    return 0;
+}
+
 static void test_rest_link_position(Note *note, guint index)
 {
     GtkWidget *button = g_ptr_array_index(note->rest_links, index);
@@ -59,12 +101,15 @@ static void test_shell_request(ImageSession *terminal, const char *command)
     char *shell_path = g_build_filename(cwd, "build", "nieves-shell", NULL);
     pid_t shell_pid;
     int master, shell_status;
-    struct pollfd socket_input, terminal_input;
+    struct pollfd terminal_input;
     char prompt[4096];
     shell_pid = forkpty(&master, NULL, NULL, NULL);
     g_assert_cmpint(shell_pid, >=, 0);
     if (shell_pid == 0) {
-        g_setenv("NIEVES_IMAGE_SOCKET", terminal->socket_path, TRUE);
+        g_setenv("NIEVES_IMAGE_SOCKET", instance_socket_path, TRUE);
+        g_setenv("NIEVES_TAB_ID", terminal->tab_id, TRUE);
+        if (instance_socket_path[0] != '\0') g_setenv("NIEVES_APP_SOCKET", instance_socket_path, TRUE);
+        else g_unsetenv("NIEVES_APP_SOCKET");
         if (chdir("/tmp") != 0) _exit(127);
         execl(shell_path, shell_path, (char *)NULL);
         _exit(127);
@@ -77,21 +122,20 @@ static void test_shell_request(ImageSession *terminal, const char *command)
     g_assert_cmpint(poll(&terminal_input, 1, 5000), >, 0);
     g_assert_cmpint(read(master, prompt, sizeof(prompt)), >, 0);
     g_assert_cmpint(write(master, command, strlen(command)), ==, strlen(command));
-    socket_input.fd = terminal->socket_fd;
-    socket_input.events = POLLIN;
-    socket_input.revents = 0;
-    for (;;) {
-        ssize_t length;
-        gboolean request;
-        g_assert_cmpint(poll(&socket_input, 1, 5000), >, 0);
-        length = recv(terminal->socket_fd, prompt, sizeof(prompt) - 1, MSG_PEEK);
-        g_assert_cmpint(length, >, 0);
-        prompt[length] = '\0';
-        request = g_str_has_prefix(prompt, "note ") || g_str_has_prefix(prompt, "rest ");
-        g_assert_true(receive_image(terminal->socket_fd, G_IO_IN, terminal));
-        if (request) break;
+    {
+        gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+        pid_t finished = 0;
+        while (g_get_monotonic_time() < deadline && finished == 0) {
+            while (g_main_context_iteration(NULL, FALSE));
+            finished = waitpid(shell_pid, &shell_status, WNOHANG);
+            if (finished == 0) poll(NULL, 0, 10);
+        }
+        if (finished == 0) {
+            kill(shell_pid, SIGKILL);
+            waitpid(shell_pid, &shell_status, 0);
+        }
+        g_assert_cmpint(finished, ==, shell_pid);
     }
-    g_assert_cmpint(waitpid(shell_pid, &shell_status, 0), ==, shell_pid);
     if (!WIFEXITED(shell_status) || WEXITSTATUS(shell_status) != 0) {
         ssize_t count;
         while ((count = read(master, prompt, sizeof(prompt) - 1)) > 0) {
@@ -116,6 +160,7 @@ static void test_note_editor(void)
     GtkTextIter end;
     GPtrArray *orphans;
     g_assert_no_error(error);
+    g_assert_true(setup_instance_socket(root));
     config_dir = g_build_filename(root, "nieves-terminal", NULL);
     config_path = g_build_filename(config_dir, "nieves.conf", NULL);
     config = g_strdup_printf("fnote_dir = %s\n", root);
@@ -133,7 +178,6 @@ static void test_note_editor(void)
     left = create_tab_group(GTK_WINDOW(window));
     gtk_window_set_child(GTK_WINDOW(window), GTK_WIDGET(left));
     terminal = g_new0(ImageSession, 1);
-    terminal->socket_fd = -1;
     terminal->window = GTK_WINDOW(window);
     terminal->page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     terminal->terminal = g_object_ref_sink(VTE_TERMINAL(vte_terminal_new()));
@@ -307,19 +351,26 @@ static void test_note_editor(void)
         char **environment = g_get_environ();
         GPid child;
         int status;
-        struct pollfd input = {terminal->socket_fd, POLLIN, 0};
+        gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
         GMainLoop *loop = g_main_loop_new(NULL, FALSE);
         g_assert_true(g_file_set_contents(config_path, auto_open_config, -1, &error));
         g_assert_no_error(error);
         g_free(auto_open_config);
-        environment = g_environ_setenv(environment, "NIEVES_IMAGE_SOCKET", terminal->socket_path, TRUE);
+        environment = g_environ_setenv(environment, "NIEVES_IMAGE_SOCKET", instance_socket_path, TRUE);
+        environment = g_environ_setenv(environment, "NIEVES_APP_SOCKET", instance_socket_path, TRUE);
+        environment = g_environ_setenv(environment, "NIEVES_TAB_ID", terminal->tab_id, TRUE);
         g_assert_true(g_spawn_async("/tmp", arguments, environment,
                                     G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_STDOUT_TO_DEV_NULL,
                                     NULL, NULL, &child, &error));
         g_assert_no_error(error);
-        g_assert_cmpint(poll(&input, 1, 5000), >, 0);
-        g_assert_true(receive_image(terminal->socket_fd, G_IO_IN, terminal));
+        while (g_get_monotonic_time() < deadline) {
+            while (g_main_context_iteration(NULL, FALSE));
+            right = window_notebook(GTK_WINDOW(window), TRUE);
+            if (right != NULL && gtk_notebook_get_n_pages(right) > 0) break;
+            poll(NULL, 0, 10);
+        }
         right = window_notebook(GTK_WINDOW(window), TRUE);
+        g_assert_cmpint(gtk_notebook_get_n_pages(right), >, 0);
         page = gtk_notebook_get_nth_page(right, 0);
         session = g_object_get_data(G_OBJECT(page), "nieves-session");
         g_assert_true(session->note->capturing);
@@ -608,6 +659,12 @@ static void test_note_editor(void)
     }
     g_assert_cmpint(g_remove(config_path), ==, 0);
     g_assert_cmpint(g_rmdir(config_dir), ==, 0);
+    close_instance_socket();
+    {
+        char *instance_dir = g_build_filename(root, "nieves", NULL);
+        g_assert_cmpint(g_rmdir(instance_dir), ==, 0);
+        g_free(instance_dir);
+    }
     g_assert_cmpint(g_rmdir(root), ==, 0);
     g_free(saved);
     g_free(draft);
@@ -682,7 +739,6 @@ static void test_rest_editor(void)
     left = create_tab_group(GTK_WINDOW(window));
     gtk_window_set_child(GTK_WINDOW(window), GTK_WIDGET(left));
     terminal = g_new0(ImageSession, 1);
-    terminal->socket_fd = -1;
     terminal->window = GTK_WINDOW(window);
     terminal->page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     terminal->focus_widget = gtk_label_new("");
@@ -1009,7 +1065,7 @@ static void test_rest_editor(void)
 
 static void test_terminal_session_ids(void)
 {
-    ImageSession first = {.socket_fd = -1}, second = {.socket_fd = -1};
+    ImageSession first = {0}, second = {0};
     char *first_id, *second_id;
     g_assert_true(setup_image_socket(&first));
     g_assert_true(setup_image_socket(&second));
@@ -1018,14 +1074,164 @@ static void test_terminal_session_ids(void)
     g_assert_cmpstr(first_id, !=, second_id);
     g_assert_true(find_terminal_session(first_id) == &first);
     g_assert_true(find_terminal_session(second_id) == &second);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int pair[2];
+        char *request = g_strconcat(first_id, "\nCOMMAND_START process", NULL);
+        first.child_pid = attempt == 0 ? getpid() + 1 : getpid();
+        g_assert_cmpint(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair), ==, 0);
+        g_assert_cmpint(send(pair[0], request, strlen(request), 0), ==, strlen(request));
+        g_assert_false(receive_instance_request(pair[1], G_IO_IN, NULL));
+        g_assert_cmpint(first.command_state, ==, attempt == 0 ? COMMAND_IDLE : COMMAND_RUNNING);
+        close(pair[0]); close(pair[1]);
+        g_free(request);
+    }
+    g_clear_pointer(&first.command_line, g_free);
+    {
+        int pair[2], acknowledged = 0;
+        char *request = g_strconcat(first_id, "\nCLEAR", NULL);
+        g_assert_cmpint(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair), ==, 0);
+        g_assert_cmpint(send(pair[0], request, strlen(request), 0), ==, strlen(request));
+        g_assert_false(receive_instance_request(pair[1], G_IO_IN, NULL));
+        g_assert_cmpint(recv(pair[0], &acknowledged, sizeof(acknowledged), 0), ==, sizeof(acknowledged));
+        g_assert_cmpint(acknowledged, ==, 1);
+        close(pair[0]); close(pair[1]);
+        g_free(request);
+    }
     first.closing = TRUE;
     g_assert_null(find_terminal_session(first_id));
+    {
+        int pair[2];
+        char response[64] = {0};
+        char *request = g_strconcat(first_id, "\nCLEAR", NULL);
+        g_assert_cmpint(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair), ==, 0);
+        g_assert_cmpint(send(pair[0], request, strlen(request), 0), ==, strlen(request));
+        g_assert_false(receive_instance_request(pair[1], G_IO_IN, NULL));
+        g_assert_cmpint(recv(pair[0], response, sizeof(response) - 1, 0), ==, strlen("err tab_not_found"));
+        g_assert_cmpstr(response, ==, "err tab_not_found");
+        close(pair[0]); close(pair[1]);
+        g_free(request);
+    }
     release_image_channel(&first);
     release_image_channel(&second);
     g_assert_null(find_terminal_session(first_id));
     g_assert_null(find_terminal_session(second_id));
     g_free(first_id);
     g_free(second_id);
+}
+
+static void test_instance_client_errors(void)
+{
+    int pair[2];
+    char response[8];
+    g_assert_cmpint(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair), ==, 0);
+    errno = 0;
+    g_assert_cmpint(nieves_instance_receive(pair[0], response, sizeof(response), 0), ==, -1);
+    g_assert_cmpint(errno, ==, ETIMEDOUT);
+    g_assert_cmpint(send(pair[1], "err tab_not_found", strlen("err tab_not_found"), 0), ==, strlen("err tab_not_found"));
+    g_assert_cmpint(nieves_instance_receive(pair[0], response, sizeof(response), 100), ==, -1);
+    g_assert_cmpint(errno, ==, ENOENT);
+    g_assert_cmpint(send(pair[1], "err invalid_request", strlen("err invalid_request"), 0), ==, strlen("err invalid_request"));
+    g_assert_cmpint(nieves_instance_receive(pair[0], response, sizeof(response), 100), ==, -1);
+    g_assert_cmpint(errno, ==, EINVAL);
+    g_assert_cmpint(send(pair[1], "123456789", 9, 0), ==, 9);
+    g_assert_cmpint(nieves_instance_receive(pair[0], response, sizeof(response), 100), ==, -1);
+    g_assert_cmpint(errno, ==, EMSGSIZE);
+    close(pair[0]);
+    close(pair[1]);
+    g_assert_cmpint(nieves_instance_receive(pair[0], response, sizeof(response), 0), ==, -1);
+    g_assert_cmpint(errno, ==, EBADF);
+}
+
+static void test_instance_socket(void)
+{
+    ImageSession session = {0};
+    char *runtime = g_dir_make_tmp("nieves-instance-XXXXXX", NULL);
+    char *directory = g_build_filename(runtime, "nieves", NULL);
+    char *occupied = g_strdup_printf("%s/app-%ld.sock", directory, (long)getpid());
+    char *socket_path, *tab_id;
+    struct sockaddr_un address = {0};
+    struct stat status;
+    g_assert_nonnull(runtime);
+    g_assert_cmpint(g_mkdir(directory, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(occupied, "preserve", -1, NULL));
+    g_assert_false(setup_instance_socket(runtime));
+    {
+        char *contents = NULL;
+        g_assert_true(g_file_get_contents(occupied, &contents, NULL, NULL));
+        g_assert_cmpstr(contents, ==, "preserve");
+        g_free(contents);
+    }
+    g_assert_cmpint(g_remove(occupied), ==, 0);
+    g_assert_true(setup_instance_socket(runtime));
+    socket_path = g_strdup(instance_socket_path);
+    g_assert_cmpint(lstat(socket_path, &status), ==, 0);
+    g_assert_true(S_ISSOCK(status.st_mode));
+    g_assert_cmpint(status.st_mode & 0777, ==, 0600);
+    g_assert_true(setup_image_socket(&session));
+    tab_id = g_strdup(session.tab_id);
+    address.sun_family = AF_UNIX;
+    g_strlcpy(address.sun_path, socket_path, sizeof(address.sun_path));
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int descriptor = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        char *request = g_strconcat(tab_id, "\nCLEAR", NULL);
+        char response[64] = {0};
+        ssize_t received = -1;
+        gint64 deadline = g_get_monotonic_time() + 2 * G_USEC_PER_SEC;
+        g_assert_cmpint(descriptor, >=, 0);
+        g_assert_cmpint(connect(descriptor, (struct sockaddr *)&address, sizeof(address)), ==, 0);
+        g_assert_cmpint(send(descriptor, request, strlen(request), 0), ==, strlen(request));
+        while (g_get_monotonic_time() < deadline) {
+            while (g_main_context_iteration(NULL, FALSE));
+            received = recv(descriptor, response, sizeof(response) - 1, MSG_DONTWAIT);
+            if (received >= 0 || errno != EAGAIN) break;
+        }
+        if (attempt == 0) {
+            int acknowledged = 0;
+            g_assert_cmpint(received, ==, sizeof(acknowledged));
+            memcpy(&acknowledged, response, sizeof(acknowledged));
+            g_assert_cmpint(acknowledged, ==, 1);
+            release_image_channel(&session);
+        } else {
+            g_assert_cmpint(received, ==, strlen("err tab_not_found"));
+            g_assert_cmpstr(response, ==, "err tab_not_found");
+        }
+        close(descriptor);
+        g_free(request);
+    }
+    {
+        char *previous_socket = g_strdup(g_getenv("NIEVES_APP_SOCKET"));
+        char *previous_tab = g_strdup(g_getenv("NIEVES_TAB_ID"));
+        char response[64];
+        int descriptor;
+        struct pollfd input;
+        gint64 deadline = g_get_monotonic_time() + 2 * G_USEC_PER_SEC;
+        g_setenv("NIEVES_APP_SOCKET", socket_path, TRUE);
+        g_setenv("NIEVES_TAB_ID", tab_id, TRUE);
+        descriptor = nieves_instance_connect();
+        g_assert_cmpint(descriptor, >=, 0);
+        g_assert_cmpint(nieves_instance_send(descriptor, "CLEAR", 5, 0, -1), ==, 5);
+        input = (struct pollfd){descriptor, POLLIN, 0};
+        while (g_get_monotonic_time() < deadline && poll(&input, 1, 0) == 0)
+            g_main_context_iteration(NULL, FALSE);
+        g_assert_cmpint(nieves_instance_receive(descriptor, response, sizeof(response), 100), ==, -1);
+        g_assert_cmpint(errno, ==, ENOENT);
+        close(descriptor);
+        if (previous_socket != NULL) g_setenv("NIEVES_APP_SOCKET", previous_socket, TRUE);
+        else g_unsetenv("NIEVES_APP_SOCKET");
+        if (previous_tab != NULL) g_setenv("NIEVES_TAB_ID", previous_tab, TRUE);
+        else g_unsetenv("NIEVES_TAB_ID");
+        g_free(previous_socket);
+        g_free(previous_tab);
+    }
+    close_instance_socket();
+    g_assert_false(g_file_test(socket_path, G_FILE_TEST_EXISTS));
+    g_assert_cmpint(g_rmdir(directory), ==, 0);
+    g_assert_cmpint(g_rmdir(runtime), ==, 0);
+    g_free(tab_id);
+    g_free(socket_path);
+    g_free(occupied);
+    g_free(directory);
+    g_free(runtime);
 }
 
 static void test_move_between_windows(void)
@@ -1035,11 +1241,16 @@ static void test_move_between_windows(void)
     ImageSession *session = g_new0(ImageSession, 1);
     GtkWidget *page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     char *tab_id;
+    GPid mon_pid;
     char *config_root = g_dir_make_tmp("nieves-move-fnote-XXXXXX", NULL);
     char *previous_config = g_strdup(g_getenv("XDG_CONFIG_HOME"));
     char *config_dir, *config_path, *config_text, *note_dir, *note_path;
+    char *runtime_dir;
     PreferencesState source_preferences = {0}, target_preferences = {0};
     g_assert_nonnull(config_root);
+    runtime_dir = g_build_filename(config_root, "runtime", NULL);
+    g_assert_cmpint(g_mkdir(runtime_dir, 0700), ==, 0);
+    g_assert_true(setup_instance_socket(runtime_dir));
     config_dir = g_build_filename(config_root, "nieves-terminal", NULL);
     config_path = g_build_filename(config_dir, "nieves.conf", NULL);
     config_text = g_strdup_printf("fnote_dir = %s\n", config_root);
@@ -1058,7 +1269,6 @@ static void test_move_between_windows(void)
     target = create_tab_group(GTK_WINDOW(target_window));
     gtk_window_set_child(GTK_WINDOW(source_window), GTK_WIDGET(source));
     gtk_window_set_child(GTK_WINDOW(target_window), GTK_WIDGET(target));
-    session->socket_fd = -1;
     session->window = GTK_WINDOW(source_window);
     session->page = page;
     session->terminal = VTE_TERMINAL(g_object_ref_sink(vte_terminal_new()));
@@ -1070,6 +1280,54 @@ static void test_move_between_windows(void)
     g_assert_true(setup_image_socket(session));
     tab_id = g_strdup(session->tab_id);
     g_assert_true(find_terminal_session(tab_id) == session);
+    {
+        char *shell_path = find_shell_path();
+        char *command[] = {shell_path, NULL};
+        char **environment = g_get_environ();
+        gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+        g_assert_nonnull(shell_path);
+        environment = g_environ_setenv(environment, "NIEVES_IMAGE_SOCKET", instance_socket_path, TRUE);
+        environment = g_environ_setenv(environment, "NIEVES_APP_SOCKET", instance_socket_path, TRUE);
+        environment = g_environ_setenv(environment, "NIEVES_TAB_ID", session->tab_id, TRUE);
+        gtk_window_set_default_size(GTK_WINDOW(source_window), 1100, 800);
+        gtk_window_set_default_size(GTK_WINDOW(target_window), 1100, 800);
+        gtk_window_present(GTK_WINDOW(source_window));
+        gtk_window_present(GTK_WINDOW(target_window));
+        vte_terminal_spawn_async(session->terminal, VTE_PTY_DEFAULT, "/tmp", command, environment,
+                                 G_SPAWN_DEFAULT, NULL, NULL, NULL, -1, NULL,
+                                 on_spawn_complete, g_object_ref(page));
+        while (session->child_pid <= 0 && g_get_monotonic_time() < deadline) {
+            while (g_main_context_iteration(NULL, FALSE));
+            poll(NULL, 0, 10);
+        }
+        g_assert_cmpint(session->child_pid, >, 0);
+        mon_pid = session->child_pid;
+        vte_terminal_feed_child(session->terminal, "mon proc\r", -1);
+        g_assert_true(test_terminal_text_matches(session->terminal, "NIEVES MON", TRUE, 10));
+        vte_terminal_feed_child(session->terminal, " ", 1);
+        g_assert_true(test_terminal_text_matches(session->terminal, "PAUSED", TRUE, 5));
+        vte_terminal_feed_child(session->terminal, "\033[B", -1);
+        {
+            GPid selected = test_selected_mon_pid(session->terminal, 0);
+            gboolean accessible = FALSE;
+            for (int attempt = 0; attempt < 256 && selected > 0; attempt++) {
+                char *link = g_strdup_printf("/proc/%ld/cwd", (long)selected);
+                char *directory = g_file_read_link(link, NULL);
+                accessible = directory != NULL && g_path_is_absolute(directory) &&
+                             g_file_test(directory, G_FILE_TEST_IS_DIR) && access(directory, X_OK) == 0;
+                g_free(directory);
+                g_free(link);
+                if (accessible) break;
+                vte_terminal_feed_child(session->terminal, "\033[B", -1);
+                selected = test_selected_mon_pid(session->terminal, selected);
+            }
+            g_assert_true(accessible);
+        }
+        vte_terminal_feed_child(session->terminal, "\r", 1);
+        g_assert_true(test_terminal_text_matches(session->terminal, "Ctrl+G", TRUE, 5));
+        g_strfreev(environment);
+        g_free(shell_path);
+    }
     g_assert_true(move_session_into(session, target, FALSE));
     g_assert_true(session->window == GTK_WINDOW(target_window));
     g_assert_true(session->notebook == target);
@@ -1079,6 +1337,32 @@ static void test_move_between_windows(void)
     g_assert_true(find_terminal_session(tab_id) == session);
     g_assert_true(session->window == GTK_WINDOW(target_window));
     g_assert_true(session->terminal == VTE_TERMINAL(session->focus_widget));
+    g_assert_cmpint(kill(mon_pid, 0), ==, 0);
+    {
+        int previous_pages = gtk_notebook_get_n_pages(target);
+        gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+        vte_terminal_feed_child(session->terminal, "\007", 1);
+        while (gtk_notebook_get_n_pages(target) == previous_pages && g_get_monotonic_time() < deadline) {
+            while (g_main_context_iteration(NULL, FALSE));
+            poll(NULL, 0, 10);
+        }
+        if (gtk_notebook_get_n_pages(target) == previous_pages) {
+#if VTE_CHECK_VERSION(0, 76, 0)
+            char *text = vte_terminal_get_text_format(session->terminal, VTE_FORMAT_TEXT);
+#else
+            char *text = vte_terminal_get_text(session->terminal, NULL, NULL, NULL);
+#endif
+            g_test_message("mon: %s", text != NULL ? text : "(sin texto)");
+            g_free(text);
+        }
+        g_assert_cmpint(gtk_notebook_get_n_pages(target), ==, previous_pages + 1);
+        g_assert_cmpint(kill(mon_pid, 0), ==, 0);
+    }
+    {
+        vte_terminal_feed_child(session->terminal, "q", 1);
+        g_assert_true(test_terminal_text_matches(session->terminal, "NIEVES MON", FALSE, 5));
+        vte_terminal_feed_child(session->terminal, "exit\r", -1);
+    }
     test_shell_request(session, "fnote --run 'printf moved' -c move-test --open\nexit\n");
     {
         GtkNotebook *groups[4];
@@ -1112,6 +1396,7 @@ static void test_move_between_windows(void)
         g_assert_true(found);
     }
     gtk_window_destroy(GTK_WINDOW(target_window));
+    close_instance_socket();
     g_object_unref(source_window);
     g_object_unref(target_window);
     g_assert_null(find_terminal_session(tab_id));
@@ -1122,7 +1407,14 @@ static void test_move_between_windows(void)
     g_assert_cmpint(g_rmdir(note_dir), ==, 0);
     g_assert_cmpint(g_remove(config_path), ==, 0);
     g_assert_cmpint(g_rmdir(config_dir), ==, 0);
+    {
+        char *instance_dir = g_build_filename(runtime_dir, "nieves", NULL);
+        g_assert_cmpint(g_rmdir(instance_dir), ==, 0);
+        g_free(instance_dir);
+    }
+    g_assert_cmpint(g_rmdir(runtime_dir), ==, 0);
     g_assert_cmpint(g_rmdir(config_root), ==, 0);
+    g_free(runtime_dir);
     g_free(previous_config);
     g_free(note_path);
     g_free(note_dir);
@@ -1197,6 +1489,8 @@ int main(int argc, char **argv)
     g_test_add_func("/req/gui/editor", test_rest_editor);
     g_test_add_func("/tabs/gui/move-between-windows", test_move_between_windows);
     g_test_add_func("/tabs/gui/session-ids", test_terminal_session_ids);
+    g_test_add_func("/tabs/gui/instance-socket", test_instance_socket);
+    g_test_add_func("/tabs/gui/instance-client-errors", test_instance_client_errors);
     g_test_add_func("/req/gui/response-between-windows", test_rest_response_between_windows);
     return g_test_run();
 }

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "cmd.h"
+#include "instance_ipc.h"
 #include "shell/commands.h"
 #include "shell/history.h"
 #include "shell/input.h"
@@ -19,16 +20,13 @@
 
 static void send_command_event(const char *event)
 {
-    const char *path = getenv("NIEVES_IMAGE_SOCKET");
-    struct sockaddr_un address = {0};
     int descriptor;
-    if (path == NULL || *path == '\0' || strlen(path) >= sizeof(address.sun_path)) return;
-    descriptor = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (descriptor < 0) return;
-    address.sun_family = AF_UNIX;
-    snprintf(address.sun_path, sizeof(address.sun_path), "%s", path);
-    sendto(descriptor, event, strlen(event), MSG_DONTWAIT, (struct sockaddr *)&address, sizeof(address));
-    close(descriptor);
+    if (!nieves_instance_available()) return;
+    descriptor = nieves_instance_connect();
+    if (descriptor >= 0) {
+        nieves_instance_send(descriptor, event, strlen(event), MSG_DONTWAIT, -1);
+        close(descriptor);
+    }
 }
 
 static int print_help(const char *program_name)

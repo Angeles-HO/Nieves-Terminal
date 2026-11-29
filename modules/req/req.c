@@ -3,6 +3,7 @@
 #include "core/rest.h"
 #include "core/history.h"
 #include "structured_json.h"
+#include "instance_ipc.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -21,30 +22,19 @@ typedef struct {
 
 static int edit_request(const char *file)
 {
-    const char *socket_path = g_getenv("NIEVES_IMAGE_SOCKET");
     char *cwd = g_get_current_dir();
     char *path = file != NULL ? g_canonicalize_filename(file, cwd) : NULL;
     int result = 1;
     if (strpbrk(cwd, "\r\n") != NULL || (path != NULL && strpbrk(path, "\r\n") != NULL)) {
         fprintf(stderr, "req: ruta no válida\n");
-    } else if (socket_path != NULL && *socket_path != '\0') {
-        struct sockaddr_un destination = {0}, local = {0};
-        struct pollfd input;
+    } else if (nieves_instance_available()) {
         char *request = path != NULL ? g_strdup_printf("rest cwd=%s\nfile=%s", cwd, path)
                                      : g_strdup_printf("rest cwd=%s", cwd);
         int descriptor = -1, acknowledged = 0;
-        if (strlen(socket_path) < sizeof(destination.sun_path) && strlen(request) < 4096) {
-            descriptor = socket(AF_UNIX, SOCK_DGRAM, 0);
-            local.sun_family = AF_UNIX;
-            destination.sun_family = AF_UNIX;
-            g_strlcpy(destination.sun_path, socket_path, sizeof(destination.sun_path));
-            if (descriptor >= 0 && bind(descriptor, (struct sockaddr *)&local, offsetof(struct sockaddr_un, sun_path)) == 0 &&
-                connect(descriptor, (struct sockaddr *)&destination, sizeof(destination)) == 0 &&
-                send(descriptor, request, strlen(request), MSG_DONTWAIT) == (ssize_t)strlen(request)) {
-                input = (struct pollfd){descriptor, POLLIN, 0};
-                if (poll(&input, 1, 1500) > 0 && recv(descriptor, &acknowledged, sizeof(acknowledged), 0) != (ssize_t)sizeof(acknowledged))
-                    acknowledged = 0;
-            }
+        if (strlen(request) < 4096) {
+            descriptor = nieves_instance_connect();
+            if (descriptor >= 0 && nieves_instance_send(descriptor, request, strlen(request), MSG_DONTWAIT, -1) == (ssize_t)strlen(request) &&
+                nieves_instance_receive(descriptor, &acknowledged, sizeof(acknowledged), 1500) != (ssize_t)sizeof(acknowledged)) acknowledged = 0;
         }
         if (descriptor >= 0) close(descriptor);
         g_free(request);

@@ -1,4 +1,5 @@
 #include "cmd.h"
+#include "instance_ipc.h"
 
 #include <glib.h>
 #include <poll.h>
@@ -11,9 +12,6 @@
 
 int wallpaper_run(int argc, char **argv, const Theme *theme)
 {
-    const char *socket_path = g_getenv("NIEVES_IMAGE_SOCKET");
-    struct sockaddr_un destination = {0}, local = {0};
-    struct pollfd input;
     char *expanded = NULL, *absolute = NULL, *request = NULL;
     int descriptor = -1, acknowledged = 0, result = 1;
     gboolean clear, query = argc == 1;
@@ -54,30 +52,20 @@ int wallpaper_run(int argc, char **argv, const Theme *theme)
         absolute = g_canonicalize_filename(expanded, NULL);
     }
     if (request == NULL) request = g_strconcat("WALLPAPER ", clear ? "" : absolute, NULL);
-    if (socket_path == NULL || *socket_path == '\0' || strlen(socket_path) >= sizeof(destination.sun_path) || strlen(request) >= 4096)
+    if (!nieves_instance_available() || strlen(request) >= 4096)
         goto failed;
-    descriptor = socket(AF_UNIX, SOCK_DGRAM, 0);
-    if (descriptor < 0) goto failed;
-    local.sun_family = AF_UNIX;
-    if (bind(descriptor, (struct sockaddr *)&local, offsetof(struct sockaddr_un, sun_path)) != 0) goto failed;
-    destination.sun_family = AF_UNIX;
-    g_strlcpy(destination.sun_path, socket_path, sizeof(destination.sun_path));
-    if (connect(descriptor, (struct sockaddr *)&destination, sizeof(destination)) != 0 ||
-        send(descriptor, request, strlen(request), MSG_DONTWAIT) != (ssize_t)strlen(request)) goto failed;
-    input.fd = descriptor;
-    input.events = POLLIN;
-    input.revents = 0;
-    if (poll(&input, 1, 5000) <= 0) goto failed;
+    descriptor = nieves_instance_connect();
+    if (descriptor < 0 || nieves_instance_send(descriptor, request, strlen(request), MSG_DONTWAIT, -1) != (ssize_t)strlen(request)) goto failed;
     if (query) {
         char status[THEME_WALLPAPER_PATH_LENGTH + 256];
-        ssize_t length = recv(descriptor, status, sizeof(status) - 1, 0);
+        ssize_t length = nieves_instance_receive(descriptor, status, sizeof(status) - 1, 5000);
         if (length <= 0) goto failed;
         status[length] = '\0';
         fputs(status, stdout);
         result = 0;
         goto done;
     }
-    if (recv(descriptor, &acknowledged, sizeof(acknowledged), 0) != (ssize_t)sizeof(acknowledged)) goto failed;
+    if (nieves_instance_receive(descriptor, &acknowledged, sizeof(acknowledged), 5000) != (ssize_t)sizeof(acknowledged)) goto failed;
     if (acknowledged == 3) {
         fputs("wallpaper: los fondos de vídeo todavía no están disponibles\n", stderr);
         goto done;

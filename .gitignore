@@ -37,6 +37,7 @@
 !lang/en/
 !lang/en/*.ini
 !include/fnote.h
+!include/instance_ipc.h
 !include/structured_json.h
 !include/shell/
 !include/shell/visits.h

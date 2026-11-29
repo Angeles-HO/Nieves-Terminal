@@ -5,6 +5,7 @@
 #include "shell/visits.h"
 
 #include "cmd.h"
+#include "instance_ipc.h"
 
 #include <glib.h>
 #include <ctype.h>
@@ -215,22 +216,12 @@ int shell_execute_external(const char *line, const Theme *theme)
 
 static void notify_profile_changed(const char *name, int refresh_only)
 {
-    const char *socket_path = getenv("NIEVES_IMAGE_SOCKET");
-    struct sockaddr_un address = {0};
     char request[96];
     int descriptor;
-
-    if (socket_path == NULL || socket_path[0] == '\0') return;
-    if (strlen(socket_path) >= sizeof(address.sun_path)) {
-        fprintf(stderr, "Nieves: no se pudo actualizar la ventana.\n");
-        return;
-    }
-    descriptor = socket(AF_UNIX, SOCK_DGRAM, 0);
-    address.sun_family = AF_UNIX;
-    snprintf(address.sun_path, sizeof(address.sun_path), "%s", socket_path);
+    if (!nieves_instance_available()) return;
     snprintf(request, sizeof(request), refresh_only ? "PROFILE_REFRESH %s" : "PROFILE_%s", name);
-    if (descriptor < 0 || sendto(descriptor, request, strlen(request) + 1, MSG_DONTWAIT,
-                                 (struct sockaddr *)&address, sizeof(address)) < 0) {
+    descriptor = nieves_instance_connect();
+    if (descriptor < 0 || nieves_instance_send(descriptor, request, strlen(request) + 1, MSG_DONTWAIT, -1) < 0) {
         fprintf(stderr, "Nieves: no se pudo actualizar la ventana; el perfil se guardó para la próxima.\n");
     }
     if (descriptor >= 0) close(descriptor);
@@ -238,25 +229,14 @@ static void notify_profile_changed(const char *name, int refresh_only)
 
 static int create_profile(const char *name, Theme *theme)
 {
-    const char *socket_path = getenv("NIEVES_IMAGE_SOCKET");
     int saved = 0;
-    if (socket_path != NULL && *socket_path != '\0') {
-        struct sockaddr_un destination = {0}, local = {0};
-        struct pollfd input = {0};
+    if (nieves_instance_available()) {
         char *request = g_strconcat("PROFILE_CREATE ", name, NULL);
         int descriptor = -1;
-        if (strlen(socket_path) < sizeof(destination.sun_path) && strlen(request) < 4096) {
-            descriptor = socket(AF_UNIX, SOCK_DGRAM, 0);
-            local.sun_family = AF_UNIX;
-            destination.sun_family = AF_UNIX;
-            snprintf(destination.sun_path, sizeof(destination.sun_path), "%s", socket_path);
-            if (descriptor >= 0 && bind(descriptor, (struct sockaddr *)&local, offsetof(struct sockaddr_un, sun_path)) == 0 &&
-                connect(descriptor, (struct sockaddr *)&destination, sizeof(destination)) == 0 &&
-                send(descriptor, request, strlen(request), MSG_DONTWAIT) == (ssize_t)strlen(request)) {
-                input.fd = descriptor;
-                input.events = POLLIN;
-                if (poll(&input, 1, 2000) <= 0 || recv(descriptor, &saved, sizeof(saved), 0) != sizeof(saved)) saved = 0;
-            }
+        if (strlen(request) < 4096) {
+            descriptor = nieves_instance_connect();
+            if (descriptor >= 0 && nieves_instance_send(descriptor, request, strlen(request), MSG_DONTWAIT, -1) == (ssize_t)strlen(request) &&
+                nieves_instance_receive(descriptor, &saved, sizeof(saved), 2000) != sizeof(saved)) saved = 0;
         }
         if (descriptor >= 0) close(descriptor);
         g_free(request);
@@ -323,26 +303,14 @@ static int edit_profile(const char *name, Theme *theme, int *term_signal)
 
 static int reload_terminal(void)
 {
-    const char *socket_path = getenv("NIEVES_IMAGE_SOCKET");
-    struct sockaddr_un destination = {0}, local = {0};
-    struct pollfd input = {0};
     int descriptor = -1, result = 0;
-    if (socket_path == NULL || socket_path[0] == '\0' || strlen(socket_path) >= sizeof(destination.sun_path)) {
+    if (!nieves_instance_available()) {
         fprintf(stderr, "reload: disponible solo dentro de Nieves Terminal\n");
         return 1;
     }
-    descriptor = socket(AF_UNIX, SOCK_DGRAM, 0);
-    if (descriptor < 0) goto done;
-    local.sun_family = AF_UNIX;
-    destination.sun_family = AF_UNIX;
-    snprintf(destination.sun_path, sizeof(destination.sun_path), "%s", socket_path);
-    if (bind(descriptor, (struct sockaddr *)&local, offsetof(struct sockaddr_un, sun_path)) != 0 ||
-        connect(descriptor, (struct sockaddr *)&destination, sizeof(destination)) != 0 ||
-        send(descriptor, "RELOAD", sizeof("RELOAD") - 1, MSG_DONTWAIT) != sizeof("RELOAD") - 1) goto done;
-    input.fd = descriptor;
-    input.events = POLLIN;
-    if (poll(&input, 1, 2000) <= 0 || recv(descriptor, &result, sizeof(result), 0) != sizeof(result)) result = 0;
-done:
+    descriptor = nieves_instance_connect();
+    if (descriptor >= 0 && nieves_instance_send(descriptor, "RELOAD", sizeof("RELOAD") - 1, MSG_DONTWAIT, -1) == sizeof("RELOAD") - 1 &&
+        nieves_instance_receive(descriptor, &result, sizeof(result), 2000) != sizeof(result)) result = 0;
     if (descriptor >= 0) close(descriptor);
     if (result != 1) fprintf(stderr, "reload: no se pudo reiniciar; cierra otras pestañas y procesos activos\n");
     return result == 1 ? 0 : 1;
@@ -350,20 +318,15 @@ done:
 
 static int notify_image_visibility(const char *socket_path, pid_t process, int visible)
 {
-    struct sockaddr_un address = {0};
     char request[80];
     int descriptor;
     int sent;
-
-    if (socket_path == NULL || socket_path[0] == '\0' ||
-        strlen(socket_path) >= sizeof(address.sun_path)) return 0;
-    descriptor = socket(AF_UNIX, SOCK_DGRAM, 0);
+    (void)socket_path;
+    if (!nieves_instance_available()) return 0;
+    descriptor = nieves_instance_connect();
     if (descriptor < 0) return 0;
-    address.sun_family = AF_UNIX;
-    snprintf(address.sun_path, sizeof(address.sun_path), "%s", socket_path);
     snprintf(request, sizeof(request), "IMAGE_%s_%ld", visible ? "SHOW" : "HIDE", (long)process);
-    sent = sendto(descriptor, request, strlen(request) + 1, MSG_DONTWAIT,
-                  (struct sockaddr *)&address, sizeof(address)) >= 0;
+    sent = nieves_instance_send(descriptor, request, strlen(request) + 1, MSG_DONTWAIT, -1) >= 0;
     close(descriptor);
     return sent;
 }
@@ -449,7 +412,7 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_
             strspn(save_pointer, " \t\r\n") == strlen(save_pointer);
         const char *image_socket = getenv("NIEVES_IMAGE_SOCKET");
         pid_t hidden_child = 0;
-        int graphical = image_socket != NULL && image_socket[0] != '\0' && isatty(STDOUT_FILENO);
+        int graphical = nieves_instance_available() && isatty(STDOUT_FILENO);
         int status;
 
         if (is_clear && graphical && isatty(STDIN_FILENO)) {

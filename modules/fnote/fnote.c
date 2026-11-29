@@ -1,5 +1,6 @@
 #include "cmd.h"
 #include "fnote.h"
+#include "instance_ipc.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -16,27 +17,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static gboolean open_graphical(const char *socket_path, const char *cwd, const char *path, gboolean capture)
+static gboolean open_graphical(const char *cwd, const char *path, gboolean capture)
 {
-    struct sockaddr_un destination = {0}, local = {0};
-    struct pollfd input;
     char *request = g_strconcat(path != NULL ? (capture ? "note capture=" : "note file=") : "note cwd=", path != NULL ? path : cwd, NULL);
     int descriptor = -1, acknowledged = 0;
-    if (strlen(socket_path) >= sizeof(destination.sun_path) || strlen(request) >= 4096) goto done;
-    descriptor = socket(AF_UNIX, SOCK_DGRAM, 0);
-    if (descriptor < 0) goto done;
-    local.sun_family = AF_UNIX;
-    if (bind(descriptor, (struct sockaddr *)&local, offsetof(struct sockaddr_un, sun_path)) != 0) goto done;
-    destination.sun_family = AF_UNIX;
-    g_strlcpy(destination.sun_path, socket_path, sizeof(destination.sun_path));
-    if (connect(descriptor, (struct sockaddr *)&destination, sizeof(destination)) != 0 ||
-        send(descriptor, request, strlen(request), MSG_DONTWAIT) != (ssize_t)strlen(request)) goto done;
-    input.fd = descriptor;
-    input.events = POLLIN;
-    input.revents = 0;
-    if (poll(&input, 1, 1500) <= 0 ||
-        recv(descriptor, &acknowledged, sizeof(acknowledged), 0) != (ssize_t)sizeof(acknowledged)) acknowledged = 0;
-done:
+    descriptor = nieves_instance_connect();
+    if (descriptor < 0 || nieves_instance_send(descriptor, request, strlen(request), MSG_DONTWAIT, -1) != (ssize_t)strlen(request) ||
+        nieves_instance_receive(descriptor, &acknowledged, sizeof(acknowledged), 1500) != (ssize_t)sizeof(acknowledged)) acknowledged = 0;
     if (descriptor >= 0) close(descriptor);
     g_free(request);
     return acknowledged == 1;
@@ -220,9 +207,8 @@ static char *reserve_note(const char *directory, const char *title)
 
 static gboolean open_saved_note(const char *cwd, const char *path)
 {
-    const char *socket_path = g_getenv("NIEVES_IMAGE_SOCKET");
-    if (socket_path != NULL && *socket_path != '\0') {
-        if (open_graphical(socket_path, cwd, path, FALSE)) return TRUE;
+    if (nieves_instance_available()) {
+        if (open_graphical(cwd, path, FALSE)) return TRUE;
         fprintf(stderr, "fnote: no se pudo abrir la nota en la ventana\n");
         return FALSE;
     }
@@ -492,8 +478,8 @@ static int capture_command(const char *command, const char *title, gboolean open
         goto done;
     }
     saved = TRUE;
-    if (open_note && g_getenv("NIEVES_IMAGE_SOCKET") != NULL && *g_getenv("NIEVES_IMAGE_SOCKET") != '\0') {
-        graphical_open = open_graphical(g_getenv("NIEVES_IMAGE_SOCKET"), cwd, path, TRUE);
+    if (open_note && nieves_instance_available()) {
+        graphical_open = open_graphical(cwd, path, TRUE);
         if (!graphical_open) {
             fprintf(stderr, "fnote: no se pudo abrir la captura en la ventana\n");
             failed = TRUE;
@@ -623,8 +609,7 @@ capture_streams:
             saved = TRUE;
             finished = TRUE;
             fprintf(stderr, "fnote: nota guardada en %s%s\n", path, truncated ? " (salida truncada)" : "");
-            if (open_note && !graphical_open &&
-                (g_getenv("NIEVES_IMAGE_SOCKET") == NULL || *g_getenv("NIEVES_IMAGE_SOCKET") == '\0')) {
+            if (open_note && !graphical_open && !nieves_instance_available()) {
                 const char *editor = g_getenv("EDITOR");
                 printf("%s\n", path);
                 if (editor != NULL && *editor != '\0' && edit_external(cwd, path) != 0) failed = TRUE;
@@ -824,8 +809,8 @@ int fnote_run(int argc, char **argv, const Theme *theme)
             goto done;
         }
     }
-    if (g_getenv("NIEVES_IMAGE_SOCKET") != NULL && *g_getenv("NIEVES_IMAGE_SOCKET") != '\0') {
-        if (open_graphical(g_getenv("NIEVES_IMAGE_SOCKET"), cwd, path, FALSE)) result = 0;
+    if (nieves_instance_available()) {
+        if (open_graphical(cwd, path, FALSE)) result = 0;
         else fprintf(stderr, "fnote: no se pudo abrir la nota en la ventana\n");
         goto done;
     }
