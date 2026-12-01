@@ -1,4 +1,5 @@
 import fcntl
+import base64
 import os
 import pty
 import re
@@ -9,12 +10,13 @@ import struct
 import subprocess
 import tempfile
 import termios
+import time
 import unittest
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ANSI = re.compile(rb"\x1b\[[0-9;]*[A-Za-z]")
+ANSI = re.compile(rb"\x1b(?:\[[0-9;]*[A-Za-z]|\]133;[ACD](?:;[0-9]+)?\x07)")
 
 
 class CompletionTests(unittest.TestCase):
@@ -38,8 +40,9 @@ class CompletionTests(unittest.TestCase):
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 200, 1600, 480))
         environment = os.environ.copy()
         environment.pop("XDG_CONFIG_HOME", None)
+        environment.pop("XDG_STATE_HOME", None)
         environment.pop("NIEVES_PROFILE", None)
-        environment.update(HOME=str(self.directory), PATH=str(self.bin_directory))
+        environment.update(HOME=str(self.directory), PATH=str(self.bin_directory), EDITOR="/bin/true")
         self.process = subprocess.Popen(
             [str(ROOT / "build/nieves-shell")],
             cwd=self.directory,
@@ -68,6 +71,230 @@ class CompletionTests(unittest.TestCase):
     def send(self, value):
         os.write(self.master, value)
         return self.read_output()
+
+    def test_command_emits_osc_133(self):
+        output = self.send(b"/bin/true\r")
+        self.assertRegex(output, rb"\x1b\]133;C\x07.*\x1b\]133;D;0\x07.*\x1b\]133;A\x07")
+        output = self.send(b"/bin/false\r")
+        self.assertRegex(output, rb"\x1b\]133;C\x07.*\x1b\]133;D;1\x07.*\x1b\]133;A\x07")
+        output = self.send(b" \r")
+        self.assertNotIn(b"\x1b]133;C\x07", output)
+        self.assertNotIn(b"\x1b]133;D;", output)
+        self.assertIn(b"\x1b]133;A\x07", output)
+
+    def test_noninteractive_shell_does_not_emit_osc_133(self):
+        environment = os.environ.copy()
+        environment.pop("NIEVES_PROFILE", None)
+        environment.update(HOME=str(self.directory), PATH=str(self.bin_directory))
+        result = subprocess.run([str(ROOT / "build/nieves-shell")], cwd=self.directory,
+                                env=environment, input=b"/bin/true\n", capture_output=True, check=True)
+        self.assertNotIn(b"\x1b]133;", result.stdout)
+
+    def test_z_counts_successful_visits_and_jumps(self):
+        spaced = self.directory / "photo folder"
+        spaced.mkdir()
+        self.send(b"cd 'photo folder'\r")
+        self.send(b"cd ..\r")
+        self.send(b"cd 'photo folder'\r")
+        self.send(b"cd missing\r")
+        visits = self.directory / ".local/state/nieves-terminal/directories"
+        with visits.open("a", encoding="ascii") as history:
+            history.write(f"{int(time.time()) - 7200} {base64.b64encode(b'/old/only').decode()}\n")
+        output = ANSI.sub(b"", self.send(b"z 1h\r"))
+        self.assertIn(b"1  (2 visitas)  " + os.fsencode(spaced), output)
+        self.assertNotIn(b"missing", output)
+        self.assertNotIn(b"/old/only", output)
+        self.assertEqual(visits.stat().st_mode & 0o777, 0o600)
+        self.assertIn(b"\x1b]133;D;1\x07", self.send(b"z 9\r"))
+        self.send(b"cd /\r")
+        output = ANSI.sub(b"", self.send(b"z phtfldr\r"))
+        self.assertIn(os.fsencode(spaced), output)
+        output = ANSI.sub(b"", self.send(b"/bin/pwd\r"))
+        self.assertIn(os.fsencode(spaced), output)
+
+    def test_cd_option_terminator(self):
+        target = self.directory / "-l"
+        target.mkdir()
+        self.assertIn(b"\x1b]133;D;2\x07", self.send(b"cd -l\r"))
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b"cd -- -l\r"))
+        self.assertIn(os.fsencode(target), ANSI.sub(b"", self.send(b"/bin/pwd\r")))
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b"cd --\r"))
+        self.assertIn(os.fsencode(self.directory), ANSI.sub(b"", self.send(b"/bin/pwd\r")))
+
+    def test_z_numbered_lists_help_and_selection(self):
+        alpha = self.directory / "alpha directory"
+        beta = self.directory / "beta directory"
+        alpha.mkdir()
+        beta.mkdir()
+        visits = self.directory / ".local/state/nieves-terminal/directories"
+        visits.parent.mkdir(parents=True)
+        now = int(time.time())
+        encode = lambda path: base64.b64encode(os.fsencode(path)).decode()
+        visits.write_text(f"{now} {encode(alpha)}\n{now} {encode(alpha)}\n{now} {encode(beta)}\n"
+                          f"{now - 7200} {encode('/old/only')}\n", encoding="ascii")
+        help_output = self.send(b"z -h\r")
+        self.assertIn(b"z NUMBER", help_output)
+        self.assertIn(b"\x1b]133;D;0\x07", help_output)
+        output = ANSI.sub(b"", self.send(b"z 1h\r"))
+        self.assertIn(b"1  (2 visitas)  " + os.fsencode(alpha), output)
+        self.assertIn(b"2  (1 visita)  " + os.fsencode(beta), output)
+        self.assertNotIn(b"/old/only", output)
+        with visits.open("a", encoding="ascii") as history:
+            history.write(f"{now} {encode(beta)}\n{now} {encode(beta)}\n{now} {encode(beta)}\n")
+        self.assertIn(os.fsencode(alpha), ANSI.sub(b"", self.send(b"z 1\r")))
+        self.assertIn(os.fsencode(alpha), ANSI.sub(b"", self.send(b"/bin/pwd\r")))
+        output = ANSI.sub(b"", self.send(b"z -l 1h\r"))
+        self.assertIn(b"1  (4 visitas)  " + os.fsencode(beta), output)
+        self.assertIn(os.fsencode(alpha), ANSI.sub(b"", self.send(b"z 2\r")))
+        self.assertIn(os.fsencode(alpha), ANSI.sub(b"", self.send(b"/bin/pwd\r")))
+        self.assertIn(b"\x1b]133;D;2\x07", self.send(b"z 0\r"))
+        self.assertIn(b"\x1b]133;D;1\x07", self.send(b"z 99\r"))
+        self.assertIn(b"\x1b]133;D;2\x07", self.send(b"z -unknown\r"))
+
+    def test_z_selection_errors_and_numeric_search(self):
+        visits = self.directory / ".local/state/nieves-terminal/directories"
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b"z --help\r"))
+        self.assertFalse(visits.exists())
+        self.assertIn(b"\x1b]133;D;1\x07", self.send(b"z 1\r"))
+        numeric = self.directory / "12345"
+        numeric.mkdir()
+        visits.parent.mkdir(parents=True, exist_ok=True)
+        encoded = base64.b64encode(os.fsencode(numeric)).decode()
+        visits.write_text(f"{int(time.time())} {encoded}\n", encoding="ascii")
+        self.assertIn(os.fsencode(numeric), ANSI.sub(b"", self.send(b"z 1\r")))
+        self.assertIn(os.fsencode(numeric), ANSI.sub(b"", self.send(b"/bin/pwd\r")))
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b"z -- 12345\r"))
+        self.send(b"z -l\r")
+        self.send(b"cd /\r")
+        numeric.rmdir()
+        self.assertIn(b"\x1b]133;D;1\x07", self.send(b"z 1\r"))
+        for command in (b"z -o\r", b"z -o abc\r", b"z 999999999999999999999999\r", b"z -- ''\r"):
+            self.assertIn(b"\x1b]133;D;2\x07", self.send(command))
+        visits.unlink()
+        self.assertIn(b"no hay directorios registrados", self.send(b"z -l\r"))
+        self.assertIn(b"\x1b]133;D;1\x07", self.send(b"z 1\r"))
+
+    def test_z_expires_old_visits_and_records_successful_jumps(self):
+        target = self.directory / "target folder"
+        target.mkdir()
+        visits = self.directory / ".local/state/nieves-terminal/directories"
+        visits.parent.mkdir(parents=True)
+        now = int(time.time())
+        encoded = base64.b64encode(os.fsencode(target)).decode()
+        expired = f"{now - 86401} {encoded}\n"
+        recent = f"{now - 60} {encoded}\n"
+        visits.write_text(expired + recent + expired, encoding="ascii")
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b"z -h\r"))
+        self.assertEqual(visits.read_text(encoding="ascii"), expired + recent + expired)
+        output = ANSI.sub(b"", self.send(b"z\r"))
+        self.assertEqual(visits.read_text(encoding="ascii"), recent)
+        self.assertIn(b"1  (1 visita)  " + os.fsencode(target), output)
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b"z 1\r"))
+        self.assertEqual(len(visits.read_text(encoding="ascii").splitlines()), 2)
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b"z trgt\r"))
+        self.assertEqual(len(visits.read_text(encoding="ascii").splitlines()), 3)
+        self.assertIn(b"\x1b]133;D;1\x07", self.send(b"z not-found\r"))
+        self.assertEqual(len(visits.read_text(encoding="ascii").splitlines()), 3)
+        output = ANSI.sub(b"", self.send(b"z -l\r"))
+        self.assertIn(b"1  (3 visitas)  " + os.fsencode(target), output)
+        visits.write_text(expired, encoding="ascii")
+        self.assertIn(b"\x1b]133;D;1\x07", self.send(b"z 1\r"))
+        self.assertEqual(visits.read_text(encoding="ascii"), "")
+
+    def test_z_concurrent_cleanup_and_jumps(self):
+        target = self.directory / "target"
+        target.mkdir()
+        visits = self.directory / ".local/state/nieves-terminal/directories"
+        visits.parent.mkdir(parents=True)
+        now = int(time.time())
+        encoded = base64.b64encode(os.fsencode(target)).decode()
+        visits.write_text(f"{now - 86401} {encoded}\n{now} {encoded}\n", encoding="ascii")
+        environment = os.environ.copy()
+        for name in ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "NIEVES_PROFILE"):
+            environment.pop(name, None)
+        environment.update(HOME=str(self.directory), PATH=str(self.bin_directory))
+        processes = [subprocess.Popen([str(ROOT / "build/nieves-shell")], cwd=self.directory,
+                                      env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE) for _ in range(4)]
+        with visits.open("r+") as locked:
+            fcntl.flock(locked, fcntl.LOCK_EX)
+            for process in processes:
+                process.stdin.write(b"z -- target\n" * 20)
+                process.stdin.close()
+                process.stdin = None
+            fcntl.flock(locked, fcntl.LOCK_UN)
+        for process in processes:
+            stdout, stderr = process.communicate(timeout=15)
+            self.assertEqual(process.returncode, 0, (stdout, stderr))
+        records = visits.read_text(encoding="ascii").splitlines()
+        self.assertEqual(len(records), 81)
+        self.assertTrue(all(record.split(" ", 1)[1] == encoded for record in records))
+        self.assertTrue(all(int(record.split(" ", 1)[0]) >= now - 60 for record in records))
+
+    def test_indicator_color_warning(self):
+        (self.directory / "theme.conf").write_text(
+            "tab_indicator_color=#ff0001\nstatus_error_color=red\n", encoding="utf-8"
+        )
+        environment = os.environ.copy()
+        environment.pop("NIEVES_PROFILE", None)
+        environment.update(HOME=str(self.directory), PATH=str(self.bin_directory))
+        result = subprocess.run([str(ROOT / "build/nieves-shell")], cwd=self.directory,
+                                env=environment, input=b"", capture_output=True, check=True)
+        self.assertIn(b"tab_indicator_color es similar a status_error_color", result.stderr)
+
+    def test_nt_runs_external_launcher(self):
+        (self.bin_directory / "nt").symlink_to("/usr/bin/true")
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b"nt\r"))
+        self.assertIn(b"\x1b]133;D;1\x07", self.send(b"nt --reload\r"))
+
+    def test_fnote_capture_from_shell(self):
+        config = self.directory / ".config/nieves-terminal/nieves.conf"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(f"fnote_dir = {self.directory}\n", encoding="utf-8")
+        output = self.send(b'fnote --run "printf capture-pty; exit 7"\r')
+        self.assertIn(b"\x1b]133;D;7\x07", output)
+        note_directory = self.directory / (self.directory.name + "-fnote")
+        notes = list(note_directory.glob("*.md"))
+        self.assertEqual(len(notes), 1)
+        contents = notes[0].read_text(encoding="utf-8")
+        self.assertIn(f"<!-- fnote: {self.directory} -->", contents)
+        self.assertIn("- inicio: ", contents)
+        self.assertIn("✗ código 7", contents)
+        self.assertIn("capture-pty", contents)
+        output = ANSI.sub(b"", self.send(b"fnote -f capture-pty\r"))
+        self.assertRegex(output, rb"1:\d+: capture-pty")
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b'fnote -c "notas rapidas"\r'))
+        self.assertTrue((note_directory / "notas rapidas.md").is_file())
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b'fnote --run "printf named-capture" -c node\r'))
+        self.assertIn("named-capture", (note_directory / "node.md").read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(shutil.which("pdftoppm"), "Poppler no está instalado")
+    def test_preview_renders_pdf(self):
+        (self.bin_directory / "pdftoppm").symlink_to(shutil.which("pdftoppm"))
+        objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 50 50] /Contents 4 0 R >>",
+            b"<< /Length 0 >>\nstream\n\nendstream",
+        ]
+        pdf = bytearray(b"%PDF-1.4\n")
+        offsets = [0]
+        for index, content in enumerate(objects, 1):
+            offsets.append(len(pdf))
+            pdf.extend(f"{index} 0 obj\n".encode() + content + b"\nendobj\n")
+        xref = len(pdf)
+        pdf.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode())
+        for offset in offsets[1:]:
+            pdf.extend(f"{offset:010d} 00000 n \n".encode())
+        pdf.extend(f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+        (self.directory / "page.pdf").write_bytes(pdf)
+        output = self.send(b"preview -- ~/page.pdf\r")
+        self.assertIn(b"\x1b]133;D;0\x07", output)
+        self.assertIn("▀".encode(), output)
+        (self.bin_directory / "pdftoppm").unlink()
+        output = self.send(b"preview page.pdf\r")
+        self.assertIn(b"\x1b]133;D;1\x07", output)
+        self.assertIn(b"no se pudo convertir el PDF", output)
 
     @unittest.skipUnless(shutil.which("git"), "git no está instalado")
     def test_prompt_shows_current_git_branch_in_subdirectories(self):
@@ -135,19 +362,160 @@ class CompletionTests(unittest.TestCase):
         subprocess.run([git, "-C", str(repository / "module"), "add", "tracked"], check=True)
         self.assertIn(b"(subbranch*)", ANSI.sub(b"", self.send(b"\r")))
 
-    def test_prompt_exit_status_and_duration(self):
-        output = ANSI.sub(b"", self.send(b"/bin/sh -c 'exit 37'\r"))
-        self.assertRegex(output, rb"\[\xe2\x9c\x97 37 \xc2\xb7 [0-9]+\.[0-9]s\]")
-        output = ANSI.sub(b"", self.send(b"cd /does-not-exist-nieves\r"))
-        self.assertRegex(output, rb"\[\xe2\x9c\x97 1 \xc2\xb7 [0-9]+\.[0-9]s\]")
-        output = ANSI.sub(b"", self.send(b"icat nonexistent.png\r"))
-        self.assertRegex(output, rb"\[\xe2\x9c\x97 1 \xc2\xb7 [0-9]+\.[0-9]s\]")
-        output = ANSI.sub(b"", self.send(b"/bin/sh -c 'kill -TERM $$'\r"))
-        self.assertRegex(output, rb"\[\xe2\x9c\x97 143 \xc2\xb7 [0-9]+\.[0-9]s\]")
-        output = ANSI.sub(b"", self.send(b"/bin/sleep 0.2\r"))
-        self.assertRegex(output, rb"\[\xe2\x9c\x93 0 \xc2\xb7 0\.[2-9]s\]")
+    @unittest.skipUnless(shutil.which("git"), "git no está instalado")
+    def test_prompt_git_ahead_behind(self):
+        git = shutil.which("git")
+        (self.bin_directory / "git").symlink_to(git)
+
+        def run_git(*arguments):
+            subprocess.run([git, "-C", str(self.directory), *arguments], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def commit(message):
+            run_git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                    "commit", "-q", "--allow-empty", "-m", message)
+
+        def prompt():
+            return ANSI.sub(b"", self.send(b"\r")).split(b"\r\n")[-1]
+
+        run_git("init", "-q", "-b", "main")
+        commit("initial")
+        self.assertIn(b"(main)", prompt())
+        run_git("branch", "upstream")
+        run_git("branch", "--set-upstream-to=upstream", "main")
+        self.assertIn(b"(main)", prompt())
+        commit("ahead")
+        self.assertIn("(main ↑1)".encode(), prompt())
+        run_git("checkout", "-q", "upstream")
+        run_git("branch", "--set-upstream-to=main", "upstream")
+        self.assertIn("(upstream ↓1)".encode(), prompt())
+        commit("behind")
+        run_git("checkout", "-q", "main")
+        self.assertIn("(main ↑1 ↓1)".encode(), prompt())
+        config = self.directory / ".config" / "nieves-terminal"
+        config.mkdir(parents=True)
+        (config / "theme.conf").write_text(
+            "git_show_dirty=true\ngit_branch_color=blue\ngit_ahead_color=red\ngit_behind_color=cyan\n",
+            encoding="utf-8",
+        )
+        output = self.send(b"profile -p config\r")
+        self.assertIn("(main* ↑1 ↓1)".encode(), ANSI.sub(b"", output))
+        self.assertIn(b"\x1b[31m" + " ↑1".encode(), output)
+        self.assertIn(b"\x1b[36m" + " ↓1".encode(), output)
+        (config / "theme.conf").write_text("git_show_ahead_behind=false\n", encoding="utf-8")
+        self.assertIn(b"(main)", ANSI.sub(b"", self.send(b"profile -p config\r")))
+        (config / "theme.conf").write_text("git_show_ahead_behind=true\n", encoding="utf-8")
+        self.send(b"profile -p config\r")
+        run_git("checkout", "-q", "upstream")
+        run_git("branch", "--set-upstream-to=main", "upstream")
+        self.assertIn("(upstream ↑1 ↓1)".encode(), prompt())
+        run_git("checkout", "-q", "--detach")
+        detached = prompt()
+        self.assertNotIn("↑".encode(), detached)
+        self.assertNotIn("↓".encode(), detached)
+
+    def test_prompt_git_queries_share_deadline(self):
+        git = self.bin_directory / "git"
+        def fake_git(count_delay):
+            git.write_text(
+                "#!/bin/sh\ncase \"$1\" in\n"
+                "symbolic-ref) printf 'main\\n';;\n"
+                "--no-optional-locks) /bin/sleep 0.12;;\n"
+                f"rev-list) /bin/sleep {count_delay}; printf '1\\t1\\n';;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+
+        fake_git("0.16")
+        git.chmod(0o755)
+        config = self.directory / ".config" / "nieves-terminal"
+        config.mkdir(parents=True)
+        (config / "theme.conf").write_text("git_show_dirty=true\n", encoding="utf-8")
+        started = time.monotonic()
+        output = ANSI.sub(b"", self.send(b"profile -p config\r"))
+        self.assertLess(time.monotonic() - started, 1.2)
+        self.assertIn(b"(main)", output)
+        self.assertNotIn("↑".encode(), output)
+        git.write_text("#!/bin/sh\n/bin/sleep 5\n", encoding="utf-8")
+        started = time.monotonic()
+        output = ANSI.sub(b"", self.send(b"\r").split(b"\x1b[?2004h")[-1])
+        self.assertLess(time.monotonic() - started, 1.2)
+        self.assertNotIn(b"(main)", output)
+        self.assertNotIn("↓".encode(), output)
+        fake_git("5")
+        started = time.monotonic()
         output = ANSI.sub(b"", self.send(b"\r"))
-        self.assertRegex(output, rb"\[\xe2\x9c\x93 0 \xc2\xb7 0\.[2-9]s\]")
+        self.assertLess(time.monotonic() - started, 1.2)
+        self.assertIn(b"(main)", output)
+        self.assertNotIn("↑".encode(), output)
+
+    def test_prompt_exit_status_and_duration(self):
+        def prompt(command):
+            return self.send(command + b"\r").split(b"\x1b[?2004h")[-1]
+
+        self.assertIn("[✗ 37]".encode(), ANSI.sub(b"", prompt(b"/bin/sh -c 'exit 37'")))
+        self.assertIn("[✗ 1]".encode(), ANSI.sub(b"", prompt(b"cd /does-not-exist-nieves")))
+        self.assertIn("[✗ 1]".encode(), ANSI.sub(b"", prompt(b"alias -i noexiste")))
+        prompt(b'alias -c fallo "/bin/sh -c \'exit 23\'"')
+        self.assertIn("[✗ 23]".encode(), ANSI.sub(b"", prompt(b"fallo")))
+        self.assertIn("[✗ 130]".encode(), ANSI.sub(b"", prompt(b"/bin/sh -c 'exit 130'")))
+        for signal_name in ("INT", "TERM", "SEGV", "KILL"):
+            command = f"kill -{signal_name} $$".encode()
+            self.assertIn(f"[✗ {signal_name}]".encode(), ANSI.sub(b"", prompt(command)))
+        self.assertNotIn("[✗".encode(), ANSI.sub(b"", prompt(b"")))
+        self.assertNotIn("[✓".encode(), ANSI.sub(b"", prompt(b"/bin/true")))
+
+        config = self.directory / ".config" / "nieves-terminal"
+        config.mkdir(parents=True, exist_ok=True)
+        (config / "theme.conf").write_text(
+            "status_min_duration=0.1\nstatus_ok_color=cyan\nstatus_error_color=#123456\n", encoding="utf-8"
+        )
+        prompt(b"profile -p config")
+        output = prompt(b"/bin/sleep 0.2")
+        self.assertRegex(output, rb"\x1b\[36m ?\[\xe2\x9c\x93 0\.[2-9]s\]")
+        output = prompt(b"/bin/sh -c '/bin/sleep 0.2; exit 7'")
+        self.assertRegex(output, rb"\x1b\[38;2;18;52;86m ?\[\xe2\x9c\x97 7 \xc2\xb7 0\.[2-9]s\]")
+        (config / "theme.conf").write_text("status_show=false\n", encoding="utf-8")
+        prompt(b"profile -p config")
+        self.assertNotIn("[✗".encode(), ANSI.sub(b"", prompt(b"/bin/false")))
+
+    def test_prompt_interrupts_foreground_process(self):
+        child, master = pty.fork()
+        if child == 0:
+            os.chdir(self.directory)
+            environment = os.environ.copy()
+            environment.update(HOME=str(self.directory), PATH=str(self.bin_directory))
+            environment.pop("NIEVES_PROFILE", None)
+            environment.pop("XDG_CONFIG_HOME", None)
+            os.execve(str(ROOT / "build/nieves-shell"), ["nieves-shell"], environment)
+
+        def read_until(marker):
+            output = bytearray()
+            deadline = time.monotonic() + 5
+            while marker not in output and time.monotonic() < deadline:
+                if select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+                    output.extend(os.read(master, 65536))
+            self.assertIn(marker, output)
+            return bytes(output)
+
+        try:
+            read_until(b"\x1b[?2004h")
+            os.write(master, b"/bin/sh -c 'printf READY; exec /bin/sleep 10'\r")
+            read_until(b"\x1b]133;C\x07READY")
+            os.write(master, b"\x03")
+            output = read_until(b"\x1b[?2004h")
+            output += self.read_pty_prompt(master)
+            self.assertIn("[✗ INT]".encode(), ANSI.sub(b"", output))
+        finally:
+            os.kill(child, 9)
+            os.waitpid(child, 0)
+            os.close(master)
+
+    def read_pty_prompt(self, master):
+        output = bytearray()
+        while select.select([master], [], [], 0.3)[0]:
+            output.extend(os.read(master, 65536))
+        return bytes(output)
 
     @unittest.skipUnless(shutil.which("git"), "git no está instalado")
     def test_prompt_git_rebase_conflict(self):
@@ -173,6 +541,86 @@ class CompletionTests(unittest.TestCase):
         output = ANSI.sub(b"", self.send(b"cd photos\r"))
         self.assertIn(b" (" + commit + b") ", output)
 
+    def test_control_arrows_move_between_words(self):
+        self.send(b"/bin/echo uno   dos tres")
+        self.send(b"\x1b[1;5DX\x1b[1;5D\x1b[1;5DY\x1b[1;5CZ")
+        output = ANSI.sub(b"", self.send(b"\r"))
+        self.assertIn(b"\x1b[?2004luno YdosZ Xtres\r\n", output)
+        self.assertNotIn(b"5D", output)
+        self.assertNotIn(b"5C", output)
+
+    def test_control_arrows_handle_boundaries_and_utf8(self):
+        for left, right in ((b"\x1b[1;5D", b"\x1b[1;5C"), (b"\x1b[5D", b"\x1b[5C")):
+            with self.subTest(left=left, right=right):
+                self.send("/bin/echo   café   dos".encode("utf-8"))
+                self.send(b"\x1b[1~" + left + right + right + b"!" + right + b"?" + right)
+                output = ANSI.sub(b"", self.send(b"\r"))
+                self.assertIn(b"\x1b[?2004lcaf\xc3\xa9! dos?\r\n", output)
+
+    def test_modified_arrow_sequences_do_not_insert_text(self):
+        self.send(b"/bin/echo ok")
+        output = ANSI.sub(b"", self.send(b"\x1b[1;2D\r"))
+        self.assertIn(b"\x1b[?2004lok\r\n", output)
+
+    def test_control_delete_removes_next_word_and_preserves_suffix(self):
+        self.send(b"/bin/echo uno   dos tres")
+        self.send(b"\x01" + b"\x1b[C" * 10)
+        output = ANSI.sub(b"", self.send(b"\x1b[3;5~"))
+        self.assertIn(b"/bin/echo    dos tres", output)
+        output = ANSI.sub(b"", self.send(b"\x1b[3;5~"))
+        self.assertIn(b"/bin/echo  tres", output)
+        self.send(b"\x05")
+        output = ANSI.sub(b"", self.send(b"\x1b[3;5~!\r"))
+        self.assertIn(b"\x1b[?2004ltres!\r\n", output)
+        self.send(b"/bin/echo abc")
+        self.send(b"\x01" + b"\x1b[C" * 10)
+        output = ANSI.sub(b"", self.send(b"\x1b[3~\r"))
+        self.assertIn(b"\x1b[?2004lbc\r\n", output)
+        self.send("/bin/echo café fin".encode("utf-8"))
+        self.send(b"\x01" + b"\x1b[C" * 10)
+        output = ANSI.sub(b"", self.send(b"\x1b[3;2~\x1b[3;5~\r"))
+        self.assertIn(b"\x1b[?2004lfin\r\n", output)
+
+    def test_control_backspace_removes_previous_word_and_preserves_suffix(self):
+        self.send(b"/bin/echo uno   dos tres")
+        self.send(b"\x01" + b"\x1b[C" * 19)
+        output = ANSI.sub(b"", self.send(b"\x08"))
+        self.assertIn(b"/bin/echo uno    tres", output)
+        output = ANSI.sub(b"", self.send(b"\x17"))
+        self.assertIn(b"/bin/echo  tres", output)
+        output = ANSI.sub(b"", self.send(b"\r"))
+        self.assertIn(b"\x1b[?2004ltres\r\n", output)
+        self.send(b"/bin/echo abc")
+        output = ANSI.sub(b"", self.send(b"\x7f\r"))
+        self.assertIn(b"\x1b[?2004lab\r\n", output)
+        self.send(b"/bin/stty erase '^H'\r")
+        self.send(b"/bin/echo uno dos")
+        output = ANSI.sub(b"", self.send(b"\x08"))
+        self.assertIn(b"/bin/echo uno do", output)
+        output = ANSI.sub(b"", self.send(b"\x7f\r"))
+        self.assertIn(b"\x1b[?2004luno\r\n", output)
+
+    def test_alias_completion_updates_and_deduplicates(self):
+        self.send(b'alias -c conectar_vpn "/bin/true"\r')
+        output = ANSI.sub(b"", self.send(b"conec\t"))
+        self.assertIn(b"conectar_vpn", output)
+        self.send(b"\x15/bin/echo conec")
+        self.assertNotIn(b"conectar_vpn", ANSI.sub(b"", self.send(b"\t")))
+        self.send(b"\x15./conec")
+        self.assertNotIn(b"conectar_vpn", ANSI.sub(b"", self.send(b"\t")))
+        self.send(b"\x15/bin/true; conec")
+        self.assertIn(b"conectar_vpn", ANSI.sub(b"", self.send(b"\t")))
+        self.send(b"\x15")
+        self.send(b'alias -c demo-alpha "/bin/true"\r')
+        self.send(b'alias -c demo-extra "/bin/true"\r')
+        self.send(b"demo\t")
+        output = self.send(b"\t\t")
+        self.assertEqual(output.count(b"  demo-alpha"), 1)
+        self.assertIn(b"  demo-extra", output)
+        self.send(b"\x15alias -rm conectar_vpn\r")
+        output = ANSI.sub(b"", self.send(b"conec\t"))
+        self.assertNotIn(b"conectar_vpn", output)
+
     def test_internal_and_unique_executable(self):
         output = self.send(b"ic\t")
         self.assertIn(b"icat", ANSI.sub(b"", output))
@@ -187,7 +635,7 @@ class CompletionTests(unittest.TestCase):
         self.send(b"icat ph")
         output = self.send(b"\t")
         self.assertIn(b"icat photo", ANSI.sub(b"", output))
-        output = self.send(b"\t\t")
+        output = self.send(b"\t")
         self.assertIn(b"  photo-a.png", output)
         self.assertIn(b"  photo-b.png", output)
         self.assertIn(b"  photos/", output)
@@ -199,7 +647,7 @@ class CompletionTests(unittest.TestCase):
         self.send(b"demo")
         output = self.send(b"\t")
         self.assertIn(b"demo-", ANSI.sub(b"", output))
-        output = self.send(b"\t\t")
+        output = self.send(b"\t")
         self.assertIn(b"  demo-alpha", output)
         self.assertIn(b"  demo-beta", output)
         self.send(b"\x15")
@@ -438,6 +886,29 @@ class LsColorTests(unittest.TestCase):
         self.assertEqual((profiles / "outside.conf").read_text(),
                          (profiles / "inside.conf").read_text())
 
+    def test_status_settings_survive_profile_save(self):
+        (self.directory / "theme.conf").write_text(
+            "status_ok_color=cyan\nstatus_error_color=#123456\n"
+            "status_min_duration=0.25\nstatus_show=false\n", encoding="utf-8"
+        )
+        subprocess.run([str(ROOT / "build/nieves-shell"), "--save-profile", "status"],
+                       cwd=self.directory, env=self.environment, check=True, capture_output=True)
+        profile = (self.directory / ".config/nieves-terminal/profiles/status.conf").read_text()
+        for setting in ("status_ok_color=cyan", "status_error_color=#123456",
+                        "status_min_duration=0.25", "status_show=false"):
+            self.assertIn(setting + "\n", profile)
+
+    def test_profile_list_only_shows_available_config(self):
+        self.assertEqual(self.run_shell("profile -l").stdout.splitlines(), ["default"])
+        config = self.directory / "custom-config" / "nieves-terminal"
+        config.mkdir(parents=True)
+        self.environment["XDG_CONFIG_HOME"] = str(config.parent)
+        (config / "theme.conf").mkdir()
+        self.assertEqual(self.run_shell("profile -l").stdout.splitlines(), ["default"])
+        (config / "theme.conf").rmdir()
+        (config / "theme.conf").write_text("ls_directory_color=red\n", encoding="utf-8")
+        self.assertEqual(self.run_shell("profile -l").stdout.splitlines(), ["default", "config"])
+
     def test_profile_command_persists_and_updates_shell(self):
         config = self.directory / ".config" / "nieves-terminal"
         profiles = config / "profiles"
@@ -451,7 +922,7 @@ class LsColorTests(unittest.TestCase):
         self.assertTrue(self.run_shell("/usr/bin/printenv LS_COLORS").stdout.strip().endswith("di=00;36"))
         self.run_shell("profile -p config")
         self.assertTrue(self.run_shell("/usr/bin/printenv LS_COLORS").stdout.strip().endswith("di=00;31"))
-        result = self.run_shell("profile -p missing")
+        result = self.run_shell("profile --pick missing\n/bin/true")
         self.assertIn("no se pudo abrir el perfil", result.stderr)
         self.assertEqual((config / "selected-profile").read_text(), "config")
         self.run_shell("profile -p default")
@@ -499,18 +970,33 @@ class LsColorTests(unittest.TestCase):
         self.assertEqual(result.stderr, "")
         result = self.run_shell('alias -i entrar')
         self.assertIn("sin descripción", result.stdout)
-        self.run_shell('alias -c entrar "/bin/echo cambiado" "Nueva"')
+        result = self.run_shell('alias --create entrar "/bin/echo cambiado" "Nueva"\n/bin/true')
+        self.assertIn("--force", result.stderr)
+        self.assertIn("Comando: cd", self.run_shell('alias --info entrar').stdout)
+        result = self.run_shell('alias --create entrar "/bin/echo cambiado" "Nueva" --force')
+        self.assertEqual(result.returncode, 0, result.stderr)
         result = self.run_shell('alias -ed entrar ""\nalias -i entrar')
         self.assertIn("sin descripción", result.stdout)
         self.assertIn("/bin/echo cambiado", result.stdout)
         for operation in ('alias -c "../outside" "echo bad"', 'alias -c cd "echo bad"',
                           'alias -c bad ""', 'alias -ev missing "echo bad"',
                           'alias -ed missing bad', 'alias -rm missing', 'alias -c short'):
-            self.assertNotEqual(self.run_shell(operation).stderr, "", operation)
+            self.assertNotEqual(self.run_shell(operation + "\n/bin/true").stderr, "", operation)
         result = self.run_shell('alias -c uno dos\nalias -c dos uno\nuno\n/bin/echo siguiente')
         self.assertIn("expansión recursiva", result.stderr)
         self.assertIn("siguiente", result.stdout)
         self.assertNotIn("outside", self.run_shell("alias -l").stdout)
+
+    def test_alias_long_options(self):
+        result = self.run_shell('alias --create prueba "/bin/echo uno" "original"\n'
+                                'alias --edit-value prueba "/bin/echo dos"\n'
+                                'alias --edit-desc prueba "cambiada"\n'
+                                'alias --info prueba\nalias --list')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("/bin/echo dos", result.stdout)
+        self.assertIn("cambiada", result.stdout)
+        self.assertEqual(self.run_shell('alias --remove prueba').returncode, 0)
+        self.assertNotIn("prueba", self.run_shell('alias --list').stdout)
 
     def test_alias_config_paths_and_corruption(self):
         config = self.directory / "xdg"
@@ -656,7 +1142,8 @@ class LsColorTests(unittest.TestCase):
         (self.directory / "theme.conf").write_text(
             "ls_directory_color=cyan\nnormal_text_font_family=DejaVu Sans Mono\n"
             "normal_text_font_size=15\nwindow_width=1234\nwindow_height=700\n"
-            "git_branch_color=#719dcd\ngit_branch_font_weight=bold\ngit_show_dirty=true\n", encoding="utf-8"
+            "git_branch_color=#719dcd\ngit_branch_font_weight=bold\ngit_show_dirty=true\n"
+            "git_show_ahead_behind=false\ngit_ahead_color=red\ngit_behind_color=cyan\n", encoding="utf-8"
         )
         shell = str(ROOT / "build/nieves-shell")
         saved = subprocess.run([shell, "--save-profile", "work"], cwd=self.directory,
@@ -669,6 +1156,7 @@ class LsColorTests(unittest.TestCase):
         self.assertIn("window_width=1234\nwindow_height=700\n", contents)
         self.assertIn("git_branch_color=#719dcd\ngit_branch_font_weight=bold\n", contents)
         self.assertIn("git_show_dirty=true\n", contents)
+        self.assertIn("git_show_ahead_behind=false\ngit_ahead_color=red\ngit_behind_color=cyan\n", contents)
         self.assertEqual(profile.stat().st_mode & 0o777, 0o600)
         listed = subprocess.run([shell, "--list-profiles"], cwd=self.directory,
                                 env=self.environment, text=True, capture_output=True)

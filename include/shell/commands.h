@@ -3,6 +3,7 @@
 
 #include "theme.h"
 
-int shell_command_execute(char *line, Theme *theme, int *exit_status);
+int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_signal);
+int shell_execute_external(const char *line, const Theme *theme);
 
 #endif

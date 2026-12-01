@@ -21,6 +21,9 @@ package_for_module() {
         vte-2.91-gtk4) printf '%s' libvte-2.91-gtk4-dev ;;
         libpcre2-8) printf '%s' libpcre2-dev ;;
         gdk-pixbuf-2.0) printf '%s' libgdk-pixbuf-2.0-dev ;;
+        libsoup-3.0) printf '%s' libsoup-3.0-dev ;;
+        json-glib-1.0) printf '%s' libjson-glib-dev ;;
+        gtksourceview-5) printf '%s' libgtksourceview-5-dev ;;
         glib-2.0|gobject-2.0|gio-2.0) printf '%s' libglib2.0-dev ;;
         x11) printf '%s' libx11-dev ;;
         *) return 1 ;;
@@ -33,6 +36,9 @@ package_for_header() {
         vte/*) printf '%s' libvte-2.91-gtk4-dev ;;
         pcre2.h) printf '%s' libpcre2-dev ;;
         gdk-pixbuf/*) printf '%s' libgdk-pixbuf-2.0-dev ;;
+        libsoup/*) printf '%s' libsoup-3.0-dev ;;
+        json-glib/*) printf '%s' libjson-glib-dev ;;
+        gtksourceview/*) printf '%s' libgtksourceview-5-dev ;;
         glib.h|glib/*|glib-unix.h|gio/*|gobject/*) printf '%s' libglib2.0-dev ;;
         X11/*) printf '%s' libx11-dev ;;
         *) return 1 ;;
@@ -56,6 +62,10 @@ fi
 if ! command -v "$pkg_config" >/dev/null 2>&1; then
     missing+=("pkg-config no está disponible: $pkg_config")
     suggest_package pkg-config
+fi
+if ! command -v glib-compile-resources >/dev/null 2>&1; then
+    missing+=('glib-compile-resources no está disponible')
+    suggest_package libglib2.0-dev-bin
 fi
 if find tests -type f -name '*.py' -print -quit 2>/dev/null | grep -q . &&
     ! command -v python3 >/dev/null 2>&1; then

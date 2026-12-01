@@ -29,9 +29,12 @@ struct Preferences {
     GtkWidget *profile;
     GtkWidget *font;
     GtkWidget *error;
-    ColorControl colors[16];
+    GtkPicture *wallpaper_preview;
+    GtkWidget *wallpaper_file;
+    GtkWidget *wallpaper_mode;
+    ColorControl colors[16 + REQ_COLOR_COUNT];
     size_t color_count;
-    ValueControl values[9];
+    ValueControl values[15];
     size_t value_count;
     gboolean updating;
     gboolean font_valid;
@@ -50,8 +53,15 @@ static void refresh_preview(Preferences *preferences)
     Theme *theme = &preferences->draft;
     GString *text = g_string_new("\033[H\033[2J");
 
-    app_apply_terminal_theme(preferences->preview, theme);
-    gtk_widget_set_opacity(GTK_WIDGET(preferences->preview), (double)theme->window_opacity / 100.0);
+    if (preferences->state->preview_wallpaper != NULL) {
+        if (!preferences->state->preview_wallpaper(preferences->wallpaper_preview, preferences->preview, theme)) {
+            gtk_picture_set_paintable(preferences->wallpaper_preview, NULL);
+            g_object_set_data(G_OBJECT(preferences->preview), "nieves-wallpaper-active", NULL);
+            app_apply_terminal_theme(preferences->preview, theme);
+        }
+    }
+    else app_apply_terminal_theme(preferences->preview, theme);
+    gtk_widget_set_opacity(GTK_WIDGET(preferences->wallpaper_preview), (double)theme->window_opacity / 100.0);
     preview_color(text, theme->user_section_color, theme->user_section_bold, "usuario");
     preview_color(text, theme->arroba_section_color, 0, "@");
     preview_color(text, theme->host_section_color, theme->host_section_bold, "equipo");
@@ -113,6 +123,106 @@ static void value_changed(GtkWidget *widget, gpointer data)
     else
         *destination = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(widget));
     refresh_preview(control->preferences);
+}
+
+static const char *const wallpaper_modes[] = {"fill", "fit", "center", "tile", NULL};
+
+static void wallpaper_file_label(Preferences *preferences)
+{
+    char *label = *preferences->draft.wallpaper_path ? g_filename_display_basename(preferences->draft.wallpaper_path) : NULL;
+    gtk_button_set_label(GTK_BUTTON(preferences->wallpaper_file), label != NULL ? label : "Seleccionar archivo");
+    gtk_widget_set_tooltip_text(preferences->wallpaper_file, preferences->draft.wallpaper_path);
+    g_free(label);
+    if (preferences->draft.tab_opacity < 0) {
+        for (size_t index = 0; index < preferences->value_count; index++) {
+            ValueControl *control = &preferences->values[index];
+            if (control->offset == offsetof(Theme, tab_opacity)) {
+                gboolean updating = preferences->updating;
+                preferences->updating = TRUE;
+                gtk_spin_button_set_value(GTK_SPIN_BUTTON(control->widget), *preferences->draft.wallpaper_path ? 0 : 100);
+                preferences->updating = updating;
+                break;
+            }
+        }
+    }
+}
+
+static void wallpaper_mode_changed(GObject *object, GParamSpec *specification, gpointer data)
+{
+    Preferences *preferences = data;
+    guint selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(object));
+    (void)specification;
+    if (preferences->updating || selected >= G_N_ELEMENTS(wallpaper_modes) - 1) return;
+    g_strlcpy(preferences->draft.wallpaper_mode, wallpaper_modes[selected], sizeof(preferences->draft.wallpaper_mode));
+    refresh_preview(preferences);
+}
+
+static void wallpaper_file_selected(GtkWindow *window, GFile *file)
+{
+    Preferences *preferences = g_object_get_data(G_OBJECT(window), "preferences");
+    if (preferences != NULL && file != NULL && gtk_widget_get_visible(GTK_WIDGET(window))) {
+        char *path = file != NULL ? g_file_get_path(file) : NULL;
+        if (path != NULL && g_utf8_validate(path, -1, NULL) && strlen(path) < sizeof(preferences->draft.wallpaper_path) && strpbrk(path, "\r\n") == NULL) {
+            g_strlcpy(preferences->draft.wallpaper_path, path, sizeof(preferences->draft.wallpaper_path));
+            wallpaper_file_label(preferences);
+            refresh_preview(preferences);
+        }
+        g_free(path);
+    }
+}
+
+#if GTK_CHECK_VERSION(4, 10, 0)
+static void wallpaper_file_response(GObject *source, GAsyncResult *result, gpointer data)
+{
+    GWeakRef *reference = data;
+    GtkWindow *window = g_weak_ref_get(reference);
+    GFile *file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result, NULL);
+    if (window != NULL) {
+        wallpaper_file_selected(window, file);
+        g_object_unref(window);
+    }
+    g_clear_object(&file);
+    g_weak_ref_clear(reference);
+    g_free(reference);
+}
+#else
+static void wallpaper_file_response(GtkNativeDialog *dialog, int response, gpointer data)
+{
+    GtkWindow *window = data;
+    GFile *file = response == GTK_RESPONSE_ACCEPT ? gtk_file_chooser_get_file(GTK_FILE_CHOOSER(dialog)) : NULL;
+    wallpaper_file_selected(window, file);
+    g_clear_object(&file);
+    gtk_native_dialog_destroy(dialog);
+    g_object_unref(dialog);
+}
+#endif
+
+static void wallpaper_file_clicked(GtkButton *button, gpointer data)
+{
+    Preferences *preferences = data;
+    (void)button;
+#if GTK_CHECK_VERSION(4, 10, 0)
+    GtkFileDialog *dialog = gtk_file_dialog_new();
+    GWeakRef *reference = g_new0(GWeakRef, 1);
+    g_weak_ref_init(reference, preferences->window);
+    gtk_file_dialog_set_title(dialog, "Seleccionar fondo");
+    gtk_file_dialog_open(dialog, preferences->window, NULL, wallpaper_file_response, reference);
+    g_object_unref(dialog);
+#else
+    GtkFileChooserNative *dialog = gtk_file_chooser_native_new("Seleccionar fondo", preferences->window,
+        GTK_FILE_CHOOSER_ACTION_OPEN, "Seleccionar", "Cancelar");
+    g_signal_connect_object(dialog, "response", G_CALLBACK(wallpaper_file_response), preferences->window, 0);
+    gtk_native_dialog_show(GTK_NATIVE_DIALOG(dialog));
+#endif
+}
+
+static void wallpaper_clear_clicked(GtkButton *button, gpointer data)
+{
+    Preferences *preferences = data;
+    (void)button;
+    preferences->draft.wallpaper_path[0] = '\0';
+    wallpaper_file_label(preferences);
+    refresh_preview(preferences);
 }
 
 static void font_changed(GtkWidget *button, gpointer data)
@@ -254,11 +364,17 @@ static void sync_controls(Preferences *preferences)
     for (index = 0; index < preferences->value_count; index++) {
         ValueControl *control = &preferences->values[index];
         int value = *(int *)((char *)&preferences->draft + control->offset);
+        if (control->offset == offsetof(Theme, tab_opacity) && value < 0)
+            value = preferences->draft.wallpaper_path[0] != '\0' ? 0 : 100;
         if (GTK_IS_CHECK_BUTTON(control->widget))
             gtk_check_button_set_active(GTK_CHECK_BUTTON(control->widget), value);
         else
             gtk_spin_button_set_value(GTK_SPIN_BUTTON(control->widget), value);
     }
+    wallpaper_file_label(preferences);
+    for (index = 0; wallpaper_modes[index] != NULL; index++)
+        if (strcmp(preferences->draft.wallpaper_mode, wallpaper_modes[index]) == 0) break;
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(preferences->wallpaper_mode), (guint)index);
     pango_font_description_set_family(font, preferences->draft.font_family);
     pango_font_description_set_size(font, preferences->draft.font_size * PANGO_SCALE);
     pango_font_description_set_weight(font, preferences->draft.font_bold ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL);
@@ -299,6 +415,10 @@ static void apply_clicked(GtkButton *button, gpointer data)
         gtk_label_set_text(GTK_LABEL(preferences->error), "Elige una fuente sin cursiva de entre 5 y 96 puntos.");
         return;
     }
+    if (preferences->state->prepare_wallpaper != NULL && !preferences->state->prepare_wallpaper(&preferences->draft)) {
+        gtk_label_set_text(GTK_LABEL(preferences->error), "No se pudo cargar o copiar el archivo de fondo.");
+        return;
+    }
     saved = preferences->state->profile != NULL
         ? theme_update_profile(&preferences->draft, preferences->state->profile)
         : theme_save_profile(&preferences->draft, name);
@@ -313,7 +433,11 @@ static void apply_clicked(GtkButton *button, gpointer data)
     }
     preferences->state->theme = preferences->draft;
     app_apply_terminal_theme(preferences->terminal, &preferences->draft);
+    if (preferences->state->apply_wallpaper != NULL)
+        preferences->state->apply_wallpaper(preferences->parent, &preferences->draft);
     app_apply_window_opacity(preferences->parent, &preferences->draft);
+    if (preferences->state->apply_rest_theme != NULL)
+        preferences->state->apply_rest_theme(preferences->parent, &preferences->draft);
     gtk_window_set_default_size(preferences->parent, preferences->draft.window_width,
                                 preferences->draft.window_height);
     gtk_label_set_text(GTK_LABEL(preferences->error), "Perfil guardado.");
@@ -400,7 +524,32 @@ void preferences_open(GtkWindow *parent, VteTerminal *terminal, PreferencesState
     add_value(preferences, grid, 4, "Alto inicial", offsetof(Theme, window_height), 240, 16384);
     add_value(preferences, grid, 5, "Opacidad (%)", offsetof(Theme, window_opacity), 0, 100);
     gtk_widget_set_name(preferences->values[preferences->value_count - 1].widget, "window-opacity");
-    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), grid, gtk_label_new("Terminal"));
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    preferences->wallpaper_file = gtk_button_new_with_label("Seleccionar archivo");
+    gtk_label_set_ellipsize(GTK_LABEL(gtk_button_get_child(GTK_BUTTON(preferences->wallpaper_file))), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_widget_set_size_request(preferences->wallpaper_file, 180, -1);
+    gtk_widget_set_name(preferences->wallpaper_file, "wallpaper-file");
+    g_signal_connect(preferences->wallpaper_file, "clicked", G_CALLBACK(wallpaper_file_clicked), preferences);
+    gtk_box_append(GTK_BOX(row), preferences->wallpaper_file);
+    button = gtk_button_new_from_icon_name("edit-clear-symbolic");
+    gtk_widget_set_tooltip_text(button, "Quitar fondo");
+    g_signal_connect(button, "clicked", G_CALLBACK(wallpaper_clear_clicked), preferences);
+    gtk_box_append(GTK_BOX(row), button);
+    add_row(grid, 6, "Imagen de fondo", row);
+    preferences->wallpaper_mode = gtk_drop_down_new_from_strings(wallpaper_modes);
+    gtk_widget_set_name(preferences->wallpaper_mode, "wallpaper-mode");
+    g_signal_connect(preferences->wallpaper_mode, "notify::selected", G_CALLBACK(wallpaper_mode_changed), preferences);
+    add_row(grid, 7, "Ajuste", preferences->wallpaper_mode);
+    add_value(preferences, grid, 8, "Oscurecimiento (%)", offsetof(Theme, wallpaper_dim), 0, 100);
+    gtk_widget_set_name(preferences->values[preferences->value_count - 1].widget, "wallpaper-dim");
+    add_value(preferences, grid, 9, "Fondo de pestaña (%)", offsetof(Theme, tab_opacity), 0, 100);
+    add_value(preferences, grid, 10, "Barra de pestañas (%)", offsetof(Theme, tabbar_opacity), 0, 100);
+    add_value(preferences, grid, 11, "Fondo de editor (%)", offsetof(Theme, editor_opacity), 0, 100);
+    add_value(preferences, grid, 12, "Opacidad de imagen o vídeo (%)", offsetof(Theme, wallpaper_opacity), 0, 100);
+    gtk_widget_set_name(preferences->values[preferences->value_count - 1].widget, "wallpaper-opacity");
+    scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), grid);
+    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), scroll, gtk_label_new("Terminal"));
 
     grid = new_grid();
     add_color(preferences, grid, 0, "Usuario", offsetof(Theme, user_section_color), FALSE);
@@ -432,6 +581,22 @@ void preferences_open(GtkWindow *parent, VteTerminal *terminal, PreferencesState
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), grid);
     gtk_notebook_append_page(GTK_NOTEBOOK(notebook), scroll, gtk_label_new("ls"));
 
+    grid = new_grid();
+    {
+        static const char *const labels[REQ_COLOR_COUNT] = {
+            "Método", "URL", "Variable", "Cabecera", "Comentario", "Separador", "Enviar",
+            "Estado 2xx", "Estado 3xx", "Estado 4xx", "Estado 5xx", "Clave JSON",
+            "Texto JSON", "Número JSON", "Literal JSON"
+        };
+        for (int index = 0; index < REQ_COLOR_COUNT; index++)
+            add_color(preferences, grid, index, labels[index],
+                      offsetof(Theme, req_colors) + index * THEME_COLOR_LENGTH, TRUE);
+        add_value(preferences, grid, REQ_COLOR_COUNT, "Guardar historial de peticiones", offsetof(Theme, req_history), 0, 0);
+    }
+    scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), grid);
+    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), scroll, gtk_label_new("REST"));
+
     gtk_box_append(GTK_BOX(box), gtk_label_new("Vista previa"));
     preferences->preview = VTE_TERMINAL(vte_terminal_new());
     vte_terminal_set_size(preferences->preview, 45, 4);
@@ -440,7 +605,18 @@ void preferences_open(GtkWindow *parent, VteTerminal *terminal, PreferencesState
     scroll = gtk_scrolled_window_new();
     gtk_widget_set_size_request(scroll, -1, 120);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), GTK_WIDGET(preferences->preview));
+    {
+        GtkWidget *overlay = gtk_overlay_new();
+        preferences->wallpaper_preview = GTK_PICTURE(gtk_picture_new());
+        gtk_picture_set_can_shrink(preferences->wallpaper_preview, TRUE);
+    #if GTK_CHECK_VERSION(4, 8, 0)
+        gtk_picture_set_content_fit(preferences->wallpaper_preview, GTK_CONTENT_FIT_FILL);
+    #endif
+        gtk_overlay_set_child(GTK_OVERLAY(overlay), GTK_WIDGET(preferences->wallpaper_preview));
+        gtk_overlay_add_overlay(GTK_OVERLAY(overlay), GTK_WIDGET(preferences->preview));
+        gtk_overlay_set_measure_overlay(GTK_OVERLAY(overlay), GTK_WIDGET(preferences->preview), TRUE);
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), overlay);
+    }
     gtk_box_append(GTK_BOX(box), scroll);
     preferences->error = gtk_label_new("");
     gtk_label_set_wrap(GTK_LABEL(preferences->error), TRUE);

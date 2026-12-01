@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "cmd.h"
+#include "instance_ipc.h"
 #include "shell/commands.h"
 #include "shell/history.h"
 #include "shell/input.h"
@@ -10,17 +11,29 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #define VERSION "0.1.0"
 #define INPUT_BUFFER_SIZE 4096
 
+static void send_command_event(const char *event)
+{
+    int descriptor;
+    if (!nieves_instance_available()) return;
+    descriptor = nieves_instance_connect();
+    if (descriptor >= 0) {
+        nieves_instance_send(descriptor, event, strlen(event), MSG_DONTWAIT, -1);
+        close(descriptor);
+    }
+}
+
 static int print_help(const char *program_name)
 {
-    printf("Nieves Terminal %s\nUso: %s [--help|--version|--profile NOMBRE|--save-profile NOMBRE|--list-profiles|--delete-profile NOMBRE]\n", VERSION, program_name);
-    puts("Alias de perfiles: -p, --p, --sp, --lp, --dp");
-    registry_print_help();
-    return EXIT_SUCCESS;
+    (void)program_name;
+    printf("Nieves Terminal %s\n", VERSION);
+    return registry_print_command_help("shell", "text");
 }
 
 static int parse_options(int argc, char **argv)
@@ -46,7 +59,52 @@ int main(int argc, char **argv)
     size_t pipe_capacity = 0;
     int interactive = isatty(STDIN_FILENO);
     int running = 1;
-    int option_status = theme_profile_options(argc, argv);
+    int option_status;
+    int last_status = EXIT_SUCCESS;
+
+    if (argc >= 3 && strcmp(argv[1], "--internal") == 0) {
+        int status = 0, signal_number = 0;
+        gboolean known = FALSE;
+        GString *command;
+        for (size_t index = 0; index < registry_completion_count(); index++)
+            if (strcmp(argv[2], registry_completion_name(index)) == 0) known = TRUE;
+        if (!known || strcmp(argv[2], "cd") == 0 || strcmp(argv[2], "exit") == 0 || strcmp(argv[2], "nt") == 0)
+            return 2;
+        command = g_string_new(argv[2]);
+        for (int index = 3; index < argc; index++) {
+            char *quoted = g_shell_quote(argv[index]);
+            g_string_append_c(command, ' ');
+            g_string_append(command, quoted);
+            g_free(quoted);
+        }
+        theme_load(&theme, "theme.conf");
+        shell_command_execute(command->str, &theme, &status, &signal_number);
+        g_string_free(command, TRUE);
+        return status < 0 ? 0 : status;
+    }
+    if (argc >= 2 && strcmp(argv[1], "--req") == 0) {
+        if (argc == 3 && (strcmp(argv[2], "-h") == 0 || strcmp(argv[2], "--help") == 0))
+            return registry_print_command_help("req", "text");
+        theme_load(&theme, "theme.conf");
+        return req_run(argc - 1, argv + 1, &theme);
+    }
+    if (argc >= 2 && strcmp(argv[1], "--fnote") == 0) {
+        if (argc == 3 && (strcmp(argv[2], "-h") == 0 || strcmp(argv[2], "--help") == 0))
+            return registry_print_command_help("fnote", "text");
+        theme_load(&theme, "theme.conf");
+        return fnote_run(argc - 1, argv + 1, &theme);
+    }
+    if (argc == 3 && strcmp(argv[1], "--fnote-command") == 0) {
+        int status = 0, signal_number = 0;
+        theme_load(&theme, "theme.conf");
+        shell_command_execute(argv[2], &theme, &status, &signal_number);
+        return status < 0 ? 0 : status;
+    }
+    if (argc == 3 && strcmp(argv[1], "--fnote-external") == 0) {
+        theme_load(&theme, "theme.conf");
+        return shell_execute_external(argv[2], &theme);
+    }
+    option_status = theme_profile_options(argc, argv);
 
     if (option_status < 0) return EXIT_FAILURE;
     if (option_status == 1) return EXIT_SUCCESS;
@@ -68,8 +126,14 @@ int main(int argc, char **argv)
 
     while (running) {
         int command_status;
+        int term_signal;
         if (interactive) {
             char input[INPUT_BUFFER_SIZE];
+            int has_command;
+            if (isatty(STDOUT_FILENO)) {
+                fputs("\033]133;A\007", stdout);
+                fflush(stdout);
+            }
             int input_status = shell_input_read_line(&theme, input, sizeof(input));
 
             if (input_status == 0) {
@@ -84,16 +148,37 @@ int main(int argc, char **argv)
             }
             shell_history_add(input);
             shell_history_save();
+            has_command = strspn(input, " \t\r\n") != strlen(input);
+            if (has_command && isatty(STDOUT_FILENO)) {
+                char *directory = getcwd(NULL, 0);
+                char *encoded = directory != NULL ? g_base64_encode((const guchar *)directory, strlen(directory)) : NULL;
+                char *event = encoded != NULL ? g_strdup_printf("COMMAND_START_DIR %s %s", encoded, input) :
+                                                g_strdup_printf("COMMAND_START %s", input);
+                send_command_event(event);
+                g_free(event);
+                g_free(encoded);
+                free(directory);
+                fputs("\033]133;C\007", stdout);
+                fflush(stdout);
+            }
             gint64 started = g_get_monotonic_time();
-            running = shell_command_execute(input, &theme, &command_status);
-            if (command_status >= 0)
-                shell_prompt_set_result(command_status, (g_get_monotonic_time() - started) / 1000000.0);
+            running = shell_command_execute(input, &theme, &command_status, &term_signal);
+            if (has_command && command_status >= 0 && isatty(STDOUT_FILENO)) {
+                char *event = g_strdup_printf("COMMAND_END %d %" G_GINT64_FORMAT, command_status,
+                                              g_get_monotonic_time() - started);
+                send_command_event(event);
+                g_free(event);
+                printf("\033]133;D;%d\007", command_status);
+                fflush(stdout);
+            }
+            shell_prompt_set_result(command_status, term_signal, (g_get_monotonic_time() - started) / 1000000.0);
         } else {
             if (getline(&pipe_line, &pipe_capacity, stdin) < 0) {
                 break;
             }
-            running = shell_command_execute(pipe_line, &theme, &command_status);
+            running = shell_command_execute(pipe_line, &theme, &command_status, &term_signal);
         }
+        if (command_status >= 0) last_status = command_status;
     }
 
     if (interactive) {
@@ -101,5 +186,5 @@ int main(int argc, char **argv)
         shell_history_free();
     }
     free(pipe_line);
-    return EXIT_SUCCESS;
+    return last_status;
 }

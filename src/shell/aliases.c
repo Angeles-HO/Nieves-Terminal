@@ -144,23 +144,75 @@ static char *table_escape(const char *text)
     return escaped;
 }
 
+static char *edit_alias_command(const char *value)
+{
+    const char *editor = getenv("EDITOR");
+    char *path = NULL, *contents = NULL;
+    char **arguments = NULL, **command = NULL;
+    GError *error = NULL;
+    gsize length = 0, written = 0;
+    int descriptor = -1, argument_count = 0, status;
+    gboolean success = FALSE;
+    if (editor == NULL || editor[0] == '\0') editor = "vi";
+    if (!g_shell_parse_argv(editor, &argument_count, &arguments, &error) || argument_count == 0) goto done;
+    descriptor = g_file_open_tmp("nieves-alias-XXXXXX", &path, &error);
+    if (descriptor < 0) goto done;
+    length = strlen(value);
+    while (written < length) {
+        ssize_t count = write(descriptor, value + written, length - written);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) goto done;
+        written += (gsize)count;
+    }
+    if (write(descriptor, "\n", 1) != 1) goto done;
+    if (close(descriptor) != 0) { descriptor = -1; goto done; }
+    descriptor = -1;
+    command = g_new0(char *, argument_count + 2);
+    for (int index = 0; index < argument_count; index++) command[index] = arguments[index];
+    command[argument_count] = path;
+    if (!g_spawn_sync(NULL, command, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_CHILD_INHERITS_STDIN,
+                      NULL, NULL, NULL, NULL, &status, &error) ||
+        !g_spawn_check_wait_status(status, &error)) goto done;
+    if (!g_file_get_contents(path, &contents, &length, &error)) goto done;
+    if (length > 0 && contents[length - 1] == '\n') contents[--length] = '\0';
+    if (length > 0 && contents[length - 1] == '\r') contents[--length] = '\0';
+    if (strlen(contents) != length || !valid_text(contents, 0)) {
+        fprintf(stderr, "alias: el comando editado debe ser una línea válida y no vacía\n");
+        goto done;
+    }
+    success = TRUE;
+done:
+    if (error != NULL) { fprintf(stderr, "alias: error del editor: %s\n", error->message); g_error_free(error); }
+    if (descriptor >= 0) close(descriptor);
+    if (path != NULL) unlink(path);
+    g_free(path);
+    g_free(command);
+    g_strfreev(arguments);
+    if (!success) g_clear_pointer(&contents, g_free);
+    return contents;
+}
+
 int alias_run(int argc, char **argv, const Theme *theme)
 {
     char *directory = NULL, *path = NULL, *lock_path = NULL;
     char *value = NULL, *description = NULL;
     GKeyFile *aliases = NULL;
     int lock = -1, success = 0;
-    int list = argc == 2 && strcmp(argv[1], "-l") == 0;
-    int inspect = argc == 3 && strcmp(argv[1], "-i") == 0;
-    int create = (argc == 4 || argc == 5) && strcmp(argv[1], "-c") == 0;
-    int edit_value = argc == 4 && strcmp(argv[1], "-ev") == 0;
-    int edit_description = argc == 4 && strcmp(argv[1], "-ed") == 0;
-    int remove = argc == 3 && strcmp(argv[1], "-rm") == 0;
-    int modifying = create || edit_value || edit_description || remove;
+    int force = argc >= 5 && (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "--create") == 0) &&
+                strcmp(argv[argc - 1], "--force") == 0;
+    if (force) argc--;
+    int list = argc == 2 && (strcmp(argv[1], "-l") == 0 || strcmp(argv[1], "--list") == 0);
+    int inspect = argc == 3 && (strcmp(argv[1], "-i") == 0 || strcmp(argv[1], "--info") == 0);
+    int create = (argc == 4 || argc == 5) && (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "--create") == 0);
+    int edit_value = argc == 4 && (strcmp(argv[1], "-ev") == 0 || strcmp(argv[1], "--edit-value") == 0);
+    int edit_editor = argc == 3 && (strcmp(argv[1], "-e") == 0 || strcmp(argv[1], "--edit") == 0);
+    int edit_description = argc == 4 && (strcmp(argv[1], "-ed") == 0 || strcmp(argv[1], "--edit-desc") == 0);
+    int remove = argc == 3 && (strcmp(argv[1], "-rm") == 0 || strcmp(argv[1], "--remove") == 0);
+    int modifying = create || edit_value || edit_editor || edit_description || remove;
 
     (void)theme;
     if (!list && !inspect && !modifying) {
-        fprintf(stderr, "Uso: alias -c NOMBRE COMANDO [DESCRIPCIÓN] | -ev NOMBRE COMANDO | -ed NOMBRE DESCRIPCIÓN | -rm NOMBRE | -l | -i NOMBRE\n");
+        fprintf(stderr, "Uso: alias -c NOMBRE COMANDO [DESCRIPCIÓN] | -e NOMBRE | -ev NOMBRE COMANDO | -ed NOMBRE DESCRIPCIÓN | -rm NOMBRE | -l | -i NOMBRE\n");
         return 1;
     }
     if (!list && !valid_name(argv[2])) {
@@ -196,6 +248,10 @@ int alias_run(int argc, char **argv, const Theme *theme)
     }
     aliases = load_aliases(path);
     if (aliases == NULL) goto done;
+    if (create && !force && g_key_file_has_group(aliases, argv[2])) {
+        fprintf(stderr, "alias: '%s' ya existe; usa --force para reemplazarlo\n", argv[2]);
+        goto done;
+    }
     if (list) {
         gsize count, index;
         char **names = g_key_file_get_groups(aliases, &count);
@@ -236,6 +292,32 @@ int alias_run(int argc, char **argv, const Theme *theme)
         success = 1;
         goto done;
     }
+    if (edit_editor) {
+        char *edited, *current_value = NULL, *current_description = NULL;
+        if (!read_alias(aliases, argv[2], &value, &description)) goto done;
+        g_clear_pointer(&aliases, g_key_file_unref);
+        close(lock);
+        lock = -1;
+        edited = edit_alias_command(value);
+        if (edited == NULL) goto done;
+        lock = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (lock < 0 || flock(lock, LOCK_EX) != 0 || (aliases = load_aliases(path)) == NULL ||
+            !g_key_file_has_group(aliases, argv[2]) ||
+            !read_alias(aliases, argv[2], &current_value, &current_description) ||
+            strcmp(current_value, value) != 0) {
+            fprintf(stderr, "alias: el alias cambió o no pudo bloquearse; edición no guardada\n");
+        } else {
+            g_key_file_set_string(aliases, argv[2], "command", edited);
+            if (save_aliases(aliases, directory, path)) {
+                printf("Alias guardado: %s\n", argv[2]);
+                success = 1;
+            }
+        }
+        g_free(current_value);
+        g_free(current_description);
+        g_free(edited);
+        goto done;
+    }
     if (create) {
         g_key_file_set_string(aliases, argv[2], "command", argv[3]);
         g_key_file_set_string(aliases, argv[2], "description", argc == 5 ? argv[4] : "");
@@ -258,6 +340,39 @@ done:
     g_free(path);
     g_free(directory);
     return success ? 0 : 1;
+}
+
+char **shell_alias_names(void)
+{
+    GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
+    char *directory = alias_directory();
+    char *path;
+    GKeyFile *aliases;
+    char **groups;
+    size_t index;
+
+    if (directory == NULL) goto done;
+    path = g_build_filename(directory, "aliases.conf", NULL);
+    aliases = load_aliases(path);
+    g_free(path);
+    g_free(directory);
+    if (aliases == NULL) goto done;
+    groups = g_key_file_get_groups(aliases, NULL);
+    for (index = 0; groups[index] != NULL; index++) {
+        char *value = g_key_file_get_string(aliases, groups[index], "command", NULL);
+        char *description = g_key_file_get_string(aliases, groups[index], "description", NULL);
+
+        if (valid_name(groups[index]) && value != NULL && description != NULL &&
+            valid_text(value, 0) && valid_text(description, 1))
+            g_ptr_array_add(names, g_strdup(groups[index]));
+        g_free(value);
+        g_free(description);
+    }
+    g_strfreev(groups);
+    g_key_file_unref(aliases);
+done:
+    g_ptr_array_add(names, NULL);
+    return (char **)g_ptr_array_free(names, FALSE);
 }
 
 int shell_alias_expand(const char *command, char **expanded)
