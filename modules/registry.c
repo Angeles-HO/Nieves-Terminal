@@ -17,7 +17,7 @@ static const InternalCommand commands[] = {
     {"todo", "Buscar tareas del proyecto", todo_run},
     {"wallpaper", "Cambiar el fondo de la pestaña", wallpaper_run}
 };
-static const char *shell_commands[] = {"cd", "exit", "help", "profile", "reload", "nt", "z"};
+static const char *shell_commands[] = {"cd", "exit", "help", "profile", "reload", "nt", "z", "nex"};
 
 #define HELP(command) {command, "-h", "--help", 1, 0, "text"}
 #define OPTION(command, short_name, long_name, reserved, destructive) \
@@ -26,6 +26,8 @@ static const CommandOption options[] = {
     HELP("cd"), HELP("exit"), HELP("help"), HELP("reload"),
     HELP("nt"), OPTION("nt", NULL, "--reload", 0, 0),
     HELP("z"), OPTION("z", "-l", "--list", 1, 0),
+    HELP("nex"), OPTION("nex", NULL, "--pick", 0, 0), OPTION("nex", NULL, "--hidden", 0, 0),
+    OPTION("nex", NULL, "--no-preview", 0, 0),
     HELP("profile"), OPTION("profile", "-l", "--list", 1, 0),
     OPTION("profile", "-c", "--create", 1, 0), OPTION("profile", "-e", "--edit", 1, 0),
     OPTION("profile", "-rm", "--remove", 1, 0), OPTION("profile", "-p", "--pick", 0, 0),

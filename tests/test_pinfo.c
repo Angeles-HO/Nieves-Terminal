@@ -53,6 +53,82 @@ static void test_text_report(void)
     g_test_trap_assert_stdout_unmatched("*\033[*");
 }
 
+static void test_text_grouping(void)
+{
+    if (g_test_subprocess()) {
+        g_autofree char *root = g_dir_make_tmp("nieves-report-groups-XXXXXX", NULL);
+        g_autofree char *node = g_build_filename(root, "package.json", NULL);
+        g_autofree char *pom = g_build_filename(root, "pom.xml", NULL);
+        g_autofree char *wrapper_dir = g_build_filename(root, ".mvn", "wrapper", NULL);
+        g_autofree char *wrapper = g_build_filename(wrapper_dir, "maven-wrapper.properties", NULL);
+        g_autofree char *devcontainer = g_build_filename(root, ".devcontainer", NULL);
+        g_autofree char *dockerfile = g_build_filename(devcontainer, "Dockerfile", NULL);
+        char *arguments[] = {"pinfo", root, NULL};
+        g_setenv("XDG_CONFIG_HOME", root, TRUE);
+        g_assert_cmpint(g_mkdir_with_parents(wrapper_dir, 0700), ==, 0);
+        g_assert_cmpint(g_mkdir(devcontainer, 0700), ==, 0);
+        g_assert_true(g_file_set_contents(node, "{\"engines\":{\"node\":\">=20\"},\"dependencies\":{\"react\":\"19\"}}", -1, NULL));
+        g_assert_true(g_file_set_contents(pom, "<project><properties><maven.version>3.9.4</maven.version><java.version>17</java.version></properties></project>", -1, NULL));
+        g_assert_true(g_file_set_contents(wrapper, "distributionUrl=https://example.com/apache-maven-3.9.8-bin.zip\n", -1, NULL));
+        g_assert_true(g_file_set_contents(dockerfile, "ARG MAVEN_VERSION=3.8.8\n", -1, NULL));
+        g_assert_cmpint(pinfo_run(2, arguments, NULL), ==, 0);
+        g_remove(dockerfile); g_rmdir(devcontainer); g_remove(wrapper); g_rmdir(wrapper_dir);
+        { g_autofree char *parent = g_build_filename(root, ".mvn", NULL); g_rmdir(parent); }
+        g_remove(pom); g_remove(node); g_rmdir(root);
+        return;
+    }
+    g_test_trap_subprocess(NULL, 0, 0);
+    g_test_trap_assert_passed();
+    g_test_trap_assert_stdout("*FRONTEND*React*19*DECLARED*RUNTIME*Node.js*>=20*DECLARED*BUILD TOOLS*Maven declarado*3.9.4*DECLARED*Maven predeterminado*3.8.8*DEFAULT*Maven Wrapper*3.9.8*WRAPPER*");
+    g_test_trap_assert_stdout_unmatched("*FRONTEND*Node.js*RUNTIME*");
+}
+
+static void test_text_consolidation(void)
+{
+    if (g_test_subprocess()) {
+        g_autofree char *root = g_dir_make_tmp("nieves-report-duplicates-XXXXXX", NULL);
+        g_autofree char *project = g_build_filename(root, "pyproject.toml", NULL);
+        g_autofree char *requirements = g_build_filename(root, "requirements.txt", NULL);
+        char *arguments[] = {"pinfo", "-v", root, NULL};
+        g_setenv("XDG_CONFIG_HOME", root, TRUE);
+        g_assert_true(g_file_set_contents(project, "[project]\nname = 'example'\n", -1, NULL));
+        g_assert_true(g_file_set_contents(requirements, "example\n", -1, NULL));
+        g_assert_cmpint(pinfo_run(3, arguments, NULL), ==, 0);
+        g_remove(project); g_remove(requirements); g_rmdir(root);
+        return;
+    }
+    g_test_trap_subprocess(NULL, 0, 0);
+    g_test_trap_assert_passed();
+    g_test_trap_assert_stdout("*RUNTIME*Python*pyproject.toml:1*requirements.txt:1*");
+    g_test_trap_assert_stdout_unmatched("*Python*Python*");
+}
+
+static void test_text_distinct_versions(void)
+{
+    if (g_test_subprocess()) {
+        g_autofree char *root = g_dir_make_tmp("nieves-report-versions-XXXXXX", NULL);
+        g_autofree char *manifest = g_build_filename(root, "versions.json", NULL);
+        g_autofree char *config = g_build_filename(root, "config", NULL);
+        g_autofree char *rules = g_build_filename(config, "nieves-terminal", "pinfo", NULL);
+        g_autofree char *first = g_build_filename(rules, "first.ini", NULL);
+        g_autofree char *second = g_build_filename(rules, "second.ini", NULL);
+        char *arguments[] = {"pinfo", root, NULL};
+        g_setenv("XDG_CONFIG_HOME", config, TRUE);
+        g_assert_cmpint(g_mkdir_with_parents(rules, 0700), ==, 0);
+        g_assert_true(g_file_set_contents(manifest, "{\"first\":\"1.0\",\"second\":\"2.0\"}", -1, NULL));
+        g_assert_true(g_file_set_contents(first, "[rule]\nid=first\nname=Widget\ndetect=versions.json\njson_version=first\n", -1, NULL));
+        g_assert_true(g_file_set_contents(second, "[rule]\nid=second\nname=Widget\ndetect=versions.json\njson_version=second\n", -1, NULL));
+        g_assert_cmpint(pinfo_run(2, arguments, NULL), ==, 0);
+        g_remove(first); g_remove(second); g_rmdir(rules);
+        { g_autofree char *parent = g_build_filename(config, "nieves-terminal", NULL); g_rmdir(parent); }
+        g_rmdir(config); g_remove(manifest); g_rmdir(root);
+        return;
+    }
+    g_test_trap_subprocess(NULL, 0, 0);
+    g_test_trap_assert_passed();
+    g_test_trap_assert_stdout("*Widget*1.0*Widget*2.0*");
+}
+
 static void test_depth_and_override(void)
 {
     if (g_test_subprocess()) {
@@ -393,6 +469,9 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/pinfo/detection", test_detection);
     g_test_add_func("/pinfo/text-report", test_text_report);
+    g_test_add_func("/pinfo/text-grouping", test_text_grouping);
+    g_test_add_func("/pinfo/text-consolidation", test_text_consolidation);
+    g_test_add_func("/pinfo/text-distinct-versions", test_text_distinct_versions);
     g_test_add_func("/pinfo/depth-override", test_depth_and_override);
     g_test_add_func("/pinfo/invalid-depth", test_invalid_depth);
     g_test_add_func("/pinfo/invalid-extractor-path", test_invalid_extractor_path);

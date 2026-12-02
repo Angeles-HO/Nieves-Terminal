@@ -56,8 +56,7 @@ void app_apply_terminal_theme(VteTerminal *terminal, const Theme *theme)
 		gdk_rgba_parse(&background, "#101010");
 	}
 	gtk_widget_set_opacity(GTK_WIDGET(terminal), 1.0);
-	background.alpha = (theme->tab_opacity >= 0 ? theme->tab_opacity :
-		(g_object_get_data(G_OBJECT(terminal), "nieves-wallpaper-active") != NULL ? 0 : 100)) / 100.0;
+	background.alpha = (theme->tab_opacity >= 0 ? theme->tab_opacity : 0) / 100.0;
 	vte_terminal_set_colors(terminal, &foreground, &background, NULL, 0);
 	font = pango_font_description_new();
 	pango_font_description_set_family(font, theme->font_family);

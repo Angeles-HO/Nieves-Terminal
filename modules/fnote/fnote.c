@@ -17,29 +17,36 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static gboolean open_graphical(const char *cwd, const char *path, gboolean capture)
+static gboolean send_graphical_request(const char *request)
 {
-    char *request = g_strconcat(path != NULL ? (capture ? "note capture=" : "note file=") : "note cwd=", path != NULL ? path : cwd, NULL);
     int descriptor = -1, acknowledged = 0;
     descriptor = nieves_instance_connect();
     if (descriptor < 0 || nieves_instance_send(descriptor, request, strlen(request), MSG_DONTWAIT, -1) != (ssize_t)strlen(request) ||
         nieves_instance_receive(descriptor, &acknowledged, sizeof(acknowledged), 1500) != (ssize_t)sizeof(acknowledged)) acknowledged = 0;
     if (descriptor >= 0) close(descriptor);
-    g_free(request);
     return acknowledged == 1;
+}
+
+static gboolean open_graphical(const char *cwd, const char *path, gboolean capture)
+{
+    g_autofree char *request = g_strconcat(path != NULL ? (capture ? "note capture=" : "note file=") : "note cwd=", path != NULL ? path : cwd, NULL);
+    return send_graphical_request(request);
 }
 
 static int edit_external(const char *cwd, const char *path)
 {
-    const char *editor = g_getenv("EDITOR");
+    gboolean configured_command;
+    g_autofree char *editor = fnote_external_editor(&configured_command);
     const char *cache = g_getenv("XDG_CACHE_HOME");
     char *directory = NULL, *draft = NULL, *lock_path = NULL;
-    char **arguments = NULL, **command;
-    int count, status = 0, descriptor, lock_fd = -1;
+    char **command;
+    int status = 0, descriptor, lock_fd = -1;
     GError *error = NULL;
     gboolean success;
-    if (editor == NULL || *editor == '\0') editor = "nano";
-    if (!g_shell_parse_argv(editor, &count, &arguments, &error)) goto failed;
+    if (editor == NULL) {
+        g_set_error_literal(&error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Configura editor_command, VISUAL o EDITOR");
+        goto failed;
+    }
     if (path == NULL) {
         if (cache != NULL && g_path_is_absolute(cache)) directory = g_build_filename(cache, "nieves-terminal", "fnote", NULL);
         else directory = g_build_filename(g_get_home_dir(), ".cache", "nieves-terminal", "fnote", NULL);
@@ -69,16 +76,17 @@ static int edit_external(const char *cwd, const char *path)
         if (!fnote_write(draft, cwd, "", &error)) goto failed;
         path = draft;
     }
-    command = g_new0(char *, count + 2);
-    for (int index = 0; index < count; index++) command[index] = arguments[index];
-    command[count] = (char *)path;
-    success = g_spawn_sync(NULL, command, NULL,
-                           G_SPAWN_SEARCH_PATH | G_SPAWN_CHILD_INHERITS_STDIN,
-                           NULL, NULL, NULL, NULL, &status, &error);
-    g_free(command);
-    if (!success || !g_spawn_check_wait_status(status, &error)) goto failed;
+    command = fnote_editor_arguments(editor, path, 1, &error);
+    if (!command) goto failed;
+    if (configured_command)
+        success = g_spawn_async(NULL, command, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL |
+                                G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, NULL, &error);
+    else
+        success = g_spawn_sync(NULL, command, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_CHILD_INHERITS_STDIN,
+                               NULL, NULL, NULL, NULL, &status, &error);
+    g_strfreev(command);
+    if (!success || (!configured_command && !g_spawn_check_wait_status(status, &error))) goto failed;
     if (draft != NULL) printf("Borrador: %s\n", draft);
-    g_strfreev(arguments);
     if (lock_fd >= 0) close(lock_fd);
     g_free(directory);
     g_free(draft);
@@ -88,7 +96,6 @@ failed:
     fprintf(stderr, "fnote: %s\n", error != NULL ? error->message : "no se pudo abrir el editor");
     if (draft != NULL) fprintf(stderr, "Borrador: %s\n", draft);
     g_clear_error(&error);
-    g_strfreev(arguments);
     if (lock_fd >= 0) close(lock_fd);
     g_free(directory);
     g_free(draft);
@@ -212,6 +219,26 @@ static char *reserve_note(const char *directory, const char *title)
 
 static gboolean open_saved_note(const char *cwd, const char *path)
 {
+    FnoteEditorAnalysis analysis;
+    g_autoptr(GError) error = NULL;
+    g_autofree char *mode = fnote_config_value("nex_edit");
+    gboolean configured_command;
+    g_autofree char *editor = fnote_external_editor(&configured_command);
+    if (!fnote_editor_analyze(path, &analysis, &error)) {
+        fprintf(stderr, "fnote: %s\n", error->message);
+        return FALSE;
+    }
+    if (!analysis.safe || (mode && !g_ascii_strcasecmp(mode, "external"))) {
+        fprintf(stderr, "fnote: %" G_GUINT64_FORMAT " bytes, línea máxima %" G_GUINT64_FORMAT " caracteres%s\n",
+                analysis.size, analysis.longest, analysis.binary ? ", binario" : "");
+        if (editor != NULL) return edit_external(cwd, path) == 0;
+        if (nieves_instance_available()) {
+            g_autofree char *request = g_strconcat("note preview=", path, NULL);
+            if (send_graphical_request(request)) return TRUE;
+        }
+        fprintf(stderr, "fnote: configura editor_command, VISUAL o EDITOR\n");
+        return FALSE;
+    }
     if (nieves_instance_available()) {
         if (open_graphical(cwd, path, FALSE)) return TRUE;
         fprintf(stderr, "fnote: no se pudo abrir la nota en la ventana\n");
@@ -854,6 +881,10 @@ int fnote_run(int argc, char **argv, const Theme *theme)
             else result = 0;
             goto done;
         }
+    }
+    if (path != NULL) {
+        result = open_saved_note(cwd, path) ? 0 : 1;
+        goto done;
     }
     if (nieves_instance_available()) {
         if (open_graphical(cwd, path, FALSE)) result = 0;

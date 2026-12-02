@@ -86,11 +86,38 @@ Los comandos que interactúan con la ventana de Nieves usan `NIEVES_APP_SOCKET` 
 
 ## z
 
-La shell registra los cambios de directorio interactivos exitosos hechos con `cd ruta` y los saltos exitosos con `z`, junto con la fecha. `z` o `z -l` lista el historial ordenado por frecuencia, indicando por separado el número de entrada y las visitas. `z 1h` o `z -l 1h` filtra la última hora; también admite minutos (`m`), días (`d`) o semanas (`w`), aunque solo se conservan las últimas 24 horas.
+La shell registra los cambios de directorio interactivos exitosos hechos con `cd ruta` y los saltos exitosos con `z`, junto con la fecha. `z -l` lista el historial ordenado por frecuencia, indicando por separado el número de entrada y las visitas. `z 1h` o `z -l 1h` filtra la última hora; también admite minutos (`m`), días (`d`) o semanas (`w`), aunque solo se conservan las últimas 24 horas.
+
+En una terminal, `z` sin argumentos muestra el selector de directorios: ↑ y ↓ recorren la lista, Enter abre el seleccionado en el administrador de archivos sin cerrar el selector ni cambiar la ruta de la terminal, y `q` o Esc salen. Escribir un número y pulsar Enter cambia la ruta de la terminal a esa entrada y cierra el selector. `z número` también cambia la ruta a la entrada indicada en la última lista, sin abrir el administrador de archivos. Si la entrada o la salida no son una terminal, `z` muestra la lista sin esperar teclas. `z --interactive` sigue disponible para solicitar explícitamente el selector.
 
 `z 1` cambia al primer directorio de la última lista mostrada, incluso si era una lista filtrada, siempre que tenga alguna visita vigente. Antes de mostrar una lista, el número se aplica al historial completo. `z texto` cambia al directorio existente más frecuente que coincida de forma difusa; usa `z -- 123` para buscar texto numérico o `z -- -texto` para texto que empiece por `-`. El salto todavía usa frecuencia, no una puntuación de frecency. Consulta `z -h` o `z --help` para ver la ayuda.
 
 Las visitas se guardan en `$XDG_STATE_HOME/nieves-terminal/directories`, o en `~/.local/state/nieves-terminal/directories`, con permisos `0600`. Al ejecutar `z` se eliminan del archivo las visitas con más de 24 horas; no hay limpieza en segundo plano ni un límite de cantidad. El registro contiene rutas y fechas y puede eliminarse si no se desea conservarlo. No registra `cd` sin argumento ni `cd` no interactivos; los saltos exitosos con `z` sí se registran también en modo no interactivo.
+
+## nex · Nex
+
+`nex [DIR]` abre Nex en la carpeta indicada o en la actual. Usá las flechas para navegar, `/` para filtrar, `.` para los ocultos, `i` para metadatos y `?` para las teclas disponibles. `o` abre el gestor gráfico; `e` y `E` usan el editor externo. Nex no ejecuta el archivo seleccionado.
+
+En la lista, Enter o → abre la carpeta o enfoca el contenido del archivo. En el archivo, ↑/↓ y RePág/AvPág desplazan verticalmente; ←/→ desplazan horizontalmente, Inicio/Fin van a los extremos y `g`/`G` a la primera/última línea. `w` alterna el ajuste de línea y Esc vuelve a la lista. Al mantener ←, el desplazamiento se detiene en la primera columna; soltá y pulsá otra vez para volver a la lista. La rueda desplaza verticalmente y Shift+rueda horizontalmente. `nex_key_release_ms=0` en `nieves.conf` calcula la pausa desde el retardo del teclado; un entero positivo configura la pausa en milisegundos.
+
+Nex abre los archivos en un editor externo. Se usa `editor_command`, después `$VISUAL` y después `$EDITOR`; `editor_command` admite `{file}` y `{line}`. Si no hay ninguno configurado, Nex muestra su vista previa de solo lectura y un aviso. Con `a` se puede elegir una aplicación registrada para el archivo.
+
+El editor integrado de `fnote -e` y REST analiza los archivos fuera del hilo gráfico y carga una copia validada con ajuste por carácter. `editor_max_size=2MB` y `editor_max_line=5000` pueden reducir los límites de apertura, pero no aumentarlos: el máximo integrado es de 2 MiB y 5000 caracteres por línea. El tamaño admite sufijos `B`, `KB` y `MB` basados en 1024. Los archivos que superan los límites, contienen NUL o no son UTF-8 usan el editor externo o una vista previa de solo lectura. El resaltado se desactiva para archivos de más de 512 KiB o líneas de más de 1000 caracteres. Al editar o pegar también se respetan los límites máximos de 2 MiB y 5000 caracteres por línea.
+
+El pie ofrece accesos clicables: `o` muestra la selección en el explorador, `e` la edita, `a` permite elegir una aplicación registrada para su tipo y `x` usa la predeterminada. Un clic selecciona una entrada; doble clic la abre o enfoca su vista previa. Ctrl+clic equivale a `o` y usa la ruta completa, incluso si el nombre se muestra recortado. Los accesos laterales navegan con un solo clic. `/` filtra por subcadena sin distinguir mayúsculas; Enter mantiene el filtro y Esc lo cancela mientras se edita. `s` abre las opciones de orden por nombre, tamaño, fecha o extensión; las flechas desplazan las opciones cuando no caben. Carpetas y archivos ocultos se mantienen en grupos separados. `nex_sort=name|size|date|extension` define el orden inicial y `nex_sort_headers=false` desactiva los separadores de extensión en `nieves.conf`.
+
+En la shell interactiva de Nieves, `q` sale en la carpeta actual y `Q` sale sin cambiarla. El ejecutable independiente `nex` no puede cambiar la ruta de su shell padre. `nex --pick` escribe solo la ruta elegida en la salida estándar; si se cancela devuelve 130. Se admiten también `--hidden` y `--no-preview`.
+
+El tema acepta `nex_icons=auto|nerd|unicode|none`. En `auto` (por defecto), Nex usa Nerd si `NIEVES_NERD_ICONS=1`; en caso contrario usa Unicode. Nieves carga la fuente de símbolos para su propio proceso, sin cambiar la fuente del perfil ni instalar fuentes del sistema. `none` elimina los iconos de las entradas tanto en la lista como en la vista previa. Se sigue leyendo `fm_icons` en perfiles antiguos; si ambas claves aparecen en el mismo archivo, prevalece `nex_icons`.
+
+Para usar Nerd explícitamente en otra terminal, instalá la fuente para tu usuario y elegí `nex_icons=nerd` en el tema. Con la instalación local por defecto:
+
+```sh
+install -Dm644 ~/.local/share/nieves-terminal/fonts/SymbolsNerdFontMono-Regular.ttf ~/.local/share/fonts/SymbolsNerdFontMono-Regular.ttf
+fc-cache ~/.local/share/fonts
+```
+
+Reiniciá la otra terminal y habilitá la fuente como respaldo si su configuración lo requiere. Los colores son los de `ls_*` y la paleta JSON de `req`. Las reglas locales de `$XDG_CONFIG_HOME/nieves-terminal/fm/icons.ini` sobrescriben las del paquete por clave. Las preferencias (`fm_quit_cd`, `fm_show_hidden`, `fm_metadata`, `fm_preview`, `fm_date`, `fm_sort` y `editor_command`) van en `nieves.conf`. Para usar un IDE, por ejemplo, `editor_command=code -g {file}:{line}`.
 
 ## preview
 
@@ -126,7 +153,7 @@ Los alias de Nieves son independientes de los de Bash y se guardan en la configu
 
 Detecta JHipster, Maven, Gradle, Node.js, React, Angular, Spring Boot en Maven, Python, Make/CMake y Docker Compose mediante reglas INI. Agrupa los resultados por directorio de proyecto y muestra las versiones encontradas sin ejecutar scripts del proyecto.
 
-El informe de texto identifica cada proyecto por nombre y raíz relativa. Muestra solo las categorías con hallazgos; las declaraciones dentro de `.devcontainer` pertenecen al entorno de desarrollo del proyecto padre. Las columnas indican componente, versión y estado. `DECLARED` significa que hay evidencia en un manifiesto, no que la herramienta esté instalada; `—` indica que no se extrajo una versión. El requisito de JDK es un rango derivado, no una prueba del entorno.
+El informe de texto identifica cada proyecto por nombre y raíz relativa. Muestra solo las categorías con hallazgos; Node.js y Python aparecen en runtime, y las declaraciones dentro de `.devcontainer` pertenecen al entorno de desarrollo del proyecto padre. Agrupa las filas con el mismo componente, versión y tipo; `-v` conserva todas sus evidencias. Las columnas indican componente, versión y tipo: `DECLARED` corresponde a una declaración, `DEFAULT` a un valor predeterminado, `WRAPPER` a un wrapper y `EFFECTIVE` a un valor marcado así por la regla. Ninguno verifica la herramienta instalada; `—` indica que no se extrajo una versión. El requisito de JDK es un rango derivado, no una prueba del entorno.
 
 La validación de dependencias permanece en `PENDING`. Los estados `DETECTED` (encontrado en el entorno), `VALID` (compatibilidad comprobada) y `MISSING` (ausencia comprobada) se reservan para verificaciones reales; no se infieren de archivos. El resumen cuenta detecciones, no archivos únicos: un mismo manifiesto puede declarar varias tecnologías. La paleta Obsidian Mono solo se usa en una terminal con color y se desactiva con `NO_COLOR`. Para automatización, usar `--json`; para ubicar la declaración, `-v`.
 
@@ -342,7 +369,7 @@ Sin `-c`, las capturas usan `run-<comando>-<milisegundos>.md` o `stdin-<milisegu
 
 Las notas se guardan con permisos privados (`0600`) y se actualizan atómicamente aproximadamente cada segundo. Cada captura se limita a 10 MB; al superar ese tamaño se conservan hasta las primeras y últimas 2000 líneas, con un aviso de las omitidas. Líneas individuales muy largas también pueden recortarse. Las notas acumuladas tienen un límite técnico cercano a 2 GB. La salida puede contener datos sensibles y los programas pueden cambiar su formato al no escribir en una TTY.
 
-`--open` abre la captura en Nieves durante su ejecución: la pestaña es de solo lectura y pasa a editable al terminar. Fuera de Nieves muestra la ruta al terminar y usa `$EDITOR` si está definido. `fnote_run_open=true` en `nieves.conf` activa esta apertura por defecto. `fnote --run` no recupera la salida de comandos anteriores.
+`--open` abre la captura en Nieves durante su ejecución: la pestaña es de solo lectura y pasa a editable al terminar. Si la captura supera los límites seguros del editor, la actualización de la vista se detiene y el contenido permanece en el archivo. Fuera de Nieves muestra la ruta al terminar y usa `$EDITOR` si está definido. `fnote_run_open=true` en `nieves.conf` activa esta apertura por defecto. `fnote --run` no recupera la salida de comandos anteriores.
 
 ## req
 

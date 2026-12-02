@@ -91,7 +91,7 @@ char *fnote_note_filename(const char *name, gint64 timestamp)
     return g_strdup_printf("%s-%" G_GINT64_FORMAT ".md", name, timestamp);
 }
 
-static char *fnote_config_value(const char *key)
+char *fnote_config_value(const char *key)
 {
     const char *config_home = g_getenv("XDG_CONFIG_HOME");
     char *config_dir, *path, *contents = NULL, *result = NULL;
@@ -117,6 +117,114 @@ static char *fnote_config_value(const char *key)
     g_free(path);
     g_free(config_dir);
     return result;
+}
+
+gsize fnote_editor_limit(const char *key, gsize fallback, gboolean size)
+{
+    g_autofree char *value = fnote_config_value(key);
+    char *end;
+    guint64 number, factor = 1;
+    if (!value || !g_ascii_isdigit(*value)) return fallback;
+    errno = 0;
+    number = g_ascii_strtoull(value, &end, 10);
+    while (g_ascii_isspace(*end)) end++;
+    if (size && !g_ascii_strcasecmp(end, "kb")) factor = 1024;
+    else if (size && !g_ascii_strcasecmp(end, "mb")) factor = 1024 * 1024;
+    else if (*end && (!size || g_ascii_strcasecmp(end, "b"))) return fallback;
+    if (errno || number > fallback / factor) return fallback;
+    return MAX((gsize)(number * factor), 1);
+}
+
+char *fnote_external_editor(gboolean *configured_command)
+{
+    char *editor = fnote_config_value("editor_command");
+    *configured_command = editor && *editor;
+    if (*configured_command) return editor;
+    g_free(editor);
+    const char *value = g_getenv("VISUAL");
+    if (!value || !*value) value = g_getenv("EDITOR");
+    return value && *value ? g_strdup(value) : NULL;
+}
+
+char **fnote_editor_arguments(const char *editor, const char *path, guint line, GError **error)
+{
+    int count;
+    g_auto(GStrv) parsed = NULL;
+    if (!g_shell_parse_argv(editor, &count, &parsed, error)) return NULL;
+    g_autofree char *line_text = g_strdup_printf("%u", line);
+    char **arguments = g_new0(char *, count + 2);
+    for (int index = 0; index < count; index++) {
+        g_auto(GStrv) pieces = g_strsplit(parsed[index], "{line}", -1);
+        g_autofree char *with_line = g_strjoinv(line_text, pieces);
+        g_auto(GStrv) path_pieces = g_strsplit(with_line, "{file}", -1);
+        arguments[index] = g_strjoinv(path, path_pieces);
+    }
+    if (!strstr(editor, "{file}")) arguments[count] = g_strdup(path);
+    return arguments;
+}
+
+gboolean fnote_editor_analyze(const char *path, FnoteEditorAnalysis *analysis, GError **error)
+{
+    int descriptor = g_open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0);
+    struct stat status;
+    char buffer[65540];
+    gsize pending = 0;
+    guint64 current = 0;
+    gboolean last_newline = FALSE;
+    memset(analysis, 0, sizeof(*analysis));
+    if (descriptor < 0) goto io_error;
+    if (fstat(descriptor, &status) != 0) goto io_error;
+    if (!S_ISREG(status.st_mode)) {
+        g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "El archivo no es regular");
+        close(descriptor);
+        return FALSE;
+    }
+    for (;;) {
+        ssize_t count = read(descriptor, buffer + pending, 65536);
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) goto io_error;
+        analysis->size += (guint64)count;
+        gsize length = pending + (gsize)count, offset = 0;
+        while (offset < length) {
+            gunichar character;
+            if (buffer[offset] == '\0') {
+                analysis->binary = TRUE;
+                character = 0;
+            } else character = g_utf8_get_char_validated(buffer + offset, length - offset);
+            if (character == (gunichar)-2 && count > 0) break;
+            if (character == (gunichar)-1 || character == (gunichar)-2) {
+                analysis->binary = TRUE;
+                offset++;
+                current++;
+                last_newline = FALSE;
+                continue;
+            }
+            offset += character == 0 ? 1 : (gsize)(g_utf8_next_char(buffer + offset) - (buffer + offset));
+            if (character == '\n') {
+                analysis->longest = MAX(analysis->longest, current);
+                analysis->lines++;
+                current = 0;
+                last_newline = TRUE;
+            } else {
+                current++;
+                last_newline = FALSE;
+            }
+        }
+        pending = length - offset;
+        memmove(buffer, buffer + offset, pending);
+        if (!count) break;
+    }
+    close(descriptor);
+    analysis->longest = MAX(analysis->longest, current);
+    if (analysis->size && !last_newline) analysis->lines++;
+    analysis->safe = !analysis->binary &&
+        analysis->size <= fnote_editor_limit("editor_max_size", FNOTE_EDITOR_MAX_BYTES, TRUE) &&
+        analysis->longest <= fnote_editor_limit("editor_max_line", FNOTE_EDITOR_MAX_LINE, FALSE);
+    return TRUE;
+io_error:
+    g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno), "%s", g_strerror(errno));
+    if (descriptor >= 0) close(descriptor);
+    return FALSE;
 }
 
 char *fnote_base_directory(void)
@@ -337,7 +445,7 @@ done:
     return result;
 }
 
-char *fnote_read_capture(const char *path, const char *cwd, int *capture_status, GError **error)
+char *fnote_read_capture_bounded(const char *path, const char *cwd, int *capture_status, gsize max_bytes, GError **error)
 {
     char *contents = NULL, *header, *text = NULL, *project = NULL;
     int descriptor;
@@ -361,7 +469,7 @@ char *fnote_read_capture(const char *path, const char *cwd, int *capture_status,
         g_free(header);
         return NULL;
     }
-    if (status.st_size < 0 || (guint64)status.st_size > 8192 + (guint64)FNOTE_MAX_NOTE_BYTES) {
+    if (status.st_size < 0 || (guint64)status.st_size > max_bytes || (guint64)status.st_size > 8192 + (guint64)FNOTE_MAX_NOTE_BYTES) {
         g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Nota demasiado grande");
         close(descriptor);
         g_free(header);
@@ -435,6 +543,11 @@ char *fnote_read_capture(const char *path, const char *cwd, int *capture_status,
     g_free(header);
     g_free(contents);
     return text;
+}
+
+char *fnote_read_capture(const char *path, const char *cwd, int *capture_status, GError **error)
+{
+    return fnote_read_capture_bounded(path, cwd, capture_status, G_MAXSIZE, error);
 }
 
 char *fnote_read(const char *path, const char *cwd, GError **error)

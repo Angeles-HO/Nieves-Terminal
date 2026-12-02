@@ -39,7 +39,7 @@ La compilación genera el ejecutable y los objetos dentro de `build/`.
 Se necesita un compilador de C (por ejemplo, GCC o Clang), Make, GTK 4, VTE, GtkSourceView 5, PCRE2, libsoup 3 y JSON-GLib. En Linux Mint/Ubuntu, instala las dependencias de desarrollo con:
 
 ```sh
-sudo apt install build-essential pkg-config libgtk-4-dev libvte-2.91-gtk4-dev libgtksourceview-5-dev libgdk-pixbuf-2.0-dev libglib2.0-dev libpcre2-dev libsoup-3.0-dev libjson-glib-dev
+sudo apt install build-essential pkg-config libgtk-4-dev libvte-2.91-gtk4-dev libgtksourceview-5-dev libgdk-pixbuf-2.0-dev libglib2.0-dev libpcre2-dev libsoup-3.0-dev libjson-glib-dev python3-gi gir1.2-gdkpixbuf-2.0
 ```
 
 Para revisar las dependencias antes de compilar, ejecuta `./scripts/check-dependencies.sh`. El script consulta los módulos del Makefile, comprueba herramientas y enlace, y analiza los archivos C y sus cabeceras fuera de directorios generados. Resume los faltantes y sugiere paquetes para Debian, Ubuntu y Mint, sin instalar nada. Las cabeceras o módulos que no puede relacionar con un paquete se indican para revisión manual; el preprocesador informa la primera cabecera ausente de cada archivo. Devuelve código 0 si todas las comprobaciones pasan y 1 si hay faltantes o verificaciones pendientes.
@@ -52,6 +52,14 @@ make run
 ```
 
 `make run` abre la ventana gráfica. `make shell` compila solo la shell de consola, disponible como `./build/nieves-shell`; `make run-shell` la ejecuta. `make clean` elimina los artefactos generados.
+
+Para reconstruir, comprobar e instalar Nieves en `~/.local` sin sobrescribir el tema instalado ni los perfiles, ejecuta:
+
+```sh
+./scripts/build-install.sh
+```
+
+El script instala el tema del proyecto solo si todavía no existe un tema instalado. Puedes elegir otro destino con `PREFIX=/ruta/absoluta ./scripts/build-install.sh`. Reinicia Nieves para cargar los ejecutables nuevos.
 
 Para instalar el ejecutable `nt`, su archivo de escritorio y el icono en `/usr/local`, ejecuta `sudo make install`. Puedes cambiar el destino con `PREFIX`, o preparar un árbol de paquetes sin privilegios con `make install DESTDIR=/ruta/temporal`. `preview` necesita `pdftoppm` de Poppler para los PDF.
 

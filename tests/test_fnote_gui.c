@@ -25,6 +25,35 @@ static gboolean test_stop_loop(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
+static void test_source_stream_loaded(GObject *source, GAsyncResult *result, gpointer data)
+{
+    GMainLoop *loop = data;
+    g_autoptr(GError) error = NULL;
+    g_assert_true(gtk_source_file_loader_load_finish(GTK_SOURCE_FILE_LOADER(source), result, &error));
+    g_assert_no_error(error);
+    g_main_loop_quit(loop);
+}
+
+static void test_source_stream_loader(void)
+{
+    const char contents[] = "first line\r\nsecond line\n";
+    g_autoptr(GtkSourceBuffer) buffer = gtk_source_buffer_new(NULL);
+    g_autoptr(GtkSourceFile) file = gtk_source_file_new();
+    g_autoptr(GFile) location = g_file_new_for_path("/tmp/nieves-loader-test.txt");
+    g_autoptr(GInputStream) stream = g_memory_input_stream_new_from_data(contents, sizeof contents - 1, NULL);
+    g_autoptr(GtkSourceFileLoader) loader = g_object_new(GTK_SOURCE_TYPE_FILE_LOADER,
+        "buffer", buffer, "file", file, "location", location, "input-stream", stream, NULL);
+    g_autoptr(GMainLoop) loop = g_main_loop_new(NULL, FALSE);
+    GtkTextIter start, end;
+    gtk_source_buffer_set_implicit_trailing_newline(buffer, FALSE);
+    gtk_source_file_loader_load_async(loader, G_PRIORITY_DEFAULT, NULL, NULL, NULL, NULL,
+                                      test_source_stream_loaded, loop);
+    g_main_loop_run(loop);
+    gtk_text_buffer_get_bounds(GTK_TEXT_BUFFER(buffer), &start, &end);
+    g_autofree char *text = gtk_text_buffer_get_text(GTK_TEXT_BUFFER(buffer), &start, &end, FALSE);
+    g_assert_cmpstr(text, ==, contents);
+}
+
 static void test_layout_frame(void)
 {
     GMainLoop *loop = g_main_loop_new(NULL, FALSE);
@@ -499,15 +528,12 @@ static void test_note_editor(void)
         gtk_text_buffer_set_text(session->note->buffer, "uno\n\tdos", -1);
     }
     {
-        char *maximum = g_malloc(FNOTE_MAX_BYTES + 1);
-        memset(maximum, 'x', FNOTE_MAX_BYTES);
-        maximum[FNOTE_MAX_BYTES] = '\0';
+        char *maximum = g_strnfill(EDITOR_HARD_MAX_LINE, 'x');
         gtk_text_buffer_set_text(session->note->buffer, maximum, -1);
-        session->note->bytes = FNOTE_MAX_NOTE_BYTES;
         gtk_text_buffer_get_end_iter(session->note->buffer, &end);
         gtk_text_buffer_insert(session->note->buffer, &end, "x", -1);
-        g_assert_cmpuint(session->note->bytes, ==, FNOTE_MAX_NOTE_BYTES);
-        g_assert_cmpint(gtk_text_buffer_get_char_count(session->note->buffer), ==, FNOTE_MAX_BYTES);
+        g_assert_cmpuint(session->note->bytes, ==, EDITOR_HARD_MAX_LINE);
+        g_assert_cmpint(gtk_text_buffer_get_char_count(session->note->buffer), ==, EDITOR_HARD_MAX_LINE);
         {
             GtkTextIter start;
             PasteTest paste = {g_main_loop_new(NULL, FALSE), page};
@@ -520,10 +546,9 @@ static void test_note_editor(void)
             gdk_clipboard_read_text_async(clipboard, NULL, test_paste_finished, &paste);
             g_main_loop_run(paste.loop);
             g_main_loop_unref(paste.loop);
-            g_assert_cmpuint(session->note->bytes, ==, FNOTE_MAX_NOTE_BYTES);
+            g_assert_cmpuint(session->note->bytes, ==, EDITOR_HARD_MAX_LINE);
             g_assert_true(gtk_text_buffer_get_has_selection(session->note->buffer));
         }
-        session->note->bytes = FNOTE_MAX_BYTES;
         gtk_text_buffer_set_text(session->note->buffer, "uno\n\tdos", -1);
         g_free(maximum);
     }
@@ -596,8 +621,19 @@ static void test_note_editor(void)
             char *request = g_strconcat("file=", saved, NULL);
             g_assert_true(open_requested_note(terminal, request, getuid()));
             g_free(request);
+            gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+            while (gtk_notebook_get_n_pages(left) < 2 && g_get_monotonic_time() < deadline) {
+                while (g_main_context_iteration(NULL, FALSE));
+                poll(NULL, 0, 10);
+            }
+            g_assert_cmpint(gtk_notebook_get_n_pages(left), ==, 2);
             tab_page = gtk_notebook_get_nth_page(left, 1);
             tab_session = g_object_get_data(G_OBJECT(tab_page), "nieves-session");
+            while (tab_session->note->editor_loading && g_get_monotonic_time() < deadline) {
+                while (g_main_context_iteration(NULL, FALSE));
+                poll(NULL, 0, 10);
+            }
+            g_assert_false(tab_session->note->editor_loading);
             text = note_text(tab_session->note);
             g_assert_cmpstr(text, ==, "uno\n\tdos!");
             g_free(text);
@@ -1731,12 +1767,679 @@ static void test_note_target_name(void)
     g_free(root);
 }
 
+static void test_fm_editor(void)
+{
+    g_autofree char *root = g_dir_make_tmp("nieves-fm-editor-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(root, "file with space.c", NULL);
+    g_autofree char *uri = g_filename_to_uri(path, NULL, NULL);
+    g_autofree char *request = g_strdup_printf("file=%s line=2", uri);
+    GtkWindow *window = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
+    GtkNotebook *left = create_tab_group(window);
+    gtk_window_set_child(window, GTK_WIDGET(left));
+    ImageSession *caller = test_append_session(window, left);
+    g_assert_true(g_file_set_contents(path, "first\nsecond", -1, NULL));
+    g_assert_true(open_requested_editor(caller, request, getuid()));
+    gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (window_tab_count(window) < 2 && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_cmpuint(window_tab_count(window), ==, 2);
+    GtkNotebook *group = active_notebook(window);
+    GtkWidget *page = gtk_notebook_get_nth_page(group, gtk_notebook_get_current_page(group));
+    Note *note = ((ImageSession *)g_object_get_data(G_OBJECT(page), "nieves-session"))->note;
+    while (note->editor_loading && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_false(note->editor_loading);
+    g_assert_cmpint(gtk_text_view_get_wrap_mode(GTK_TEXT_VIEW(note->view)), ==, GTK_WRAP_CHAR);
+    gtk_text_buffer_set_text(note->buffer, "", -1);
+    g_assert_true(note_needs_confirmation(note));
+    g_autoptr(GError) error = NULL;
+    g_assert_true(note_save(note, &error));
+    g_assert_true(g_file_set_contents(path, "external edit", -1, NULL));
+    gtk_text_buffer_set_text(note->buffer, "local edit", -1);
+    g_assert_false(note_save(note, &error));
+    g_autofree char *text = NULL;
+    g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+    g_assert_cmpstr(text, ==, "external edit");
+    g_assert_true(add_note_tab(window, root, NULL, NULL, NULL, -1));
+    group = active_notebook(window);
+    page = gtk_notebook_get_nth_page(group, gtk_notebook_get_current_page(group));
+    note = ((ImageSession *)g_object_get_data(G_OBJECT(page), "nieves-session"))->note;
+    g_assert_cmpint(gtk_text_view_get_wrap_mode(GTK_TEXT_VIEW(note->view)), ==, GTK_WRAP_WORD_CHAR);
+    gtk_window_destroy(window);
+    g_object_unref(window);
+    g_remove(path); g_rmdir(root);
+}
+
+static void test_fm_editor_hard_limits(void)
+{
+    g_assert_true(editor_highlight_allowed(512 * 1024, 1000));
+    g_assert_false(editor_highlight_allowed(512 * 1024 + 1, 1000));
+    g_assert_false(editor_highlight_allowed(512 * 1024, 1001));
+    g_autofree char *root = g_dir_make_tmp("nieves-fm-limits-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(root, "file.txt", NULL);
+    g_autofree char *line = g_strnfill(200000, 'x');
+    EditorLoad load = {.path = path, .max_bytes = EDITOR_HARD_MAX_BYTES, .max_line = EDITOR_HARD_MAX_LINE};
+    g_assert_true(g_file_set_contents(path, line, -1, NULL));
+    g_assert_false(editor_read_snapshot(&load));
+    g_clear_pointer(&load.text, g_free);
+    load.length = load.longest = 0;
+    g_assert_true(g_file_set_contents(path, "a\0b", 3, NULL));
+    g_assert_false(editor_read_snapshot(&load));
+    g_clear_pointer(&load.text, g_free);
+    load.length = load.longest = 0;
+    g_autofree char *allowed = g_strnfill(5000, 'x');
+    g_assert_true(g_file_set_contents(path, allowed, -1, NULL));
+    g_assert_true(editor_read_snapshot(&load));
+    g_assert_cmpuint(load.longest, ==, 5000);
+    g_clear_pointer(&load.text, g_free);
+    g_clear_pointer(&load.etag, g_free);
+    load.length = load.longest = 0;
+    load.max_line = 4999;
+    g_assert_false(editor_read_snapshot(&load));
+    g_clear_pointer(&load.text, g_free);
+    g_remove(path); g_rmdir(root);
+}
+
+static void test_note_capture_hard_limits(void)
+{
+    g_autofree char *root = g_dir_make_tmp("nieves-capture-limits-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(root, "capture.md", NULL);
+    g_autofree char *line = g_strnfill(200000, 'x');
+    GtkWindow *window = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
+    GtkNotebook *group = create_tab_group(window);
+    gtk_window_set_child(window, GTK_WIDGET(group));
+    test_append_session(window, group);
+    g_assert_true(fnote_write(path, root, "safe", NULL));
+    g_assert_true(add_note_tab(window, root, path, "safe", NULL, -1));
+    GtkNotebook *active = active_notebook(window);
+    GtkWidget *page = gtk_notebook_get_nth_page(active, gtk_notebook_get_current_page(active));
+    Note *note = ((ImageSession *)g_object_get_data(G_OBJECT(page), "nieves-session"))->note;
+    g_assert_true(fnote_write(path, root, line, NULL));
+    note_capture_refresh(note);
+    g_autofree char *text = note_text(note);
+    g_assert_cmpstr(text, ==, "safe");
+    g_assert_nonnull(strstr(gtk_label_get_text(GTK_LABEL(note->status)), "archivo"));
+    gtk_window_destroy(window);
+    g_object_unref(window);
+    g_remove(path); g_rmdir(root);
+}
+
+static void test_note_async_file(void)
+{
+    g_autofree char *root = g_dir_make_tmp("nieves-note-async-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(root, "note.md", NULL);
+    g_autofree char *request = g_strconcat("file=", path, NULL);
+    GtkWindow *window = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
+    GtkNotebook *group = create_tab_group(window);
+    gtk_window_set_child(window, GTK_WIDGET(group));
+    ImageSession *caller = test_append_session(window, group);
+    g_assert_true(fnote_write(path, root, "contenido\n", NULL));
+    g_assert_true(open_requested_note(caller, request, getuid()));
+    gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (window_tab_count(window) < 2 && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_cmpuint(window_tab_count(window), ==, 2);
+    GtkNotebook *active = active_notebook(window);
+    GtkWidget *page = gtk_notebook_get_nth_page(active, gtk_notebook_get_current_page(active));
+    Note *note = ((ImageSession *)g_object_get_data(G_OBJECT(page), "nieves-session"))->note;
+    while (note->editor_loading && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_false(note->editor_loading);
+    g_autofree char *original = note_text(note);
+    g_assert_cmpstr(original, ==, "contenido\n");
+    gtk_text_buffer_set_text(note->buffer, "guardado\n", -1);
+    g_assert_true(note_save(note, NULL));
+    g_autofree char *saved = fnote_read(path, root, NULL);
+    g_assert_cmpstr(saved, ==, "guardado\n");
+    g_assert_true(fnote_write(path, root, "externo\n", NULL));
+    gtk_text_buffer_set_text(note->buffer, "local\n", -1);
+    g_autoptr(GError) error = NULL;
+    g_assert_false(note_save(note, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG);
+    g_autofree char *external = fnote_read(path, root, NULL);
+    g_assert_cmpstr(external, ==, "externo\n");
+    gtk_window_destroy(window);
+    g_object_unref(window);
+    g_remove(path); g_rmdir(root);
+}
+
+static void test_rest_async_file(void)
+{
+    g_autofree char *root = g_dir_make_tmp("nieves-rest-async-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(root, "request.rest", NULL);
+    g_autofree char *request = g_strdup_printf("cwd=%s\nfile=%s", root, path);
+    GtkWindow *window = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
+    GtkNotebook *group = create_tab_group(window);
+    gtk_window_set_child(window, GTK_WIDGET(group));
+    ImageSession *caller = test_append_session(window, group);
+    g_assert_true(g_file_set_contents(path, "GET http://localhost/\n", -1, NULL));
+    g_assert_true(open_requested_rest(caller, request, getuid()));
+    gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (window_tab_count(window) < 2 && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_cmpuint(window_tab_count(window), ==, 2);
+    GtkNotebook *active = active_notebook(window);
+    GtkWidget *page = gtk_notebook_get_nth_page(active, gtk_notebook_get_current_page(active));
+    Note *note = ((ImageSession *)g_object_get_data(G_OBJECT(page), "nieves-session"))->note;
+    while (note->editor_loading && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_false(note->editor_loading);
+    g_assert_true(note->is_rest);
+    GtkSourceLanguage *language = gtk_source_buffer_get_language(GTK_SOURCE_BUFFER(note->buffer));
+    g_assert_cmpstr(gtk_source_language_get_id(language), ==, "nieves-rest");
+    g_autofree char *original = note_text(note);
+    g_assert_cmpstr(original, ==, "GET http://localhost/\n");
+    gtk_text_buffer_set_text(note->buffer, "POST http://localhost/\n", -1);
+    g_assert_true(note_save(note, NULL));
+    g_autofree char *saved = NULL;
+    g_assert_true(g_file_get_contents(path, &saved, NULL, NULL));
+    g_assert_cmpstr(saved, ==, "POST http://localhost/\n");
+    g_assert_true(g_file_set_contents(path, "external", -1, NULL));
+    gtk_text_buffer_set_text(note->buffer, "local", -1);
+    g_autoptr(GError) error = NULL;
+    g_assert_false(note_save(note, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG);
+    g_autofree char *new_path = g_build_filename(root, "new.rest", NULL);
+    g_autofree char *new_request = g_strdup_printf("cwd=%s\nfile=%s", root, new_path);
+    g_assert_true(open_requested_rest(caller, new_request, getuid()));
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (window_tab_count(window) < 3 && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_cmpuint(window_tab_count(window), ==, 3);
+    active = active_notebook(window);
+    page = gtk_notebook_get_nth_page(active, gtk_notebook_get_current_page(active));
+    note = ((ImageSession *)g_object_get_data(G_OBJECT(page), "nieves-session"))->note;
+    while (note->editor_loading && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_false(note->editor_loading);
+    g_assert_true(note->new_file);
+    g_assert_true(note_save(note, NULL));
+    g_autofree char *created = NULL;
+    g_assert_true(g_file_get_contents(new_path, &created, NULL, NULL));
+    g_assert_cmpstr(created, ==, rest_template);
+    gtk_window_destroy(window);
+    g_object_unref(window);
+    g_remove(path); g_remove(new_path); g_rmdir(root);
+}
+
+static void test_note_readonly_preview(void)
+{
+    g_autofree char *root = g_dir_make_tmp("nieves-note-preview-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(root, "file.txt", NULL);
+    g_autofree char *request = g_strconcat("preview=", path, NULL);
+    g_autofree char *line = g_strnfill(200000, 'x');
+    GtkWindow *window = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
+    GtkNotebook *group = create_tab_group(window);
+    gtk_window_set_child(window, GTK_WIDGET(group));
+    ImageSession *caller = test_append_session(window, group);
+    g_assert_true(g_file_set_contents(path, line, -1, NULL));
+    g_assert_true(open_requested_note(caller, request, getuid()));
+    gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (window_tab_count(window) < 2 && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_cmpuint(window_tab_count(window), ==, 2);
+    GtkNotebook *active = active_notebook(window);
+    GtkWidget *page = gtk_notebook_get_nth_page(active, gtk_notebook_get_current_page(active));
+    Note *note = ((ImageSession *)g_object_get_data(G_OBJECT(page), "nieves-session"))->note;
+    while (note->editor_loading && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_false(note->editor_loading);
+    g_assert_false(gtk_text_view_get_editable(GTK_TEXT_VIEW(note->view)));
+    g_assert_cmpint(gtk_text_buffer_get_char_count(note->buffer), ==, 201);
+    g_assert_nonnull(strstr(gtk_label_get_text(GTK_LABEL(note->status)), "200000"));
+    g_assert_nonnull(strstr(gtk_label_get_text(GTK_LABEL(note->status)), "editor_command"));
+    g_autofree char *before = note_text(note);
+    PasteTest paste = {g_main_loop_new(NULL, FALSE), page};
+    GdkClipboard *clipboard = gtk_widget_get_clipboard(note->view);
+    gdk_clipboard_set_text(clipboard, "unexpected");
+    gdk_clipboard_read_text_async(clipboard, NULL, test_paste_finished, &paste);
+    g_main_loop_run(paste.loop);
+    g_main_loop_unref(paste.loop);
+    g_autofree char *after = note_text(note);
+    g_assert_cmpstr(after, ==, before);
+    g_autoptr(GError) error = NULL;
+    g_assert_false(note_save(note, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+    gtk_window_destroy(window);
+    g_object_unref(window);
+    g_remove(path); g_rmdir(root);
+}
+
+static void test_note_paste_limits(void)
+{
+    g_autofree char *root = g_dir_make_tmp("nieves-paste-limits-XXXXXX", NULL);
+    g_autofree char *large = g_strnfill(200000, 'x');
+    GtkWindow *window = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
+    GtkNotebook *group = create_tab_group(window);
+    gtk_window_set_child(window, GTK_WIDGET(group));
+    test_append_session(window, group);
+    g_assert_true(add_note_tab(window, root, NULL, "safe", NULL, -1));
+    GtkNotebook *active = active_notebook(window);
+    GtkWidget *page = gtk_notebook_get_nth_page(active, gtk_notebook_get_current_page(active));
+    Note *note = ((ImageSession *)g_object_get_data(G_OBJECT(page), "nieves-session"))->note;
+    GtkTextIter start, end;
+    gtk_text_buffer_get_bounds(note->buffer, &start, &end);
+    gtk_text_buffer_select_range(note->buffer, &start, &end);
+    PasteTest paste = {g_main_loop_new(NULL, FALSE), page};
+    GdkClipboard *clipboard = gtk_widget_get_clipboard(note->view);
+    gdk_clipboard_set_text(clipboard, large);
+    gdk_clipboard_read_text_async(clipboard, NULL, test_paste_finished, &paste);
+    g_main_loop_run(paste.loop);
+    g_main_loop_unref(paste.loop);
+    g_autofree char *text = note_text(note);
+    g_assert_cmpstr(text, ==, "safe");
+    gtk_text_buffer_get_end_iter(note->buffer, &end);
+    gtk_text_buffer_insert(note->buffer, &end, large, -1);
+    g_assert_cmpint(gtk_text_buffer_get_char_count(note->buffer), ==, 4);
+    gtk_window_destroy(window);
+    g_object_unref(window);
+    g_rmdir(root);
+}
+
+static void test_note_cli_preview(void)
+{
+    g_autofree char *root = g_dir_make_tmp("nieves-note-preview-cli-XXXXXX", NULL);
+    g_autofree char *config_dir = g_build_filename(root, "nieves-terminal", NULL);
+    g_autofree char *config_path = g_build_filename(config_dir, "nieves.conf", NULL);
+    g_autofree char *base = g_build_filename(root, "notes", NULL);
+    g_autofree char *notes = g_build_filename(base, "tmp", NULL);
+    g_autofree char *path = g_build_filename(notes, "sample-1234567890123.md", NULL);
+    g_autofree char *config = g_strdup_printf("fnote_dir=%s\n", base);
+    g_autofree char *line = g_strnfill(200000, 'x');
+    g_autofree char *old_config = g_strdup(g_getenv("XDG_CONFIG_HOME"));
+    g_autofree char *old_visual = g_strdup(g_getenv("VISUAL"));
+    g_autofree char *old_editor = g_strdup(g_getenv("EDITOR"));
+    GtkWindow *window = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
+    GtkNotebook *group = create_tab_group(window);
+    gtk_window_set_child(window, GTK_WIDGET(group));
+    ImageSession *terminal = test_append_session(window, group);
+    g_assert_cmpint(g_mkdir_with_parents(config_dir, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(config_path, config, -1, NULL));
+    g_assert_true(fnote_write(path, "/tmp", line, NULL));
+    g_setenv("XDG_CONFIG_HOME", root, TRUE);
+    g_unsetenv("VISUAL");
+    g_unsetenv("EDITOR");
+    g_assert_true(setup_instance_socket(root));
+    test_shell_request(terminal, "fnote -e sample\nexit\n");
+    gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (window_tab_count(window) < 2 && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_cmpuint(window_tab_count(window), ==, 2);
+    GtkNotebook *active = active_notebook(window);
+    GtkWidget *page = gtk_notebook_get_nth_page(active, gtk_notebook_get_current_page(active));
+    Note *note = ((ImageSession *)g_object_get_data(G_OBJECT(page), "nieves-session"))->note;
+    while (note->editor_loading && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_false(note->editor_loading);
+    g_assert_true(note->editor_preview);
+    g_assert_false(gtk_text_view_get_editable(GTK_TEXT_VIEW(note->view)));
+    gtk_window_destroy(window);
+    g_object_unref(window);
+    close_instance_socket();
+    if (old_config) g_setenv("XDG_CONFIG_HOME", old_config, TRUE); else g_unsetenv("XDG_CONFIG_HOME");
+    if (old_visual) g_setenv("VISUAL", old_visual, TRUE); else g_unsetenv("VISUAL");
+    if (old_editor) g_setenv("EDITOR", old_editor, TRUE); else g_unsetenv("EDITOR");
+    g_remove(path); g_rmdir(notes); g_rmdir(base);
+    g_remove(config_path); g_rmdir(config_dir); g_rmdir(root);
+}
+
+static void test_editor_close_during_load(void)
+{
+    g_autofree char *root = g_dir_make_tmp("nieves-editor-close-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(root, "file.txt", NULL);
+    g_autofree char *uri = g_filename_to_uri(path, NULL, NULL);
+    g_autofree char *request = g_strdup_printf("file=%s line=1", uri);
+    g_autofree char *text = g_malloc(512 * 1024);
+    GtkWindow *window = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
+    GtkNotebook *group = create_tab_group(window);
+    gtk_window_set_child(window, GTK_WIDGET(group));
+    ImageSession *caller = test_append_session(window, group);
+    for (gsize index = 0; index < 512 * 1024; index++) text[index] = index % 80 == 79 ? '\n' : 'x';
+    g_assert_true(g_file_set_contents(path, text, 512 * 1024, NULL));
+    g_assert_true(open_requested_editor(caller, request, getuid()));
+    gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+    while (window_tab_count(window) < 2 && g_get_monotonic_time() < deadline) {
+        g_main_context_iteration(NULL, FALSE);
+        poll(NULL, 0, 1);
+    }
+    g_assert_cmpuint(window_tab_count(window), ==, 2);
+    GtkNotebook *active = active_notebook(window);
+    GtkWidget *page = gtk_notebook_get_nth_page(active, gtk_notebook_get_current_page(active));
+    gpointer weak = page;
+    g_object_add_weak_pointer(G_OBJECT(page), &weak);
+    gtk_window_destroy(window);
+    g_object_unref(window);
+    while (weak && g_get_monotonic_time() < deadline) {
+        g_main_context_iteration(NULL, FALSE);
+        poll(NULL, 0, 1);
+    }
+    g_assert_null(weak);
+    g_remove(path); g_rmdir(root);
+}
+
+static void test_editor_gui_fallback(void)
+{
+    g_autofree char *root = g_dir_make_tmp("nieves-gui-fallback-XXXXXX", NULL);
+    g_autofree char *config_dir = g_build_filename(root, "nieves-terminal", NULL);
+    g_autofree char *config_path = g_build_filename(config_dir, "nieves.conf", NULL);
+    g_autofree char *path = g_build_filename(root, "file with space.txt", NULL);
+    g_autofree char *uri = g_filename_to_uri(path, NULL, NULL);
+    g_autofree char *request = g_strdup_printf("file=%s line=2", uri);
+    g_autofree char *line = g_strnfill(200000, 'x');
+    g_autofree char *script = g_build_filename(root, "editor.sh", NULL);
+    g_autofree char *marker = g_build_filename(root, "result", NULL);
+    g_autofree char *quoted_script = g_shell_quote(script);
+    g_autofree char *quoted_marker = g_shell_quote(marker);
+    g_autofree char *config = g_strdup_printf("nex_edit=external\neditor_command=/bin/sh %s {file} {line} %s\n", quoted_script, quoted_marker);
+    g_autofree char *old_config = g_strdup(g_getenv("XDG_CONFIG_HOME"));
+    g_autofree char *old_visual = g_strdup(g_getenv("VISUAL"));
+    g_autofree char *old_editor = g_strdup(g_getenv("EDITOR"));
+    GtkWindow *window = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
+    GtkNotebook *group = create_tab_group(window);
+    gtk_window_set_child(window, GTK_WIDGET(group));
+    ImageSession *caller = test_append_session(window, group);
+    g_assert_cmpint(g_mkdir_with_parents(config_dir, 0700), ==, 0);
+    g_setenv("XDG_CONFIG_HOME", root, TRUE);
+    g_unsetenv("VISUAL");
+    g_unsetenv("EDITOR");
+    g_assert_true(g_file_set_contents(path, line, -1, NULL));
+    g_assert_true(open_requested_editor(caller, request, getuid()));
+    gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (window_tab_count(window) < 2 && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_cmpuint(window_tab_count(window), ==, 2);
+    GtkNotebook *active = active_notebook(window);
+    GtkWidget *page = gtk_notebook_get_nth_page(active, gtk_notebook_get_current_page(active));
+    Note *note = ((ImageSession *)g_object_get_data(G_OBJECT(page), "nieves-session"))->note;
+    while (note->editor_loading && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_true(note->editor_preview);
+    g_assert_false(note->editor_loading);
+    g_assert_true(g_file_set_contents(script, "printf '%s\\n%s\\n' \"$1\" \"$2\" > \"$3\"\n", -1, NULL));
+    g_assert_true(g_file_set_contents(config_path, config, -1, NULL));
+    g_assert_true(g_file_set_contents(path, "safe\n", -1, NULL));
+    g_assert_true(open_requested_editor(caller, request, getuid()));
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (!g_file_test(marker, G_FILE_TEST_EXISTS) && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_autofree char *output = NULL;
+    g_assert_true(g_file_get_contents(marker, &output, NULL, NULL));
+    g_autofree char *expected = g_strdup_printf("%s\n2\n", path);
+    g_assert_cmpstr(output, ==, expected);
+    gtk_window_destroy(window);
+    g_object_unref(window);
+    if (old_config) g_setenv("XDG_CONFIG_HOME", old_config, TRUE); else g_unsetenv("XDG_CONFIG_HOME");
+    if (old_visual) g_setenv("VISUAL", old_visual, TRUE); else g_unsetenv("VISUAL");
+    if (old_editor) g_setenv("EDITOR", old_editor, TRUE); else g_unsetenv("EDITOR");
+    g_remove(marker); g_remove(script); g_remove(path); g_remove(config_path); g_rmdir(config_dir); g_rmdir(root);
+}
+
+typedef struct {
+    gint64 previous, maximum;
+} EditorLatency;
+
+static gboolean test_editor_latency_tick(gpointer data)
+{
+    EditorLatency *latency = data;
+    gint64 now = g_get_monotonic_time();
+    latency->maximum = MAX(latency->maximum, now - latency->previous);
+    latency->previous = now;
+    return G_SOURCE_CONTINUE;
+}
+
+static void test_fm_editor_latency(gconstpointer data)
+{
+    guint scenario = GPOINTER_TO_UINT(data);
+    gsize length = scenario == 1 ? 128 * 1024 : scenario == 3 ? 512 * 1024 : EDITOR_HARD_MAX_BYTES;
+    g_autofree char *root = g_dir_make_tmp("nieves-fm-latency-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(root, scenario == 3 ? "file.c" : "file.txt", NULL);
+    g_autofree char *uri = g_filename_to_uri(path, NULL, NULL);
+    g_autofree char *request = g_strdup_printf("file=%s line=1", uri);
+    g_autofree char *contents = g_malloc(length);
+    g_autofree char *old_config = g_strdup(g_getenv("XDG_CONFIG_HOME"));
+    GtkWindow *window = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
+    GtkWindow *other = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
+    GtkNotebook *group = create_tab_group(window);
+    gtk_window_set_child(window, GTK_WIDGET(group));
+    ImageSession *caller = test_append_session(window, group);
+    for (gsize index = 0; index < length; index++) {
+        gsize width = scenario == 2 ? 5001 : scenario == 3 ? 1001 : 80;
+        contents[index] = scenario == 1 || index % width == width - 1 ? '\n' : 'x';
+    }
+    g_assert_true(g_file_set_contents(path, contents, length, NULL));
+    g_setenv("XDG_CONFIG_HOME", root, TRUE);
+    gtk_window_present(window);
+    gtk_window_present(other);
+    test_layout_frame();
+    EditorLatency latency = {.previous = g_get_monotonic_time()};
+    guint timer = g_timeout_add(10, test_editor_latency_tick, &latency);
+    g_assert_true(open_requested_editor(caller, request, getuid()));
+    gint64 deadline = g_get_monotonic_time() + 15 * G_USEC_PER_SEC;
+    Note *note = NULL;
+    while (g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        if (window_tab_count(window) == 2) {
+            GtkNotebook *active = active_notebook(window);
+            GtkWidget *page = gtk_notebook_get_nth_page(active, gtk_notebook_get_current_page(active));
+            note = ((ImageSession *)g_object_get_data(G_OBJECT(page), "nieves-session"))->note;
+            if (!note->editor_loading) break;
+        }
+        poll(NULL, 0, 1);
+    }
+    g_assert_nonnull(note);
+    g_assert_false(note->editor_loading);
+    if (scenario == 3) g_assert_true(gtk_source_buffer_get_highlight_syntax(GTK_SOURCE_BUFFER(note->buffer)));
+    test_layout_frame();
+    g_source_remove(timer);
+    g_test_message("maximum GTK loop interval: %.1f ms", latency.maximum / 1000.0);
+    g_assert_cmpint(latency.maximum, <, 100000);
+    g_assert_true(gtk_widget_get_visible(GTK_WIDGET(other)));
+    g_assert_cmpint(gtk_text_buffer_get_char_count(note->buffer), ==, length);
+    gtk_window_destroy(other);
+    gtk_window_destroy(window);
+    g_object_unref(other);
+    g_object_unref(window);
+    if (old_config) g_setenv("XDG_CONFIG_HOME", old_config, TRUE);
+    else g_unsetenv("XDG_CONFIG_HOME");
+    g_remove(path); g_rmdir(root);
+}
+
+static void test_fm_editor_from_terminal(gconstpointer data)
+{
+    g_autofree char *root = g_dir_make_tmp("nieves-fm-live-XXXXXX", NULL);
+    g_autofree char *folder = g_build_filename(root, "project", NULL);
+    g_autofree char *path = g_build_filename(folder, "example.c", NULL);
+    g_autofree char *runtime = g_build_filename(root, "runtime", NULL);
+    g_autofree char *socket_dir = g_build_filename(runtime, "nieves", NULL);
+    g_autofree char *cwd = g_get_current_dir();
+    g_autofree char *program = g_build_filename(cwd, "modules", "fm", "fm", NULL);
+    gsize length = GPOINTER_TO_UINT(data);
+    g_autofree char *long_line = length ? g_strnfill(length, 'x') : NULL;
+    char *command[] = {program, folder, NULL};
+    char **environment = g_get_environ();
+    GtkWindow *window = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
+    GtkNotebook *left = create_tab_group(window);
+    ImageSession *terminal = g_new0(ImageSession, 1);
+    PreferencesState preferences = {0};
+    gint64 deadline;
+    g_assert_cmpint(g_mkdir(folder, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir(runtime, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(path, long_line ? long_line : "first\nsecond\n", -1, NULL));
+    g_assert_true(setup_instance_socket(runtime));
+    theme_load(&preferences.theme, "theme.conf");
+    g_object_set_data(G_OBJECT(window), "preferences-state", &preferences);
+    gtk_window_set_child(window, GTK_WIDGET(left));
+    terminal->window = window;
+    terminal->page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    terminal->terminal = VTE_TERMINAL(g_object_ref_sink(vte_terminal_new()));
+    terminal->focus_widget = GTK_WIDGET(terminal->terminal);
+    gtk_box_append(GTK_BOX(terminal->page), terminal->focus_widget);
+    g_object_set_data_full(G_OBJECT(terminal->page), "nieves-session", terminal, free_image_session);
+    gtk_notebook_append_page(left, terminal->page, create_tab_label(terminal));
+    g_assert_true(setup_image_socket(terminal));
+    environment = g_environ_setenv(environment, "NIEVES_APP_SOCKET", instance_socket_path, TRUE);
+    environment = g_environ_setenv(environment, "NIEVES_TAB_ID", terminal->tab_id, TRUE);
+    environment = g_environ_setenv(environment, "XDG_CONFIG_HOME", root, TRUE);
+    environment = g_environ_setenv(environment, "TERM", "xterm-256color", TRUE);
+    gtk_window_set_default_size(window, 1100, 800);
+    gtk_window_present(window);
+    vte_terminal_spawn_async(terminal->terminal, VTE_PTY_DEFAULT, folder, command, environment,
+                             G_SPAWN_DEFAULT, NULL, NULL, NULL, -1, NULL,
+                             on_spawn_complete, g_object_ref(terminal->page));
+    g_strfreev(environment);
+    g_assert_true(test_terminal_text_matches(terminal->terminal, "example.c", TRUE, 10));
+    vte_terminal_feed_child(terminal->terminal, "je", 2);
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (window_tab_count(window) < 2 && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_cmpuint(window_tab_count(window), ==, 2);
+    GtkNotebook *group = active_notebook(window);
+    GtkWidget *page = gtk_notebook_get_nth_page(group, gtk_notebook_get_current_page(group));
+    ImageSession *editor = g_object_get_data(G_OBJECT(page), "nieves-session");
+    g_assert_nonnull(editor);
+    g_assert_nonnull(editor->note);
+    while (editor->note->editor_loading && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_false(editor->note->editor_loading);
+    g_assert_cmpint(gtk_source_buffer_get_highlight_syntax(GTK_SOURCE_BUFFER(editor->note->buffer)), ==, length == 0);
+    g_assert_cmpstr(editor->note->path, ==, path);
+    g_assert_cmpint(gtk_text_view_get_wrap_mode(GTK_TEXT_VIEW(editor->note->view)), ==, GTK_WRAP_CHAR);
+    g_assert_cmpint(gtk_text_buffer_get_char_count(editor->note->buffer), ==, length ? (int)length : 13);
+    GtkTextIter end;
+    gtk_text_buffer_get_end_iter(editor->note->buffer, &end);
+    gtk_text_buffer_insert(editor->note->buffer, &end, "!", 1);
+    if (length) {
+        g_assert_cmpint(gtk_text_buffer_get_char_count(editor->note->buffer), ==, length);
+        gtk_text_buffer_get_end_iter(editor->note->buffer, &end);
+        gtk_text_buffer_insert(editor->note->buffer, &end, "\n!", 2);
+    }
+    g_autoptr(GError) error = NULL;
+    g_assert_true(note_save(editor->note, &error));
+    g_autofree char *saved = NULL;
+    gsize saved_length = 0;
+    g_assert_true(g_file_get_contents(path, &saved, &saved_length, NULL));
+    g_assert_cmpuint(saved_length, ==, (length ? length + 2 : 14));
+    g_assert_cmpint(saved[saved_length - 1], ==, '!');
+    g_assert_cmpint(kill(terminal->child_pid, 0), ==, 0);
+    test_layout_frame();
+    vte_terminal_feed_child(terminal->terminal, "/example\r", -1);
+    g_assert_true(test_terminal_text_matches(terminal->terminal, "filtro: example", TRUE, 5));
+    g_assert_cmpint(kill(terminal->child_pid, 0), ==, 0);
+    gtk_window_destroy(window);
+    g_object_unref(window);
+    close_instance_socket();
+    g_remove(path); g_rmdir(folder); g_rmdir(socket_dir); g_rmdir(runtime); g_rmdir(root);
+}
+
+static void test_fm_picture(void)
+{
+    ImageSession session = {0};
+    session.terminal = VTE_TERMINAL(g_object_ref_sink(vte_terminal_new()));
+    session.layer = GTK_FIXED(g_object_ref_sink(gtk_fixed_new()));
+    FILE *pixels = tmpfile();
+    g_assert_nonnull(pixels);
+    const guint8 red[] = {255, 0, 0, 255};
+    g_assert_cmpuint(fwrite(red, 1, sizeof(red), pixels), ==, sizeof(red));
+    fflush(pixels);
+    g_assert_true(fm_show_picture(&session, "30 2 3 2 1 1", fileno(pixels)));
+    GdkTexture *texture = GDK_TEXTURE(gtk_picture_get_paintable(GTK_PICTURE(session.fm_picture)));
+    guint32 pixel = 0;
+    gdk_texture_download(texture, (guchar *)&pixel, sizeof(pixel));
+    g_assert_cmphex(pixel, ==, 0xffff0000);
+    g_assert_false(fm_show_picture(&session, "30 2 3 2 100 100", fileno(pixels)));
+    fm_clear_picture(&session);
+    g_assert_null(gtk_widget_get_first_child(GTK_WIDGET(session.layer)));
+    fclose(pixels); g_object_unref(session.layer); g_object_unref(session.terminal);
+}
+
+static void test_nex_font_fallback(void)
+{
+    FcConfig *original = FcConfigReference(FcConfigGetCurrent());
+    FcConfig *isolated = FcConfigCreate();
+    g_assert_true(FcConfigAppFontAddFile(isolated, (const FcChar8 *)"/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"));
+    g_assert_true(FcConfigSetCurrent(isolated));
+    g_assert_true(load_nex_symbols());
+    g_autoptr(PangoFontMap) map = pango_cairo_font_map_new();
+    PangoContext *context = pango_font_map_create_context(map);
+    g_autoptr(PangoLayout) layout = pango_layout_new(context);
+    g_object_unref(context);
+    PangoFontDescription *base = pango_font_description_from_string("DejaVu Sans Mono 14");
+    pango_layout_set_font_description(layout, base);
+    pango_layout_set_text(layout, "M", -1);
+    int cell;
+    pango_layout_get_pixel_size(layout, &cell, NULL);
+    pango_layout_set_text(layout, "\357\201\273", -1);
+    g_assert_cmpint(pango_layout_get_unknown_glyphs_count(layout), ==, 0);
+    PangoLayoutIter *iter = pango_layout_get_iter(layout);
+    PangoFontDescription *used = pango_font_describe(pango_layout_iter_get_run_readonly(iter)->item->analysis.font);
+    g_assert_cmpstr(pango_font_description_get_family(used), ==, "Symbols Nerd Font Mono");
+    PangoRectangle ink;
+    pango_layout_get_pixel_extents(layout, &ink, NULL);
+    g_assert_cmpint(ink.width, >, 0);
+    g_assert_cmpint(ink.width, <=, cell);
+    pango_font_description_free(used); pango_layout_iter_free(iter); pango_font_description_free(base);
+    FcConfigSetCurrent(original); FcConfigDestroy(original); FcConfigDestroy(isolated);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_setenv("GTK_IM_MODULE", "simple", TRUE);
     if (!gtk_init_check()) return 77;
     g_test_add_func("/fnote/gui/target-name", test_note_target_name);
+    g_test_add_func("/fm/gui/editor", test_fm_editor);
+    g_test_add_func("/fm/gui/source-stream-loader", test_source_stream_loader);
+    g_test_add_func("/fm/gui/editor-hard-limits", test_fm_editor_hard_limits);
+    g_test_add_func("/fnote/gui/capture-hard-limits", test_note_capture_hard_limits);
+    g_test_add_func("/fnote/gui/async-file", test_note_async_file);
+    g_test_add_func("/req/gui/async-file", test_rest_async_file);
+    g_test_add_func("/fnote/gui/readonly-preview", test_note_readonly_preview);
+    g_test_add_func("/fnote/gui/paste-limits", test_note_paste_limits);
+    g_test_add_func("/fnote/gui/cli-preview", test_note_cli_preview);
+    g_test_add_func("/fm/gui/editor-close-during-load", test_editor_close_during_load);
+    g_test_add_func("/fm/gui/editor-fallback", test_editor_gui_fallback);
+    g_test_add_data_func("/fm/gui/editor-latency", GINT_TO_POINTER(0), test_fm_editor_latency);
+    g_test_add_data_func("/fm/gui/editor-many-lines", GINT_TO_POINTER(1), test_fm_editor_latency);
+    g_test_add_data_func("/fm/gui/editor-max-lines", GINT_TO_POINTER(2), test_fm_editor_latency);
+    g_test_add_data_func("/fm/gui/editor-highlight-latency", GINT_TO_POINTER(3), test_fm_editor_latency);
+    g_test_add_data_func("/fm/gui/editor-from-terminal", GINT_TO_POINTER(0), test_fm_editor_from_terminal);
+    g_test_add_data_func("/fm/gui/editor-long-line", GUINT_TO_POINTER(5000), test_fm_editor_from_terminal);
+    g_test_add_func("/fm/gui/picture", test_fm_picture);
+    g_test_add_func("/fm/gui/font-fallback", test_nex_font_fallback);
     g_test_add_func("/fnote/gui/editor", test_note_editor);
     g_test_add_func("/req/gui/editor", test_rest_editor);
     g_test_add_func("/tabs/gui/move-between-windows", test_move_between_windows);

@@ -4,6 +4,7 @@
 #include "../src/preferences.c"
 
 #include <glib/gstdio.h>
+#include <cairo-pdf.h>
 #include <signal.h>
 #include <sys/resource.h>
 #if defined(__GLIBC__)
@@ -12,6 +13,7 @@
 #if defined(GDK_WINDOWING_X11)
 #include <gdk/x11/gdkx.h>
 #include <X11/Xatom.h>
+#include <X11/keysym.h>
 #include <dlfcn.h>
 #endif
 
@@ -387,6 +389,82 @@ static gboolean wallpaper_window_test(const Theme *theme)
     return passed;
 }
 
+static gboolean wallpaper_transparency_test(const Theme *base)
+{
+    static const guint8 gif[] = {
+        'G','I','F','8','9','a', 1,0,1,0,0x80,0,0, 0,0,0, 255,0,0,
+        0x21,0xf9,4,0,5,0,0,0, 0x2c,0,0,0,0,1,0,1,0,0, 2,2,0x44,1,0, 0x3b
+    };
+    GtkWidget *window = gtk_window_new(), *overlay = gtk_overlay_new();
+    GtkWidget *picture = gtk_picture_new(), *terminal = vte_terminal_new();
+    ImageSession session = {.wallpaper = GTK_PICTURE(picture), .terminal = VTE_TERMINAL(terminal)};
+    Theme theme = *base;
+    GMainLoop *loop = g_main_loop_new(NULL, FALSE);
+    char *path = NULL;
+    int descriptor = g_file_open_tmp("nieves-transparency-XXXXXX.gif", &path, NULL);
+    gboolean passed = descriptor >= 0;
+    if (descriptor >= 0) close(descriptor);
+    if (passed) passed = g_file_set_contents(path, (const char *)gif, sizeof(gif), NULL);
+    theme.window_opacity = 50;
+    theme.tab_opacity = -1;
+    g_strlcpy(theme.terminal_background, "#000000", sizeof(theme.terminal_background));
+    gtk_widget_add_css_class(picture, "nieves-window-background");
+    gtk_overlay_set_child(GTK_OVERLAY(overlay), picture);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), terminal);
+    gtk_window_set_child(GTK_WINDOW(window), overlay);
+    g_object_set_data(G_OBJECT(window), "nieves-window-wallpaper", picture);
+    window_apply_background_css(GTK_WINDOW(window), &theme);
+    app_apply_window_opacity(GTK_WINDOW(window), &theme);
+    gtk_window_set_default_size(GTK_WINDOW(window), 480, 240);
+    gtk_window_present(GTK_WINDOW(window));
+    if (passed) passed = wallpaper_apply_static(&session, path, &theme) &&
+                         wallpaper_apply_static(&session, "", &theme);
+    vte_terminal_feed(VTE_TERMINAL(terminal), "\033[?25l\033[38;2;0;255;0mMMMMMMMM", -1);
+    g_timeout_add(200, stop_loop, loop);
+    g_main_loop_run(loop);
+    for (int explicit_opacity = 0; explicit_opacity <= 100 && passed; explicit_opacity += 100) {
+        GdkPaintable *paintable;
+        GtkSnapshot *snapshot;
+        GskRenderNode *node;
+        GdkTexture *texture;
+        guchar *pixels;
+        int width, height;
+        guint alpha;
+        gboolean opaque_text = FALSE;
+        if (explicit_opacity == 100) {
+            theme.tab_opacity = 100;
+            app_apply_terminal_theme(VTE_TERMINAL(terminal), &theme);
+            while (g_main_context_iteration(NULL, FALSE)) {}
+        }
+        paintable = gtk_widget_paintable_new(overlay);
+        snapshot = gtk_snapshot_new();
+        gdk_paintable_snapshot(paintable, GDK_SNAPSHOT(snapshot), gtk_widget_get_width(overlay), gtk_widget_get_height(overlay));
+        node = gtk_snapshot_free_to_node(snapshot);
+        texture = node != NULL ? gsk_renderer_render_texture(gtk_native_get_renderer(GTK_NATIVE(window)), node, NULL) : NULL;
+        if (texture == NULL) { if (node != NULL) gsk_render_node_unref(node); g_object_unref(paintable); passed = FALSE; break; }
+        width = gdk_texture_get_width(texture); height = gdk_texture_get_height(texture);
+        pixels = g_malloc((gsize)width * height * 4);
+        gdk_texture_download(texture, pixels, (gsize)width * 4);
+#if G_BYTE_ORDER == G_LITTLE_ENDIAN
+        alpha = pixels[((gsize)(height / 2) * width + width / 2) * 4 + 3];
+        for (gsize index = 0; index < (gsize)width * height; index++)
+            if (pixels[index * 4 + 1] > 245 && pixels[index * 4 + 3] > 245) opaque_text = TRUE;
+#else
+        alpha = pixels[((gsize)(height / 2) * width + width / 2) * 4];
+        for (gsize index = 0; index < (gsize)width * height; index++)
+            if (pixels[index * 4 + 2] > 245 && pixels[index * 4] > 245) opaque_text = TRUE;
+#endif
+        passed = opaque_text && (explicit_opacity == 0 ? alpha >= 120 && alpha <= 135 : alpha >= 250);
+        if (!passed) g_printerr("Transparencia tras quitar GIF: alpha=%u, texto opaco=%d, tab=%d\n", alpha, opaque_text, theme.tab_opacity);
+        g_free(pixels); g_object_unref(texture); gsk_render_node_unref(node); g_object_unref(paintable);
+    }
+    gtk_window_destroy(GTK_WINDOW(window));
+    if (path != NULL) g_remove(path);
+    g_free(path);
+    g_main_loop_unref(loop);
+    return passed;
+}
+
 static gboolean wallpaper_render_test(void)
 {
     static const char *const modes[] = {"fill", "fit", "center", "tile"};
@@ -645,7 +723,7 @@ static int test_wallpaper(void)
         gtk_picture_get_paintable(current.wallpaper) == NULL ||
         g_object_get_data(G_OBJECT(current.terminal), "nieves-wallpaper-active") == NULL) goto done;
     copied = g_strdup(state.theme.wallpaper_path);
-    if (!g_file_test(copied, G_FILE_TEST_IS_REGULAR) || !wallpaper_render_test() || !editor_opacity_pixels_test(&state.theme) || !wallpaper_window_test(&state.theme) ||
+    if (!g_file_test(copied, G_FILE_TEST_IS_REGULAR) || !wallpaper_render_test() || !editor_opacity_pixels_test(&state.theme) || !wallpaper_window_test(&state.theme) || !wallpaper_transparency_test(&state.theme) ||
         !wallpaper_animation_test(&state.theme) || !wallpaper_battery_test()) goto done;
     if (!wallpaper_pixels_visible(&current) ||
         send_wallpaper_test(&current, sender, "WALLPAPER_OPTION opacity 50") != 2 ||
@@ -1761,6 +1839,265 @@ done:
     return result;
 }
 
+#if defined(GDK_WINDOWING_X11)
+static void diagnose_nex_spawned(VteTerminal *terminal, GPid pid, GError *error, gpointer data)
+{
+    (void)terminal;
+    if (!error) *(GPid *)data = pid;
+}
+
+static int diagnose_nex_mouse_click(void)
+{
+    g_autofree char *directory = g_dir_make_tmp("nieves-nex-mouse-XXXXXX", NULL);
+    g_autofree char *cwd = g_get_current_dir();
+    g_autofree char *program = g_build_filename(cwd, "modules", "fm", "fm", NULL);
+    g_autofree char *long_name = g_strconcat("cortado.txt_", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", NULL);
+    g_autofree char *long_path = g_build_filename(directory, long_name, NULL);
+    g_autofree char *space_path = g_build_filename(directory, "nombre con espacios.txt", NULL);
+    char *command[] = {program, directory, NULL};
+    g_auto(GStrv) environment = g_get_environ();
+    GtkWidget *window = g_object_ref_sink(gtk_window_new());
+    VteTerminal *terminal = VTE_TERMINAL(vte_terminal_new());
+    ImageSession session = {0};
+    void *library = dlopen("libXtst.so.6", RTLD_NOW | RTLD_LOCAL), *symbol;
+    int (*motion)(Display *, int, int, int, unsigned long) = NULL;
+    int (*button)(Display *, unsigned int, Bool, unsigned long) = NULL;
+    int (*key)(Display *, unsigned int, Bool, unsigned long) = NULL;
+    GPid pid = 0;
+    int result = 1;
+    if (!directory || !library || !GDK_IS_X11_DISPLAY(gdk_display_get_default()) ||
+        !g_file_set_contents(long_path, "x", -1, NULL) || !g_file_set_contents(space_path, "x", -1, NULL)) goto done;
+    symbol = dlsym(library, "XTestFakeMotionEvent"); memcpy(&motion, &symbol, sizeof(motion));
+    symbol = dlsym(library, "XTestFakeButtonEvent"); memcpy(&button, &symbol, sizeof(button));
+    symbol = dlsym(library, "XTestFakeKeyEvent"); memcpy(&key, &symbol, sizeof(key));
+    if (!motion || !button || !key) goto done;
+    session.window = GTK_WINDOW(window);
+    session.terminal = terminal;
+    register_terminal_session(&session);
+    gtk_window_set_default_size(GTK_WINDOW(window), 650, 400);
+    gtk_window_set_child(GTK_WINDOW(window), GTK_WIDGET(terminal));
+    setup_terminal_links(&session);
+    gtk_window_present(GTK_WINDOW(window));
+    environment = g_environ_setenv(g_steal_pointer(&environment), "TERM", "xterm-256color", TRUE);
+    environment = g_environ_setenv(g_steal_pointer(&environment), "NIEVES_APP_SOCKET", instance_socket_path, TRUE);
+    environment = g_environ_setenv(g_steal_pointer(&environment), "NIEVES_TAB_ID", session.tab_id, TRUE);
+    environment = g_environ_setenv(g_steal_pointer(&environment), "DISPLAY", "", TRUE);
+    environment = g_environ_setenv(g_steal_pointer(&environment), "WAYLAND_DISPLAY", "", TRUE);
+    vte_terminal_spawn_async(terminal, VTE_PTY_DEFAULT, directory, command, environment, G_SPAWN_DEFAULT,
+                             NULL, NULL, NULL, -1, NULL, diagnose_nex_spawned, &pid);
+    gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+    gboolean found[2] = {FALSE, FALSE};
+    while ((!pid || !found[0] || !found[1]) && g_get_monotonic_time() < deadline) {
+        drag_dispatch();
+        for (glong row = 0; row < vte_terminal_get_row_count(terminal); row++) {
+            for (glong column = 0; column < vte_terminal_get_column_count(terminal); column++) {
+                char *match = vte_terminal_check_match_at(terminal,
+                    (column + .5) * vte_terminal_get_char_width(terminal),
+                    (row + .5) * vte_terminal_get_char_height(terminal), NULL);
+                if (match && g_str_has_prefix(match, "cortado.txt_")) found[0] = TRUE;
+                if (match && strcmp(match, "espacios.txt") == 0) found[1] = TRUE;
+                g_free(match);
+            }
+        }
+    }
+    if (!pid || !found[0] || !found[1] || session.fm_mouse_owner != pid) goto done;
+    int reply = -1;
+    if (test_instance_request(&session, "FM_MOUSE_OFF", strlen("FM_MOUSE_OFF"), -1, &reply, sizeof(reply)) != sizeof(reply) ||
+        reply != 0 || session.fm_mouse_owner != pid) goto done;
+    if (test_instance_request(&session, "FM_MOUSE_ON", strlen("FM_MOUSE_ON"), -1, &reply, sizeof(reply)) != sizeof(reply) ||
+        reply != 0 || session.fm_mouse_owner != pid) goto done;
+    session.child_pid = pid;
+    Display *display = gdk_x11_display_get_xdisplay(gtk_widget_get_display(window));
+    GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
+    Window ignored;
+    int origin_x, origin_y, last_x = 0, last_y = 0;
+    if (!XTranslateCoordinates(display, gdk_x11_surface_get_xid(surface), DefaultRootWindow(display),
+                               0, 0, &origin_x, &origin_y, &ignored)) goto done;
+    for (guint target = 0; target < 2; target++) {
+        gboolean clicked = FALSE, dialog_found = FALSE;
+        for (glong row = 0; !clicked && row < vte_terminal_get_row_count(terminal); row++) {
+            for (glong column = 0; !clicked && column < vte_terminal_get_column_count(terminal); column++) {
+                int x = (int)((column + .5) * vte_terminal_get_char_width(terminal));
+                int y = (int)((row + .5) * vte_terminal_get_char_height(terminal));
+                char *match = vte_terminal_check_match_at(terminal, x, y, NULL);
+                if (match && (target == 0 ? g_str_has_prefix(match, "cortado.txt_") : strcmp(match, "espacios.txt") == 0)) {
+                    g_print("Diagnóstico Nex %s: texto reconocido por la ventana: %s\n", target ? "con espacios" : "recortado", match);
+                    XRaiseWindow(display, gdk_x11_surface_get_xid(surface));
+                    XSetInputFocus(display, gdk_x11_surface_get_xid(surface), RevertToParent, CurrentTime);
+                    motion(display, -1, origin_x + x, origin_y + y, CurrentTime);
+                    XFlush(display); drag_dispatch();
+                    key(display, XKeysymToKeycode(display, XK_Control_L), True, CurrentTime);
+                    XFlush(display); drag_dispatch();
+                    button(display, 1, True, CurrentTime); button(display, 1, False, CurrentTime);
+                    XFlush(display); drag_dispatch();
+                    key(display, XKeysymToKeycode(display, XK_Control_L), False, CurrentTime);
+                    XFlush(display);
+                    drag_dispatch();
+                    last_x = x;
+                    last_y = y;
+                    clicked = TRUE;
+                }
+                g_free(match);
+            }
+        }
+        GListModel *windows = gtk_window_get_toplevels();
+        for (guint index = 0; index < g_list_model_get_n_items(windows); index++) {
+            GtkWindow *dialog = g_list_model_get_item(windows, index);
+            if (gtk_window_get_transient_for(dialog) == GTK_WINDOW(window)) {
+                dialog_found = TRUE;
+                gtk_window_destroy(dialog);
+            }
+            g_object_unref(dialog);
+        }
+        g_print("Diagnóstico Nex %s: %s diálogo de la ventana\n", target ? "con espacios" : "recortado", dialog_found ? "apareció" : "no apareció");
+        if (dialog_found) goto done;
+        g_autofree char *text = NULL;
+        for (guint attempt = 0; attempt < 20; attempt++) {
+            g_free(text);
+            text = vte_terminal_get_text_format(terminal, VTE_FORMAT_TEXT);
+            if (strstr(text, "No hay entorno gráfico")) break;
+            drag_dispatch();
+        }
+        if (!strstr(text, "No hay entorno gráfico")) {
+            g_printerr("Nex no confirmó el clic: %s\n", text);
+            goto done;
+        }
+    }
+    motion(display, -1, origin_x + last_x, origin_y + last_y, CurrentTime);
+    XFlush(display); drag_dispatch();
+    for (guint click = 0; click < 2; click++) {
+        button(display, 1, True, CurrentTime); button(display, 1, False, CurrentTime);
+        XFlush(display); drag_dispatch();
+        g_autofree char *text = vte_terminal_get_text_format(terminal, VTE_FORMAT_TEXT);
+        gboolean preview = strstr(text, "línea ") != NULL;
+        if (preview != (click == 1)) goto done;
+    }
+    g_print("Diagnóstico Nex: clic selecciona y doble clic abre la vista previa\n");
+    vte_terminal_feed_child(terminal, "Q", 1);
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while ((session.fm_mouse_owner || kill(pid, 0) == 0) && g_get_monotonic_time() < deadline) drag_dispatch();
+    if (session.fm_mouse_owner || kill(pid, 0) == 0) goto done;
+    pid = 0;
+    feed_title(terminal, "\033[2J\033[Hhttps://example.com/nex-after-exit");
+    XSetInputFocus(display, gdk_x11_surface_get_xid(surface), RevertToParent, CurrentTime);
+    motion(display, -1, origin_x + vte_terminal_get_char_width(terminal) * 4,
+           origin_y + vte_terminal_get_char_height(terminal) / 2, CurrentTime);
+    XFlush(display); drag_dispatch();
+    key(display, XKeysymToKeycode(display, XK_Control_L), True, CurrentTime);
+    XFlush(display); drag_dispatch();
+    button(display, 1, True, CurrentTime); button(display, 1, False, CurrentTime);
+    XFlush(display); drag_dispatch();
+    key(display, XKeysymToKeycode(display, XK_Control_L), False, CurrentTime);
+    XFlush(display); drag_dispatch();
+    gboolean restored = FALSE;
+    GListModel *windows = gtk_window_get_toplevels();
+    for (guint index = 0; index < g_list_model_get_n_items(windows); index++) {
+        GtkWindow *dialog = g_list_model_get_item(windows, index);
+        if (gtk_window_get_transient_for(dialog) == GTK_WINDOW(window) &&
+            g_strcmp0(g_object_get_data(G_OBJECT(dialog), "nieves-url"), "https://example.com/nex-after-exit") == 0) {
+            restored = TRUE;
+            gtk_window_destroy(dialog);
+        }
+        g_object_unref(dialog);
+    }
+    g_print("Diagnóstico Nex: enlaces normales %s al salir\n", restored ? "restaurados" : "no restaurados");
+    if (!restored) goto done;
+    result = 0;
+done:
+    if (pid) kill(pid, SIGTERM);
+    if (session.tab_id) {
+        g_hash_table_remove(terminal_sessions, session.tab_id);
+        g_free(session.tab_id);
+    }
+    gtk_window_destroy(GTK_WINDOW(window));
+    g_object_unref(window);
+    if (library) dlclose(library);
+    if (directory) { g_remove(long_path); g_remove(space_path); g_rmdir(directory); }
+    return result;
+}
+
+static int diagnose_terminal_mouse_click(void)
+{
+    GtkWidget *window = gtk_window_new();
+    VteTerminal *terminal = VTE_TERMINAL(vte_terminal_new());
+    ImageSession session = {0};
+    g_autoptr(VtePty) pty = NULL;
+    void *library = dlopen("libXtst.so.6", RTLD_NOW | RTLD_LOCAL), *symbol;
+    int (*motion)(Display *, int, int, int, unsigned long) = NULL;
+    int (*button)(Display *, unsigned int, Bool, unsigned long) = NULL;
+    int (*key)(Display *, unsigned int, Bool, unsigned long) = NULL;
+    Display *display;
+    GdkSurface *surface;
+    Window ignored;
+    int origin_x, origin_y, result = 1;
+    gboolean dialog_found = FALSE;
+    g_object_ref_sink(window);
+    if (!library || !GDK_IS_X11_DISPLAY(gdk_display_get_default())) goto done;
+    symbol = dlsym(library, "XTestFakeMotionEvent"); memcpy(&motion, &symbol, sizeof(motion));
+    symbol = dlsym(library, "XTestFakeButtonEvent"); memcpy(&button, &symbol, sizeof(button));
+    symbol = dlsym(library, "XTestFakeKeyEvent"); memcpy(&key, &symbol, sizeof(key));
+    if (!motion || !button || !key) goto done;
+    session.window = GTK_WINDOW(window);
+    session.terminal = terminal;
+    gtk_window_set_default_size(GTK_WINDOW(window), 800, 200);
+    gtk_window_set_child(GTK_WINDOW(window), GTK_WIDGET(terminal));
+    pty = vte_pty_new_sync(VTE_PTY_DEFAULT, NULL, NULL);
+    if (!pty) goto done;
+    vte_terminal_set_pty(terminal, pty);
+    setup_terminal_links(&session);
+    gtk_window_present(GTK_WINDOW(window));
+    feed_title(terminal, "\033[?1000hhttps://example.com/test\r\n");
+    drag_dispatch();
+    surface = gtk_native_get_surface(GTK_NATIVE(window));
+    display = gdk_x11_display_get_xdisplay(gtk_widget_get_display(window));
+    if (!surface || !XTranslateCoordinates(display, gdk_x11_surface_get_xid(surface), DefaultRootWindow(display),
+                                           0, 0, &origin_x, &origin_y, &ignored)) goto done;
+    motion(display, -1, origin_x + vte_terminal_get_char_width(terminal) * 4,
+           origin_y + vte_terminal_get_char_height(terminal) / 2, CurrentTime);
+    XFlush(display);
+    drag_dispatch();
+    GdkCursor *cursor = gtk_widget_get_cursor(GTK_WIDGET(terminal));
+    g_print("Diagnóstico: cursor con mouse activo: %s\n", cursor ? gdk_cursor_get_name(cursor) : "(sin cursor)");
+        motion(display, -1, origin_x + vte_terminal_get_char_width(terminal) * 70,
+            origin_y + vte_terminal_get_char_height(terminal) / 2, CurrentTime);
+        XFlush(display);
+        drag_dispatch();
+        cursor = gtk_widget_get_cursor(GTK_WIDGET(terminal));
+        g_print("Diagnóstico: cursor fuera del enlace con mouse activo: %s\n", cursor ? gdk_cursor_get_name(cursor) : "(sin cursor)");
+        feed_title(terminal, "\033[?1000l");
+        cursor = gtk_widget_get_cursor(GTK_WIDGET(terminal));
+        g_print("Diagnóstico: cursor fuera del enlace con mouse inactivo: %s\n", cursor ? gdk_cursor_get_name(cursor) : "(sin cursor)");
+        feed_title(terminal, "\033[?1000h");
+        motion(display, -1, origin_x + vte_terminal_get_char_width(terminal) * 4,
+            origin_y + vte_terminal_get_char_height(terminal) / 2, CurrentTime);
+        XFlush(display);
+        drag_dispatch();
+    key(display, XKeysymToKeycode(display, XK_Control_L), True, CurrentTime);
+    button(display, 1, True, CurrentTime);
+    button(display, 1, False, CurrentTime);
+    key(display, XKeysymToKeycode(display, XK_Control_L), False, CurrentTime);
+    XFlush(display);
+    drag_dispatch();
+    GListModel *windows = gtk_window_get_toplevels();
+    for (guint index = 0; index < g_list_model_get_n_items(windows); index++) {
+        GtkWindow *dialog = g_list_model_get_item(windows, index);
+        if (gtk_window_get_transient_for(dialog) == GTK_WINDOW(window) &&
+            g_object_get_data(G_OBJECT(dialog), "nieves-url")) {
+            dialog_found = TRUE;
+            gtk_window_destroy(dialog);
+        }
+        g_object_unref(dialog);
+    }
+    g_print("Diagnóstico: Ctrl+clic con ?1000h %s diálogo de la ventana\n", dialog_found ? "abrió" : "no abrió");
+    result = dialog_found ? 0 : 1;
+done:
+    gtk_window_destroy(GTK_WINDOW(window));
+    g_object_unref(window);
+    if (library) dlclose(library);
+    return result;
+}
+#endif
+
 static int test_terminal_links(void)
 {
     GtkWidget *window = gtk_window_new();
@@ -2331,11 +2668,31 @@ static gboolean wait_for_image_test(ImageTest *test, int stage)
     return success;
 }
 
+static gboolean preview_pixel(GtkWidget *window, GtkWidget *overlay, GtkWidget *picture, guint32 expected)
+{
+    graphene_rect_t bounds;
+    if (!gtk_widget_get_visible(picture) || !gtk_widget_compute_bounds(picture, overlay, &bounds)) return FALSE;
+    GtkSnapshot *snapshot = gtk_snapshot_new();
+    gtk_widget_snapshot_child(window, overlay, snapshot);
+    GskRenderNode *node = gtk_snapshot_free_to_node(snapshot);
+    if (!node) return FALSE;
+    g_autoptr(GdkTexture) frame = gsk_renderer_render_texture(gtk_native_get_renderer(GTK_NATIVE(window)), node, NULL);
+    gsk_render_node_unref(node);
+    int width = gdk_texture_get_width(frame), height = gdk_texture_get_height(frame);
+    int column = MAX(0, (int)bounds.origin.x) + 5, row = MAX(0, (int)bounds.origin.y) + 5;
+    if (column >= width || row >= height) return FALSE;
+    g_autofree guint32 *pixels = g_new(guint32, (gsize)width * height);
+    gdk_texture_download(frame, (guchar *)pixels, (gsize)width * 4);
+    return (pixels[(gsize)row * width + column] & 0xffffff) == expected;
+}
+
 static int test_real_image_commands(void)
 {
     char *directory = g_dir_make_tmp("nieves-image-test-XXXXXX", NULL);
     char *first = g_build_filename(directory, "first.png", NULL);
     char *second = g_build_filename(directory, "second.png", NULL);
+    g_autofree char *pdf = g_build_filename(directory, "second.pdf", NULL);
+    g_autofree char *converter = g_find_program_in_path("pdftoppm");
     char *log_path = g_build_filename(directory, "log.txt", NULL);
     char *large_log_path = g_build_filename(directory, "large-log.txt", NULL);
     char *bashrc = g_build_filename(directory, ".bashrc_nt", NULL);
@@ -2370,6 +2727,12 @@ static int test_real_image_commands(void)
     if (!gdk_pixbuf_save(pixbuf, first, "png", NULL, NULL)) goto done;
     gdk_pixbuf_fill(pixbuf, 0x0000ffff);
     if (!gdk_pixbuf_save(pixbuf, second, "png", NULL, NULL)) goto done;
+    if (converter) {
+        cairo_surface_t *surface = cairo_pdf_surface_create(pdf, 60, 160);
+        cairo_t *context = cairo_create(surface);
+        cairo_set_source_rgb(context, 0, 0, 1);
+        cairo_paint(context); cairo_show_page(context); cairo_destroy(context); cairo_surface_destroy(surface);
+    }
     for (index = 1; index <= 8000; index++) g_string_append_printf(log, "log-line-%d\n", index);
     if (!g_file_set_contents(log_path, log->str, (gssize)log->len, NULL)) goto done;
     g_string_truncate(log, 0);
@@ -2469,7 +2832,7 @@ static int test_real_image_commands(void)
     vte_terminal_feed_child(test.terminal, "\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r", -1);
     if (!wait_for_image_test(&test, 3)) goto done;
     vte_terminal_get_cursor_position(test.terminal, &column, &initial_row);
-    vte_terminal_feed_child(test.terminal, "icat first.png\r", -1);
+    vte_terminal_feed_child(test.terminal, "preview first.png\r", -1);
     if (!wait_for_image_test(&test, 1)) goto done;
     image = terminal_images->data;
     {
@@ -2483,6 +2846,10 @@ static int test_real_image_commands(void)
                  vte_terminal_get_char_height(test.terminal) ||
             picture_bounds.origin.y - terminal_bounds.origin.y != (float)y) {
             g_printerr("La imagen no quedó alineada con la línea siguiente al comando\n");
+            goto done;
+        }
+        if (!preview_pixel(window, overlay, image->picture, 0xff0000)) {
+            g_printerr("preview reservó filas sin pintar la imagen\n");
             goto done;
         }
     }
@@ -2608,6 +2975,13 @@ static int test_real_image_commands(void)
         g_printerr("La limpieza de la ventana esperó al arranque de Bash\n");
         goto done;
     }
+    vte_terminal_feed_child(test.terminal, converter ? "preview second.pdf\r" : "preview second.png\r", -1);
+    if (!wait_for_image_test(&test, 1)) goto done;
+    image = terminal_images->data;
+    if (!preview_pixel(window, overlay, image->picture, 0x0000ff)) {
+        g_printerr("preview no pintó tras borrar el historial: marcador %ld, origen %ld\n", image->row, history_origin);
+        goto done;
+    }
     vte_terminal_set_scrollback_lines(test.terminal, 10000);
     started = g_get_monotonic_time();
     vte_terminal_feed_child(test.terminal,
@@ -2630,6 +3004,7 @@ static int test_real_image_commands(void)
     result = 0;
 done:
     if (result != 0) g_printerr("Falló la prueba integrada de icat y clear\n");
+    g_remove(pdf);
     if (test.spawned) {
         vte_terminal_feed_child(test.terminal, "exit\r", -1);
         if (!wait_for_image_test(&test, 4)) {
@@ -3511,6 +3886,10 @@ int main(void)
     if (g_getenv("NIEVES_TEST_LAYOUT_ONLY") != NULL) return test_layout_slots() || test_layout_designs() || test_layout_ratios() || test_tab_indicators();
     if (g_getenv("NIEVES_TEST_CONFIG_ONLY") != NULL) return test_opacity_config();
     if (g_getenv("NIEVES_TEST_LINKS_ONLY") != NULL) return test_terminal_links();
+#if defined(GDK_WINDOWING_X11)
+    if (g_getenv("NIEVES_TEST_MOUSE_DIAGNOSE") != NULL) return diagnose_terminal_mouse_click();
+    if (g_getenv("NIEVES_TEST_NEX_MOUSE_DIAGNOSE") != NULL) return diagnose_nex_mouse_click();
+#endif
     if (g_getenv("NIEVES_TEST_SHORTCUTS_ONLY") != NULL) return test_terminal_shortcuts();
     if (g_getenv("NIEVES_TEST_CLIPBOARD_ONLY") != NULL) return test_native_clipboard();
     if (g_getenv("NIEVES_TEST_SESSIONS_ONLY") != NULL) return test_session_image_isolation();

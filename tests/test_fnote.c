@@ -1042,6 +1042,75 @@ static void test_capture_streaming(void)
     g_test_trap_assert_passed();
 }
 
+static void test_editor_analysis(void)
+{
+    g_autofree char *root = g_dir_make_tmp("nieves-editor-analysis-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(root, "file.txt", NULL);
+    g_autofree char *text = g_malloc(65537);
+    FnoteEditorAnalysis analysis;
+    memset(text, 'x', 65535);
+    text[65535] = (char)0xc3;
+    text[65536] = (char)0xa9;
+    g_assert_true(g_file_set_contents(path, text, 65537, NULL));
+    g_assert_true(fnote_editor_analyze(path, &analysis, NULL));
+    g_assert_cmpuint(analysis.size, ==, 65537);
+    g_assert_cmpuint(analysis.longest, ==, 65536);
+    g_assert_cmpuint(analysis.lines, ==, 1);
+    g_assert_false(analysis.binary);
+    g_assert_false(analysis.safe);
+    g_assert_true(g_file_set_contents(path, "a\nb\n", 4, NULL));
+    g_assert_true(fnote_editor_analyze(path, &analysis, NULL));
+    g_assert_cmpuint(analysis.lines, ==, 2);
+    g_assert_true(analysis.safe);
+    g_assert_true(g_file_set_contents(path, "a\0b", 3, NULL));
+    g_assert_true(fnote_editor_analyze(path, &analysis, NULL));
+    g_assert_true(analysis.binary);
+    g_assert_false(analysis.safe);
+    g_remove(path);
+    g_rmdir(root);
+}
+
+static void test_editor_external_limits(void)
+{
+    if (g_test_subprocess()) {
+        g_autofree char *root = g_dir_make_tmp("nieves-external-editor-XXXXXX", NULL);
+        g_autofree char *config_dir = g_build_filename(root, "nieves-terminal", NULL);
+        g_autofree char *config_path = g_build_filename(config_dir, "nieves.conf", NULL);
+        g_autofree char *base = g_build_filename(root, "notes", NULL);
+        g_autofree char *directory = g_build_filename(base, g_path_get_basename(root), NULL);
+        g_autofree char *path = g_build_filename(directory, "sample-1234567890123.md", NULL);
+        g_autofree char *script = g_build_filename(root, "editor script.sh", NULL);
+        g_autofree char *marker = g_build_filename(root, "result", NULL);
+        g_autofree char *quoted_script = g_shell_quote(script);
+        g_autofree char *quoted_marker = g_shell_quote(marker);
+        g_autofree char *config = g_strdup_printf("fnote_dir=%s\nnex_edit=internal\neditor_command=/bin/sh %s {file} {line} %s\n",
+                                                   base, quoted_script, quoted_marker);
+        g_autofree char *line = g_strnfill(200000, 'x');
+        char *arguments[] = {"fnote", "-e", "sample", NULL};
+        g_assert_cmpint(g_mkdir_with_parents(config_dir, 0700), ==, 0);
+        g_setenv("XDG_CONFIG_HOME", root, TRUE);
+        g_setenv("VISUAL", "/bin/false", TRUE);
+        g_setenv("EDITOR", "/bin/false", TRUE);
+        g_unsetenv("NIEVES_APP_SOCKET");
+        g_unsetenv("NIEVES_IMAGE_SOCKET");
+        g_assert_cmpint(chdir(root), ==, 0);
+        g_assert_true(g_file_set_contents(config_path, config, -1, NULL));
+        g_assert_true(g_file_set_contents(script, "printf '%s\\n%s\\n' \"$1\" \"$2\" > \"$3\"\n", -1, NULL));
+        g_assert_true(fnote_write(path, root, line, NULL));
+        g_assert_cmpint(fnote_run(3, arguments, NULL), ==, 0);
+        gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+        while (!g_file_test(marker, G_FILE_TEST_EXISTS) && g_get_monotonic_time() < deadline) poll(NULL, 0, 10);
+        g_autofree char *output = NULL;
+        g_assert_true(g_file_get_contents(marker, &output, NULL, NULL));
+        g_autofree char *expected = g_strdup_printf("%s\n1\n", path);
+        g_assert_cmpstr(output, ==, expected);
+        remove_test_tree(root);
+        return;
+    }
+    g_test_trap_subprocess(NULL, 10000000, 0);
+    g_test_trap_assert_passed();
+}
+
 int main(int argc, char **argv)
 {
     if (g_getenv("NIEVES_TEST_SHELL") == NULL) {
@@ -1051,6 +1120,8 @@ int main(int argc, char **argv)
     }
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/fnote/storage", test_note_storage);
+    g_test_add_func("/fnote/editor-analysis", test_editor_analysis);
+    g_test_add_func("/fnote/editor-external-limits", test_editor_external_limits);
     g_test_add_func("/fnote/legacy-notes", test_legacy_notes);
     g_test_add_func("/fnote/legacy-desktop", test_legacy_desktop);
     g_test_add_func("/fnote/project-versions", test_project_versions);

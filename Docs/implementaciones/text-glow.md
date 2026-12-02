@@ -12,6 +12,30 @@ La API pública de VTE permite consultar texto, pero no ofrece una capa de glifo
 
 La sonda [test_vte_glow_probe.c](../../tests/test_vte_glow_probe.c) crea un solo VTE sin proceso de terminal. Captura sus nodos y selecciona únicamente los nodos `text` que encuentra en contenedores y transformaciones. Genera una copia desenfocada a 2 px con intensidad del 15 %, la dibuja detrás de la captura original nítida y compara los píxeles. Es una prueba de la estrategia, no una implementación integrada ni un filtro completo de nodos GSK.
 
+## Experimento local de sombra configurable
+
+El parche aislado [vte-single-shadow.patch](vte-single-shadow.patch) parte de VTE 0.76.0 y dibuja una sombra del color efectivo a un desplazamiento diagonal, antes de cada corrida Pango monocroma. No es un halo centrado ni modifica la biblioteca instalada. Se activa al crear el widget con `VTE_LAB_GLOW=1`; `VTE_LAB_GLOW_INTENSITY` acepta enteros de 0 a 100 (predeterminado 15), y `VTE_LAB_GLOW_OFFSET` de 1 a 3 píxeles lógicos (predeterminado 1). Los valores inválidos recuperan el valor predeterminado. Son variables del laboratorio, no opciones de Nieves.
+
+Para reproducirlo se necesitan Meson, Ninja, un compilador C/C++ y las dependencias de desarrollo de VTE, incluida liblz4. Desde la raíz de Nieves, con `LAB` apuntando a un directorio absoluto vacío y `PROJECT` a la raíz del proyecto:
+
+```sh
+curl -fL https://download.gnome.org/sources/vte/0.76/vte-0.76.0.tar.xz -o "$LAB/vte.tar.xz"
+printf '%s  %s\n' bbce30b8f504370b12d6439c07a82993e97d7e9afe2dd367817cd58ff029ffda "$LAB/vte.tar.xz" | sha256sum -c -
+tar -xf "$LAB/vte.tar.xz" -C "$LAB"
+patch --fuzz=0 -p1 -d "$LAB/vte-0.76.0" -i "$PROJECT/Docs/implementaciones/vte-single-shadow.patch"
+meson setup "$LAB/obj" "$LAB/vte-0.76.0" --buildtype=release -Dgtk3=false -Dgtk4=true -Dgir=false -Dvapi=false -D_systemd=false -Dgnutls=false -Ddocs=false
+ninja -C "$LAB/obj" src/libvte-2.91-gtk4.so.0
+make -C "$PROJECT" build/test-vte-glow-probe
+cd "$PROJECT"
+LD_LIBRARY_PATH="$LAB/obj/src" VTE_LAB_GLOW=1 VTE_LAB_GLOW_INTENSITY=15 VTE_LAB_GLOW_OFFSET=1 xvfb-run -a ./build/test-vte-glow-probe
+```
+
+La variante sin GnuTLS solo debe recibir datos sintéticos. No instalarla ni modificar el entorno de la sesión habitual. La sonda genera capturas en `build/`; utiliza otro directorio de trabajo con un subdirectorio `build/` si necesitas conservar capturas anteriores.
+
+En esta PC se compiló la variante y se ejecutó la sonda con Cairo bajo Xvfb: las capturas con efecto apagado e intensidad 0 coincidieron, igual que las capturas con intensidad 15 y un valor inválido. Intensidad 50 y desplazamiento 2 generaron imágenes diferentes. Esto verifica los controles en esa escena, no la calidad ni la compatibilidad completa. No se repitió aquí la medición de rendimiento; la prueba virtual anterior en la otra PC mostró un aumento considerable de CPU y no representa el rendimiento GPU real.
+
+La selección suspende el efecto; Minifont y glifos de color no tienen sombra. El dibujo por corrida no garantiza una capa de sombra globalmente ordenada. Sixel, escalas fraccionarias e interacción completa siguen sin validar. Por esas limitaciones y el coste observado, no se integra como preferencia estable.
+
 Ejecutar con una sesión gráfica disponible:
 
 ```sh

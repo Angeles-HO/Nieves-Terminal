@@ -2,10 +2,12 @@
 #define NIEVES_MON_LANG_EN_H
 
 #define MON_TEXT_PROCESS_ENDED "▶ %s · ended · %s"
-#define MON_TEXT_ACTIONS "ACTIONS  Ctrl+A exe folder  Ctrl+G cwd tab  Ctrl+T terminate  Ctrl+K kill  Ctrl+S stop/resume  Ctrl+X command  Ctrl+Y PID"
+#define MON_TEXT_ACTION_OPEN "OPEN     Ctrl+A: executable folder   Ctrl+G: working directory in new tab"
+#define MON_TEXT_ACTION_COPY "COPY     Ctrl+X: command line        Ctrl+Y: process ID"
+#define MON_TEXT_ACTION_CONTROL "PROCESS  Ctrl+S: pause/resume   Ctrl+T: request termination (TERM)   Ctrl+K: force quit (KILL)"
 #define MON_TEXT_UNAVAILABLE "unavailable"
 #define MON_TEXT_PROCESS_METADATA "cwd %s · exe %s · started %s"
-#define MON_TEXT_EXPANDED_HELP "\033[1;36m Ctrl+A exe folder · Ctrl+G cwd tab · Ctrl+T terminate · Ctrl+K kill · Ctrl+S stop · Ctrl+X command · Ctrl+Y PID · PageUp/PageDown details\033[0m"
+#define MON_TEXT_EXPANDED_HELP "\033[1;36m PageUp/PageDown: scroll process details · Enter: collapse\033[0m"
 #define MON_TEXT_SELECT_HELP "Click/↑↓ select process · Shift+drag text"
 #define MON_TEXT_FOOTER "q quit · space pause · Tab focus · ←→ column · Enter sort · d detail · k kernel · +/- interval"
 #define MON_TEXT_PROCESS_TITLE "Processes%s · sort: %s %s · kernel: %s"

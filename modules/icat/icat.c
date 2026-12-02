@@ -127,7 +127,7 @@ static int send_image_to_gui(const char *socket_path, const char *image_path, in
     unsigned long long sequence = ++image_sequence;
     const char *request;
     if (image_path == NULL) {
-        snprintf(clear_request, sizeof(clear_request), "CLEAR_%ld_%llu", (long)getpid(), sequence);
+        snprintf(clear_request, sizeof(clear_request), "SYNC_CLEAR_%ld_%llu", (long)getpid(), sequence);
         request = clear_request;
     } else {
         if (width > 0 && height > 0) {
@@ -146,7 +146,13 @@ static int send_image_to_gui(const char *socket_path, const char *image_path, in
     if (socket_fd < 0) return 0;
     sent = nieves_instance_send(socket_fd, request, image_path_length, MSG_DONTWAIT, -1);
     if (sent != (ssize_t)image_path_length) { close(socket_fd); return 0; }
-    if (image_path == NULL) { close(socket_fd); return 1; }
+    if (image_path == NULL) {
+        printf("\033]2;NIEVES_CLEAR_%ld_%llu\007", (long)getpid(), sequence);
+        fflush(stdout);
+        int confirmed = nieves_instance_receive(socket_fd, &rows, sizeof(rows), 1000) == (ssize_t)sizeof(rows) && rows == 1;
+        close(socket_fd);
+        return confirmed;
+    }
     printf("\033]2;NIEVES_ICAT_%ld_%llu\007", (long)getpid(), sequence);
     fflush(stdout);
     if (nieves_instance_receive(socket_fd, &rows, sizeof(rows), 5000) == (ssize_t)sizeof(rows) && rows > 0) {

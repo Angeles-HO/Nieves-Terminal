@@ -24,7 +24,7 @@ package_for_module() {
         libsoup-3.0) printf '%s' libsoup-3.0-dev ;;
         json-glib-1.0) printf '%s' libjson-glib-dev ;;
         gtksourceview-5) printf '%s' libgtksourceview-5-dev ;;
-        glib-2.0|gobject-2.0|gio-2.0) printf '%s' libglib2.0-dev ;;
+        glib-2.0|gobject-2.0|gio-2.0|gio-unix-2.0) printf '%s' libglib2.0-dev ;;
         x11) printf '%s' libx11-dev ;;
         *) return 1 ;;
     esac
@@ -66,6 +66,11 @@ fi
 if ! command -v glib-compile-resources >/dev/null 2>&1; then
     missing+=('glib-compile-resources no está disponible')
     suggest_package libglib2.0-dev-bin
+fi
+if ! /usr/bin/python3 -c 'import curses, gi; gi.require_version("GdkPixbuf", "2.0"); from gi.repository import Gio, GdkPixbuf' 2>/dev/null; then
+    missing+=('Nex necesita Python 3 con curses, PyGObject y GdkPixbuf')
+    suggest_package python3-gi
+    suggest_package gir1.2-gdkpixbuf-2.0
 fi
 if find tests -type f -name '*.py' -print -quit 2>/dev/null | grep -q . &&
     ! command -v python3 >/dev/null 2>&1; then

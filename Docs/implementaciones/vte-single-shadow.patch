@@ -1,0 +1,65 @@
+--- a/src/drawing-gsk.cc
++++ b/src/drawing-gsk.cc
+@@ -138,6 +138,19 @@
+         /* Create text node with offset of first glyph */
+         auto node = gsk_text_node_new (font, &glyph_string, color, &offset);
+         if (node != nullptr) {
++                if (glow_rows && glow_intensity > 0 && !gsk_text_node_has_color_glyphs(node)) {
++                        auto tint = *color;
++                        tint.alpha *= glow_intensity / 100.0f;
++                        auto const shadow = gsk_text_node_new(font, &glyph_string, &tint, &offset);
++                        if (shadow) {
++                                graphene_point_t const displacement = {static_cast<float>(glow_offset), static_cast<float>(glow_offset)};
++                                gtk_snapshot_save(m_snapshot);
++                                gtk_snapshot_translate(m_snapshot, &displacement);
++                                gtk_snapshot_append_node(m_snapshot, shadow);
++                                gtk_snapshot_restore(m_snapshot);
++                                gsk_render_node_unref(shadow);
++                        }
++                }
+                 gtk_snapshot_append_node (m_snapshot, node);
+                 gsk_render_node_unref (node);
+         }
+--- a/src/drawing-gsk.hh
++++ b/src/drawing-gsk.hh
+@@ -43,6 +43,18 @@
+         DrawingGsk& operator=(DrawingGsk&&) = delete;
+ 
+         void set_snapshot(GtkSnapshot *snapshot) noexcept;
++        static int glow_setting(char const* name, int fallback, int minimum, int maximum) noexcept {
++                auto const value = g_getenv(name);
++                if (!value || !*value) return fallback;
++                char* end = nullptr;
++                auto const parsed = g_ascii_strtoll(value, &end, 10);
++                if (*end || parsed < minimum || parsed > maximum) return fallback;
++                return static_cast<int>(parsed);
++        }
++        bool glow_rows{false};
++        bool const glow_enabled{g_strcmp0(g_getenv("VTE_LAB_GLOW"), "1") == 0};
++        int const glow_intensity{glow_setting("VTE_LAB_GLOW_INTENSITY", 15, 0, 100)};
++        int const glow_offset{glow_setting("VTE_LAB_GLOW_OFFSET", 1, 1, 3)};
+ 
+         cairo_t* begin_cairo(int x,
+                              int y,
+--- a/src/vte.cc
++++ b/src/vte.cc
+@@ -9947,6 +9947,9 @@
+ 
+         /* and now paint them */
+         auto const first_row = first_displayed_row();
++#if VTE_GTK == 4
++        m_draw.glow_rows = m_draw.glow_enabled && m_selection_resolved.empty();
++#endif
+         draw_rows(m_screen,
+                   region,
+                   first_row,
+@@ -9955,6 +9958,9 @@
+                   m_cell_width,
+                   m_cell_height);
+ 
++#if VTE_GTK == 4
++        m_draw.glow_rows = false;
++#endif
+ 	paint_im_preedit_string();
+ 
+         m_draw.unclip_border();
