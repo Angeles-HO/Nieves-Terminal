@@ -48,6 +48,7 @@ typedef struct {
     char ls_executable_color[THEME_COLOR_LENGTH];
     char ls_archive_color[THEME_COLOR_LENGTH];
     char ls_old_color[THEME_COLOR_LENGTH];
+    char fm_icons[16];
     int ls_bold;
     char module_color[THEME_COLOR_LENGTH];
     char mon_label_color[THEME_COLOR_LENGTH];

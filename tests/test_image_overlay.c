@@ -13,6 +13,7 @@
 #if defined(GDK_WINDOWING_X11)
 #include <gdk/x11/gdkx.h>
 #include <X11/Xatom.h>
+#include <X11/keysym.h>
 #include <dlfcn.h>
 #endif
 
@@ -1838,6 +1839,265 @@ done:
     return result;
 }
 
+#if defined(GDK_WINDOWING_X11)
+static void diagnose_nex_spawned(VteTerminal *terminal, GPid pid, GError *error, gpointer data)
+{
+    (void)terminal;
+    if (!error) *(GPid *)data = pid;
+}
+
+static int diagnose_nex_mouse_click(void)
+{
+    g_autofree char *directory = g_dir_make_tmp("nieves-nex-mouse-XXXXXX", NULL);
+    g_autofree char *cwd = g_get_current_dir();
+    g_autofree char *program = g_build_filename(cwd, "modules", "fm", "fm", NULL);
+    g_autofree char *long_name = g_strconcat("cortado.txt_", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", NULL);
+    g_autofree char *long_path = g_build_filename(directory, long_name, NULL);
+    g_autofree char *space_path = g_build_filename(directory, "nombre con espacios.txt", NULL);
+    char *command[] = {program, directory, NULL};
+    g_auto(GStrv) environment = g_get_environ();
+    GtkWidget *window = g_object_ref_sink(gtk_window_new());
+    VteTerminal *terminal = VTE_TERMINAL(vte_terminal_new());
+    ImageSession session = {0};
+    void *library = dlopen("libXtst.so.6", RTLD_NOW | RTLD_LOCAL), *symbol;
+    int (*motion)(Display *, int, int, int, unsigned long) = NULL;
+    int (*button)(Display *, unsigned int, Bool, unsigned long) = NULL;
+    int (*key)(Display *, unsigned int, Bool, unsigned long) = NULL;
+    GPid pid = 0;
+    int result = 1;
+    if (!directory || !library || !GDK_IS_X11_DISPLAY(gdk_display_get_default()) ||
+        !g_file_set_contents(long_path, "x", -1, NULL) || !g_file_set_contents(space_path, "x", -1, NULL)) goto done;
+    symbol = dlsym(library, "XTestFakeMotionEvent"); memcpy(&motion, &symbol, sizeof(motion));
+    symbol = dlsym(library, "XTestFakeButtonEvent"); memcpy(&button, &symbol, sizeof(button));
+    symbol = dlsym(library, "XTestFakeKeyEvent"); memcpy(&key, &symbol, sizeof(key));
+    if (!motion || !button || !key) goto done;
+    session.window = GTK_WINDOW(window);
+    session.terminal = terminal;
+    register_terminal_session(&session);
+    gtk_window_set_default_size(GTK_WINDOW(window), 650, 400);
+    gtk_window_set_child(GTK_WINDOW(window), GTK_WIDGET(terminal));
+    setup_terminal_links(&session);
+    gtk_window_present(GTK_WINDOW(window));
+    environment = g_environ_setenv(g_steal_pointer(&environment), "TERM", "xterm-256color", TRUE);
+    environment = g_environ_setenv(g_steal_pointer(&environment), "NIEVES_APP_SOCKET", instance_socket_path, TRUE);
+    environment = g_environ_setenv(g_steal_pointer(&environment), "NIEVES_TAB_ID", session.tab_id, TRUE);
+    environment = g_environ_setenv(g_steal_pointer(&environment), "DISPLAY", "", TRUE);
+    environment = g_environ_setenv(g_steal_pointer(&environment), "WAYLAND_DISPLAY", "", TRUE);
+    vte_terminal_spawn_async(terminal, VTE_PTY_DEFAULT, directory, command, environment, G_SPAWN_DEFAULT,
+                             NULL, NULL, NULL, -1, NULL, diagnose_nex_spawned, &pid);
+    gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+    gboolean found[2] = {FALSE, FALSE};
+    while ((!pid || !found[0] || !found[1]) && g_get_monotonic_time() < deadline) {
+        drag_dispatch();
+        for (glong row = 0; row < vte_terminal_get_row_count(terminal); row++) {
+            for (glong column = 0; column < vte_terminal_get_column_count(terminal); column++) {
+                char *match = vte_terminal_check_match_at(terminal,
+                    (column + .5) * vte_terminal_get_char_width(terminal),
+                    (row + .5) * vte_terminal_get_char_height(terminal), NULL);
+                if (match && g_str_has_prefix(match, "cortado.txt_")) found[0] = TRUE;
+                if (match && strcmp(match, "espacios.txt") == 0) found[1] = TRUE;
+                g_free(match);
+            }
+        }
+    }
+    if (!pid || !found[0] || !found[1] || session.fm_mouse_owner != pid) goto done;
+    int reply = -1;
+    if (test_instance_request(&session, "FM_MOUSE_OFF", strlen("FM_MOUSE_OFF"), -1, &reply, sizeof(reply)) != sizeof(reply) ||
+        reply != 0 || session.fm_mouse_owner != pid) goto done;
+    if (test_instance_request(&session, "FM_MOUSE_ON", strlen("FM_MOUSE_ON"), -1, &reply, sizeof(reply)) != sizeof(reply) ||
+        reply != 0 || session.fm_mouse_owner != pid) goto done;
+    session.child_pid = pid;
+    Display *display = gdk_x11_display_get_xdisplay(gtk_widget_get_display(window));
+    GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
+    Window ignored;
+    int origin_x, origin_y, last_x = 0, last_y = 0;
+    if (!XTranslateCoordinates(display, gdk_x11_surface_get_xid(surface), DefaultRootWindow(display),
+                               0, 0, &origin_x, &origin_y, &ignored)) goto done;
+    for (guint target = 0; target < 2; target++) {
+        gboolean clicked = FALSE, dialog_found = FALSE;
+        for (glong row = 0; !clicked && row < vte_terminal_get_row_count(terminal); row++) {
+            for (glong column = 0; !clicked && column < vte_terminal_get_column_count(terminal); column++) {
+                int x = (int)((column + .5) * vte_terminal_get_char_width(terminal));
+                int y = (int)((row + .5) * vte_terminal_get_char_height(terminal));
+                char *match = vte_terminal_check_match_at(terminal, x, y, NULL);
+                if (match && (target == 0 ? g_str_has_prefix(match, "cortado.txt_") : strcmp(match, "espacios.txt") == 0)) {
+                    g_print("Diagnóstico Nex %s: texto reconocido por la ventana: %s\n", target ? "con espacios" : "recortado", match);
+                    XRaiseWindow(display, gdk_x11_surface_get_xid(surface));
+                    XSetInputFocus(display, gdk_x11_surface_get_xid(surface), RevertToParent, CurrentTime);
+                    motion(display, -1, origin_x + x, origin_y + y, CurrentTime);
+                    XFlush(display); drag_dispatch();
+                    key(display, XKeysymToKeycode(display, XK_Control_L), True, CurrentTime);
+                    XFlush(display); drag_dispatch();
+                    button(display, 1, True, CurrentTime); button(display, 1, False, CurrentTime);
+                    XFlush(display); drag_dispatch();
+                    key(display, XKeysymToKeycode(display, XK_Control_L), False, CurrentTime);
+                    XFlush(display);
+                    drag_dispatch();
+                    last_x = x;
+                    last_y = y;
+                    clicked = TRUE;
+                }
+                g_free(match);
+            }
+        }
+        GListModel *windows = gtk_window_get_toplevels();
+        for (guint index = 0; index < g_list_model_get_n_items(windows); index++) {
+            GtkWindow *dialog = g_list_model_get_item(windows, index);
+            if (gtk_window_get_transient_for(dialog) == GTK_WINDOW(window)) {
+                dialog_found = TRUE;
+                gtk_window_destroy(dialog);
+            }
+            g_object_unref(dialog);
+        }
+        g_print("Diagnóstico Nex %s: %s diálogo de la ventana\n", target ? "con espacios" : "recortado", dialog_found ? "apareció" : "no apareció");
+        if (dialog_found) goto done;
+        g_autofree char *text = NULL;
+        for (guint attempt = 0; attempt < 20; attempt++) {
+            g_free(text);
+            text = vte_terminal_get_text_format(terminal, VTE_FORMAT_TEXT);
+            if (strstr(text, "No hay entorno gráfico")) break;
+            drag_dispatch();
+        }
+        if (!strstr(text, "No hay entorno gráfico")) {
+            g_printerr("Nex no confirmó el clic: %s\n", text);
+            goto done;
+        }
+    }
+    motion(display, -1, origin_x + last_x, origin_y + last_y, CurrentTime);
+    XFlush(display); drag_dispatch();
+    for (guint click = 0; click < 2; click++) {
+        button(display, 1, True, CurrentTime); button(display, 1, False, CurrentTime);
+        XFlush(display); drag_dispatch();
+        g_autofree char *text = vte_terminal_get_text_format(terminal, VTE_FORMAT_TEXT);
+        gboolean preview = strstr(text, "línea ") != NULL;
+        if (preview != (click == 1)) goto done;
+    }
+    g_print("Diagnóstico Nex: clic selecciona y doble clic abre la vista previa\n");
+    vte_terminal_feed_child(terminal, "Q", 1);
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while ((session.fm_mouse_owner || kill(pid, 0) == 0) && g_get_monotonic_time() < deadline) drag_dispatch();
+    if (session.fm_mouse_owner || kill(pid, 0) == 0) goto done;
+    pid = 0;
+    feed_title(terminal, "\033[2J\033[Hhttps://example.com/nex-after-exit");
+    XSetInputFocus(display, gdk_x11_surface_get_xid(surface), RevertToParent, CurrentTime);
+    motion(display, -1, origin_x + vte_terminal_get_char_width(terminal) * 4,
+           origin_y + vte_terminal_get_char_height(terminal) / 2, CurrentTime);
+    XFlush(display); drag_dispatch();
+    key(display, XKeysymToKeycode(display, XK_Control_L), True, CurrentTime);
+    XFlush(display); drag_dispatch();
+    button(display, 1, True, CurrentTime); button(display, 1, False, CurrentTime);
+    XFlush(display); drag_dispatch();
+    key(display, XKeysymToKeycode(display, XK_Control_L), False, CurrentTime);
+    XFlush(display); drag_dispatch();
+    gboolean restored = FALSE;
+    GListModel *windows = gtk_window_get_toplevels();
+    for (guint index = 0; index < g_list_model_get_n_items(windows); index++) {
+        GtkWindow *dialog = g_list_model_get_item(windows, index);
+        if (gtk_window_get_transient_for(dialog) == GTK_WINDOW(window) &&
+            g_strcmp0(g_object_get_data(G_OBJECT(dialog), "nieves-url"), "https://example.com/nex-after-exit") == 0) {
+            restored = TRUE;
+            gtk_window_destroy(dialog);
+        }
+        g_object_unref(dialog);
+    }
+    g_print("Diagnóstico Nex: enlaces normales %s al salir\n", restored ? "restaurados" : "no restaurados");
+    if (!restored) goto done;
+    result = 0;
+done:
+    if (pid) kill(pid, SIGTERM);
+    if (session.tab_id) {
+        g_hash_table_remove(terminal_sessions, session.tab_id);
+        g_free(session.tab_id);
+    }
+    gtk_window_destroy(GTK_WINDOW(window));
+    g_object_unref(window);
+    if (library) dlclose(library);
+    if (directory) { g_remove(long_path); g_remove(space_path); g_rmdir(directory); }
+    return result;
+}
+
+static int diagnose_terminal_mouse_click(void)
+{
+    GtkWidget *window = gtk_window_new();
+    VteTerminal *terminal = VTE_TERMINAL(vte_terminal_new());
+    ImageSession session = {0};
+    g_autoptr(VtePty) pty = NULL;
+    void *library = dlopen("libXtst.so.6", RTLD_NOW | RTLD_LOCAL), *symbol;
+    int (*motion)(Display *, int, int, int, unsigned long) = NULL;
+    int (*button)(Display *, unsigned int, Bool, unsigned long) = NULL;
+    int (*key)(Display *, unsigned int, Bool, unsigned long) = NULL;
+    Display *display;
+    GdkSurface *surface;
+    Window ignored;
+    int origin_x, origin_y, result = 1;
+    gboolean dialog_found = FALSE;
+    g_object_ref_sink(window);
+    if (!library || !GDK_IS_X11_DISPLAY(gdk_display_get_default())) goto done;
+    symbol = dlsym(library, "XTestFakeMotionEvent"); memcpy(&motion, &symbol, sizeof(motion));
+    symbol = dlsym(library, "XTestFakeButtonEvent"); memcpy(&button, &symbol, sizeof(button));
+    symbol = dlsym(library, "XTestFakeKeyEvent"); memcpy(&key, &symbol, sizeof(key));
+    if (!motion || !button || !key) goto done;
+    session.window = GTK_WINDOW(window);
+    session.terminal = terminal;
+    gtk_window_set_default_size(GTK_WINDOW(window), 800, 200);
+    gtk_window_set_child(GTK_WINDOW(window), GTK_WIDGET(terminal));
+    pty = vte_pty_new_sync(VTE_PTY_DEFAULT, NULL, NULL);
+    if (!pty) goto done;
+    vte_terminal_set_pty(terminal, pty);
+    setup_terminal_links(&session);
+    gtk_window_present(GTK_WINDOW(window));
+    feed_title(terminal, "\033[?1000hhttps://example.com/test\r\n");
+    drag_dispatch();
+    surface = gtk_native_get_surface(GTK_NATIVE(window));
+    display = gdk_x11_display_get_xdisplay(gtk_widget_get_display(window));
+    if (!surface || !XTranslateCoordinates(display, gdk_x11_surface_get_xid(surface), DefaultRootWindow(display),
+                                           0, 0, &origin_x, &origin_y, &ignored)) goto done;
+    motion(display, -1, origin_x + vte_terminal_get_char_width(terminal) * 4,
+           origin_y + vte_terminal_get_char_height(terminal) / 2, CurrentTime);
+    XFlush(display);
+    drag_dispatch();
+    GdkCursor *cursor = gtk_widget_get_cursor(GTK_WIDGET(terminal));
+    g_print("Diagnóstico: cursor con mouse activo: %s\n", cursor ? gdk_cursor_get_name(cursor) : "(sin cursor)");
+        motion(display, -1, origin_x + vte_terminal_get_char_width(terminal) * 70,
+            origin_y + vte_terminal_get_char_height(terminal) / 2, CurrentTime);
+        XFlush(display);
+        drag_dispatch();
+        cursor = gtk_widget_get_cursor(GTK_WIDGET(terminal));
+        g_print("Diagnóstico: cursor fuera del enlace con mouse activo: %s\n", cursor ? gdk_cursor_get_name(cursor) : "(sin cursor)");
+        feed_title(terminal, "\033[?1000l");
+        cursor = gtk_widget_get_cursor(GTK_WIDGET(terminal));
+        g_print("Diagnóstico: cursor fuera del enlace con mouse inactivo: %s\n", cursor ? gdk_cursor_get_name(cursor) : "(sin cursor)");
+        feed_title(terminal, "\033[?1000h");
+        motion(display, -1, origin_x + vte_terminal_get_char_width(terminal) * 4,
+            origin_y + vte_terminal_get_char_height(terminal) / 2, CurrentTime);
+        XFlush(display);
+        drag_dispatch();
+    key(display, XKeysymToKeycode(display, XK_Control_L), True, CurrentTime);
+    button(display, 1, True, CurrentTime);
+    button(display, 1, False, CurrentTime);
+    key(display, XKeysymToKeycode(display, XK_Control_L), False, CurrentTime);
+    XFlush(display);
+    drag_dispatch();
+    GListModel *windows = gtk_window_get_toplevels();
+    for (guint index = 0; index < g_list_model_get_n_items(windows); index++) {
+        GtkWindow *dialog = g_list_model_get_item(windows, index);
+        if (gtk_window_get_transient_for(dialog) == GTK_WINDOW(window) &&
+            g_object_get_data(G_OBJECT(dialog), "nieves-url")) {
+            dialog_found = TRUE;
+            gtk_window_destroy(dialog);
+        }
+        g_object_unref(dialog);
+    }
+    g_print("Diagnóstico: Ctrl+clic con ?1000h %s diálogo de la ventana\n", dialog_found ? "abrió" : "no abrió");
+    result = dialog_found ? 0 : 1;
+done:
+    gtk_window_destroy(GTK_WINDOW(window));
+    g_object_unref(window);
+    if (library) dlclose(library);
+    return result;
+}
+#endif
+
 static int test_terminal_links(void)
 {
     GtkWidget *window = gtk_window_new();
@@ -3626,6 +3886,10 @@ int main(void)
     if (g_getenv("NIEVES_TEST_LAYOUT_ONLY") != NULL) return test_layout_slots() || test_layout_designs() || test_layout_ratios() || test_tab_indicators();
     if (g_getenv("NIEVES_TEST_CONFIG_ONLY") != NULL) return test_opacity_config();
     if (g_getenv("NIEVES_TEST_LINKS_ONLY") != NULL) return test_terminal_links();
+#if defined(GDK_WINDOWING_X11)
+    if (g_getenv("NIEVES_TEST_MOUSE_DIAGNOSE") != NULL) return diagnose_terminal_mouse_click();
+    if (g_getenv("NIEVES_TEST_NEX_MOUSE_DIAGNOSE") != NULL) return diagnose_nex_mouse_click();
+#endif
     if (g_getenv("NIEVES_TEST_SHORTCUTS_ONLY") != NULL) return test_terminal_shortcuts();
     if (g_getenv("NIEVES_TEST_CLIPBOARD_ONLY") != NULL) return test_native_clipboard();
     if (g_getenv("NIEVES_TEST_SESSIONS_ONLY") != NULL) return test_session_image_isolation();

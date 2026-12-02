@@ -8,7 +8,7 @@ PREFIX ?= /usr/local
 DESTDIR ?=
 GUI_TARGET := $(BUILD_DIR)/nieves-terminal
 SHELL_TARGET := $(BUILD_DIR)/nieves-shell
-GUI_PACKAGES := gtk4 vte-2.91-gtk4 libpcre2-8 gtksourceview-5 libsoup-3.0 json-glib-1.0
+GUI_PACKAGES := gtk4 vte-2.91-gtk4 libpcre2-8 gtksourceview-5 libsoup-3.0 json-glib-1.0 fontconfig
 GUI_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(GUI_PACKAGES) 2>/dev/null | sed 's/-I/-isystem /g')
 GUI_LIBS := $(shell $(PKG_CONFIG) --libs $(GUI_PACKAGES) 2>/dev/null) $(shell $(PKG_CONFIG) --libs x11 2>/dev/null) -lm
 REQ_CORE := modules/req/core/http.c modules/req/core/rest.c modules/req/core/history.c
@@ -46,6 +46,20 @@ install: all
 	install -m 644 include/imgs/nt.png "$(DESTDIR)$(PREFIX)/share/icons/hicolor/512x512/apps/nieves-terminal.png"
 	install -m 644 dev.nieves.terminal.desktop "$(DESTDIR)$(PREFIX)/share/applications/dev.nieves.terminal.desktop"
 	ln -sfn ../lib/nieves-terminal/build/nieves-terminal "$(DESTDIR)$(PREFIX)/bin/nt"
+	$(MAKE) install-fm
+
+.PHONY: install-fm
+install-fm:
+	@if { test -e "$(DESTDIR)$(PREFIX)/bin/nex" || test -L "$(DESTDIR)$(PREFIX)/bin/nex"; } && test "$$(readlink -- "$(DESTDIR)$(PREFIX)/bin/nex")" != ../lib/nieves-terminal/modules/fm/fm; then printf '%s\n' 'No se reemplazará un lanzador nex ajeno.' >&2; exit 1; fi
+	install -d "$(DESTDIR)$(PREFIX)/share/nieves-terminal/fonts/LICENSES"
+	install -m 644 share/nieves-terminal/fonts/*.ttf "$(DESTDIR)$(PREFIX)/share/nieves-terminal/fonts/"
+	install -m 644 share/nieves-terminal/fonts/LICENSES/* "$(DESTDIR)$(PREFIX)/share/nieves-terminal/fonts/LICENSES/"
+	install -d "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/modules/fm" "$(DESTDIR)$(PREFIX)/share/nieves-terminal/fm" "$(DESTDIR)$(PREFIX)/bin"
+	install -m 755 modules/fm/fm "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/modules/fm/"
+	install -m 644 modules/fm/*.py "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/modules/fm/"
+	install -m 644 share/nieves-terminal/fm/icons.ini "$(DESTDIR)$(PREFIX)/share/nieves-terminal/fm/"
+	ln -sfn ../lib/nieves-terminal/modules/fm/fm "$(DESTDIR)$(PREFIX)/bin/nex"
+	@if test "$$(readlink -- "$(DESTDIR)$(PREFIX)/bin/fm")" = ../lib/nieves-terminal/modules/fm/fm; then rm -- "$(DESTDIR)$(PREFIX)/bin/fm"; fi
 
 gui:
 	@if ! $(PKG_CONFIG) --exists $(GUI_PACKAGES); then \
@@ -123,9 +137,17 @@ test-fnote: $(SHELL_TARGET)
 	$(CC) $(CFLAGS) $(SHELL_CFLAGS) tests/test_fnote.c src/fnote.c modules/fnote/fnote.c modules/registry.c $(SHELL_LIBS) -o $(BUILD_DIR)/test-fnote
 	./$(BUILD_DIR)/test-fnote
 
-test-fnote-gui: $(GUI_TARGET) $(SHELL_TARGET)
+.PHONY: test-fm test-fm-gui
+test-fm: $(SHELL_TARGET)
+	PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest tests.test_fm
+
+$(BUILD_DIR)/test-fnote-gui: tests/test_fnote_gui.c $(GUI_TARGET) $(SHELL_TARGET)
 	$(CC) $(CFLAGS) $(GUI_CFLAGS) tests/test_fnote_gui.c src/fnote.c src/submodules/init.c src/theme.c $(REQ_CORE) $(REQ_RESOURCE) $(GUI_LIBS) -o $(BUILD_DIR)/test-fnote-gui
+test-fnote-gui: $(BUILD_DIR)/test-fnote-gui
 	./$(BUILD_DIR)/test-fnote-gui
+
+test-fm-gui: $(BUILD_DIR)/test-fnote-gui
+	./$(BUILD_DIR)/test-fnote-gui -p /fm/gui
 
 test-pinfo: $(SHELL_TARGET)
 	$(CC) $(CFLAGS) $(SHELL_CFLAGS) tests/test_pinfo.c modules/pinfo/pinfo.c $(SHELL_LIBS) -o $(BUILD_DIR)/test-pinfo

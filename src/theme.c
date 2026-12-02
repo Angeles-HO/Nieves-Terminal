@@ -299,6 +299,7 @@ void theme_load(Theme *theme, const char *path)
     char *user_path;
     const char *selected_path;
     size_t line_number = 0;
+    int has_nex_icons = 0;
     FILE *file;
 
     snprintf(theme->prompt_color, sizeof(theme->prompt_color), "%s", "green");
@@ -335,6 +336,7 @@ void theme_load(Theme *theme, const char *path)
     theme->ls_executable_color[0] = '\0';
     theme->ls_archive_color[0] = '\0';
     theme->ls_old_color[0] = '\0';
+    g_strlcpy(theme->fm_icons, "auto", sizeof(theme->fm_icons));
     theme->ls_bold = 0;
     snprintf(theme->module_color, sizeof(theme->module_color), "%s", "cyan");
     snprintf(theme->mon_label_color, sizeof(theme->mon_label_color), "%s", "cyan");
@@ -566,6 +568,11 @@ void theme_load(Theme *theme, const char *path)
             set_color(theme->ls_archive_color, value);
         } else if (strcmp(key, "ls_old_color") == 0) {
             set_color(theme->ls_old_color, value);
+        } else if (!strcmp(key, "nex_icons") || (!has_nex_icons && !strcmp(key, "fm_icons"))) {
+            if (!strcmp(value, "auto") || !strcmp(value, "nerd") || !strcmp(value, "unicode") || !strcmp(value, "none")) {
+                g_strlcpy(theme->fm_icons, value, sizeof(theme->fm_icons));
+                has_nex_icons = !strcmp(key, "nex_icons");
+            }
         } else if (strcmp(key, "ls_font_weight") == 0) {
             set_font_weight(&theme->ls_bold, value);
         } else if (strcmp(key, "module_color") == 0) {
@@ -705,7 +712,7 @@ static int write_profile(const Theme *theme, const char *name, int replace)
                 "autocomplete_color=%s\nautocomplete_font_weight=%s\n"
                 "ls_color=%s\nls_directory_color=%s\nls_symlink_color=%s\n"
                 "ls_broken_symlink_color=%s\nls_executable_color=%s\n"
-                "ls_archive_color=%s\nls_old_color=%s\nls_font_weight=%s\n"
+                "ls_archive_color=%s\nls_old_color=%s\nls_font_weight=%s\nnex_icons=%s\n"
                 "module_color=%s\nmon_label_color=%s\nmon_ok_color=%s\nmon_warn_color=%s\nmon_crit_color=%s\n"
                 "mon_command_background=%s\nmon_command_exe_color=%s\nmon_command_option_color=%s\nmon_command_value_color=%s\n"
                 "mon_metadata_color=%s\n"
@@ -726,6 +733,7 @@ static int write_profile(const Theme *theme, const char *name, int replace)
                 theme->ls_file_color, theme->ls_directory_color, theme->ls_symlink_color,
                 theme->ls_broken_symlink_color, theme->ls_executable_color,
                 theme->ls_archive_color, theme->ls_old_color, theme->ls_bold ? "bold" : "normal",
+                theme->fm_icons,
                 theme->module_color, theme->mon_label_color, theme->mon_ok_color,
                 theme->mon_warn_color, theme->mon_crit_color, theme->mon_command_background,
                 theme->mon_command_exe_color, theme->mon_command_option_color, theme->mon_command_value_color,

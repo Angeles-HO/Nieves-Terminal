@@ -25,6 +25,42 @@
 #define PATH_BUFFER_SIZE 4096
 #define LS_COLORS_BUFFER_SIZE 1024
 
+static int run_fm(char **arguments)
+{
+    g_autofree char *exe = g_file_read_link("/proc/self/exe", NULL);
+    if (!exe) return 1;
+    g_autofree char *build = g_path_get_dirname(exe);
+    g_autofree char *root = g_path_get_dirname(build);
+    g_autofree char *script = g_build_filename(root, "modules", "fm", "fm", NULL);
+    g_auto(GStrv) args = g_strdupv(arguments);
+    g_free(args[0]);
+    args[0] = g_strdup(script);
+    g_auto(GStrv) env = g_environ_setenv(g_get_environ(), "NIEVES_FM_INTERNAL", "1", TRUE);
+    g_autoptr(GError) error = NULL;
+    g_autofree char *output = NULL;
+    int status;
+    if (!g_spawn_sync(NULL, args, env, G_SPAWN_CHILD_INHERITS_STDIN, NULL, NULL, &output, NULL, &status, &error)) {
+        fprintf(stderr, "nex: %s\n", error->message);
+        return 1;
+    }
+    g_auto(GStrv) records = g_strsplit(output, "\n", -1);
+    for (guint index = 0; records[index]; index++) {
+        char *space = strchr(records[index], ' ');
+        if (!space) continue;
+        *space++ = '\0';
+        gsize length;
+        g_autofree guchar *bytes = g_base64_decode(space, &length);
+        if (!length || bytes[0] != '/' || memchr(bytes, 0, length)) continue;
+        g_autofree char *path = g_strndup((char *)bytes, length);
+        if (!strcmp(records[index], "visit")) shell_visit_record_path(path);
+        else if (!strcmp(records[index], "pick")) puts(path);
+        else if (!strcmp(records[index], "cd") && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) && chdir(path) != 0) {
+            perror("nex"); return 1;
+        }
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
 static void ls_color_overrides(const Theme *theme, char *buffer, size_t capacity)
 {
     const struct {
@@ -590,6 +626,8 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_
              (argument_count == 3 && strcmp(arguments[1], "--") == 0))) shell_visit_record();
     } else if (strcmp(arguments[0], "z") == 0) {
         *exit_status = shell_visit_run(argument_count, arguments);
+    } else if (strcmp(arguments[0], "nex") == 0) {
+        *exit_status = run_fm(arguments);
     } else {
         const char *image_socket = getenv("NIEVES_IMAGE_SOCKET");
         int image_hidden = strcmp(arguments[0], "mon") == 0 && isatty(STDOUT_FILENO) &&

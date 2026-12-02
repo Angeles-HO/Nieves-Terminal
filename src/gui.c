@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include <gtk/gtk.h>
+#include <fontconfig/fontconfig.h>
 #include <gtksourceview/gtksource.h>
 #include <glib-unix.h>
 #include <json-glib/json-glib.h>
@@ -277,6 +278,8 @@ typedef struct {
     glong output_columns;
     glong output_rows;
     gboolean closing;
+    GtkWidget *fm_picture;
+    pid_t fm_mouse_owner;
 } ImageSession;
 
 struct Note {
@@ -299,6 +302,10 @@ struct Note {
     gboolean draft_pending;
     gboolean new_file;
     gboolean is_rest;
+    gboolean editor_loading;
+    gboolean editor_preview;
+    char *file_etag;
+    char *note_etag;
     GFileMonitor *capture_monitor;
     gboolean capture_loading;
     gboolean capturing;
@@ -1528,7 +1535,326 @@ static gboolean add_note_tab(GtkWindow *window, const char *cwd, const char *pat
                              const char *draft, int lock_fd);
 static gboolean add_note_tab_internal(GtkWindow *window, const char *cwd, const char *path, const char *text,
                                       const char *draft, int lock_fd, gboolean is_rest);
+static gboolean add_note_tab_with_wrap(GtkWindow *window, const char *cwd, const char *path, const char *text,
+                                       const char *draft, int lock_fd, gboolean is_rest, gboolean wrap);
 static gboolean note_capture_begin(Note *note);
+static void note_title(Note *note);
+
+static void editor_file_changed(GFileMonitor *monitor, GFile *file, GFile *other,
+                                GFileMonitorEvent event, gpointer data)
+{
+    Note *note = data;
+    (void)monitor; (void)other; (void)event;
+    g_autoptr(GFileInfo) info = g_file_query_info(file, G_FILE_ATTRIBUTE_ETAG_VALUE,
+        G_FILE_QUERY_INFO_NONE, NULL, NULL);
+    if (!info || g_strcmp0(g_file_info_get_etag(info), note->file_etag ? note->file_etag : note->note_etag) != 0)
+        gtk_label_set_text(GTK_LABEL(note->status), "El archivo cambió en disco; vuelve a abrirlo antes de guardar.");
+}
+
+#define EDITOR_HARD_MAX_BYTES FNOTE_EDITOR_MAX_BYTES
+#define EDITOR_HARD_MAX_LINE FNOTE_EDITOR_MAX_LINE
+static const char rest_template[] = "@base = http://localhost:8080\n\n###\nGET {{base}}/\n";
+
+static gboolean editor_content_safe(const char *text, gsize length)
+{
+    guint line = 0;
+    const char *end = text + length;
+    if (length > EDITOR_HARD_MAX_BYTES || memchr(text, '\0', length) || !g_utf8_validate(text, length, NULL)) return FALSE;
+    for (const char *cursor = text; cursor < end; cursor = g_utf8_next_char(cursor)) {
+        if (*cursor == '\n') line = 0;
+        else if (++line > EDITOR_HARD_MAX_LINE) return FALSE;
+    }
+    return TRUE;
+}
+
+static gboolean editor_highlight_allowed(gsize length, gsize longest)
+{
+    return length <= 512 * 1024 && longest <= 1000;
+}
+
+typedef struct {
+    GtkWidget *caller;
+    char *path, *text, *etag, *cwd, *preview_error;
+    guint64 line;
+    gsize length, longest, max_bytes, max_line;
+    gboolean is_note, is_rest, new_file, preview, fallback, prefer_external;
+    FnoteEditorAnalysis analysis;
+} EditorLoad;
+
+static void editor_load_free(gpointer data)
+{
+    EditorLoad *load = data;
+    g_clear_object(&load->caller);
+    g_free(load->path);
+    g_free(load->text);
+    g_free(load->etag);
+    g_free(load->cwd);
+    g_free(load->preview_error);
+    g_free(load);
+}
+
+static gboolean editor_read_snapshot(EditorLoad *load)
+{
+    int descriptor = g_open(load->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0);
+    struct stat status;
+    g_autofree char *fd_path = NULL;
+    g_autoptr(GFile) opened = NULL;
+    g_autoptr(GFile) file = NULL;
+    g_autoptr(GFileInfo) info = NULL;
+    g_autoptr(GFileInfo) current = NULL;
+    gboolean valid = FALSE;
+    if (descriptor < 0) return FALSE;
+    if (fstat(descriptor, &status) || !S_ISREG(status.st_mode) || status.st_size < 0 || (guint64)status.st_size > load->max_bytes) goto done;
+    fd_path = g_strdup_printf("/proc/self/fd/%d", descriptor);
+    opened = g_file_new_for_path(fd_path);
+    file = g_file_new_for_path(load->path);
+    info = g_file_query_info(opened, G_FILE_ATTRIBUTE_ETAG_VALUE, G_FILE_QUERY_INFO_NONE, NULL, NULL);
+    load->text = g_malloc(load->max_bytes + 2);
+    while (load->length <= load->max_bytes) {
+        ssize_t count = read(descriptor, load->text + load->length, MIN((gsize)65536, load->max_bytes + 1 - load->length));
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) goto done;
+        if (!count) break;
+        load->length += count;
+    }
+    current = g_file_query_info(file, G_FILE_ATTRIBUTE_ETAG_VALUE, G_FILE_QUERY_INFO_NONE, NULL, NULL);
+    if (!info || !current || !g_file_info_get_etag(info) || g_strcmp0(g_file_info_get_etag(info), g_file_info_get_etag(current)) ||
+        load->length > load->max_bytes || !editor_content_safe(load->text, load->length)) goto done;
+    gsize line = 0;
+    for (const char *cursor = load->text; cursor < load->text + load->length; cursor = g_utf8_next_char(cursor)) {
+        if (*cursor == '\n') line = 0;
+        else {
+            line++;
+            load->longest = MAX(load->longest, line);
+        }
+    }
+    if (load->longest > load->max_line) goto done;
+    load->text[load->length] = '\0';
+    load->etag = g_strdup(g_file_info_get_etag(info));
+    valid = TRUE;
+done:
+    close(descriptor);
+    return valid;
+}
+
+static gboolean editor_read_preview(EditorLoad *load)
+{
+    int descriptor = g_open(load->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0);
+    char buffer[65536];
+    struct stat status;
+    ssize_t count;
+    if (descriptor < 0) return FALSE;
+    if (fstat(descriptor, &status) || !S_ISREG(status.st_mode)) { close(descriptor); return FALSE; }
+    do count = read(descriptor, buffer, sizeof(buffer)); while (count < 0 && errno == EINTR);
+    close(descriptor);
+    if (count < 0) return FALSE;
+    GString *text = g_string_new(NULL);
+    guint line = 0, lines = 0;
+    gboolean truncated = FALSE;
+    for (gsize offset = 0; offset < (gsize)count;) {
+        gunichar character = buffer[offset] ? g_utf8_get_char_validated(buffer + offset, count - (ssize_t)offset) : 0;
+        if (character == (gunichar)-1 || character == (gunichar)-2) { character = '.'; offset++; }
+        else offset += character ? (gsize)(g_utf8_next_char(buffer + offset) - (buffer + offset)) : 1;
+        if (character == '\n') {
+            g_string_append_c(text, '\n');
+            line = 0;
+            truncated = FALSE;
+            if (++lines == 200) break;
+        } else if (line++ < 200) {
+            if (character == '\t' || g_unichar_isprint(character)) g_string_append_unichar(text, character);
+            else g_string_append_c(text, '.');
+        } else if (!truncated) {
+            g_string_append(text, "…");
+            truncated = TRUE;
+        }
+    }
+    load->length = text->len;
+    load->text = g_string_free(text, FALSE);
+    return TRUE;
+}
+
+static void editor_analyze(GTask *task, gpointer source, gpointer data, GCancellable *cancellable)
+{
+    EditorLoad *load = data;
+    (void)source; (void)cancellable;
+    struct stat status;
+    gboolean missing_rest = load->is_rest && g_lstat(load->path, &status) != 0 && errno == ENOENT;
+    gboolean valid;
+    if (missing_rest) {
+        load->text = g_strdup(rest_template);
+        load->length = strlen(load->text);
+        load->new_file = valid = TRUE;
+    } else valid = load->preview ? fnote_editor_analyze(load->path, &load->analysis, NULL) && editor_read_preview(load) :
+                                   !load->prefer_external && editor_read_snapshot(load);
+    if (valid && load->is_note) {
+        g_autoptr(GFile) file = g_file_new_for_path(load->path);
+        load->cwd = fnote_read_project(load->path, NULL);
+        char *body = load->cwd ? fnote_read_capture_bounded(load->path, load->cwd, NULL, load->max_bytes, NULL) : NULL;
+        g_autoptr(GFileInfo) current = g_file_query_info(file, G_FILE_ATTRIBUTE_ETAG_VALUE, G_FILE_QUERY_INFO_NONE, NULL, NULL);
+        valid = body && current && !g_strcmp0(load->etag, g_file_info_get_etag(current)) && g_str_has_suffix(load->text, body);
+        if (valid) {
+            g_free(load->text);
+            load->text = body;
+            load->length = strlen(body);
+        } else g_free(body);
+    }
+    if (!valid && !load->preview && fnote_editor_analyze(load->path, &load->analysis, NULL)) {
+        g_clear_pointer(&load->text, g_free);
+        g_clear_pointer(&load->etag, g_free);
+        load->preview = load->fallback = TRUE;
+        load->is_note = FALSE;
+        load->is_rest = FALSE;
+        valid = editor_read_preview(load);
+    }
+    if (valid) g_task_return_boolean(task, TRUE);
+    else g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED,
+                                 "Archivo no disponible o supera los límites del editor integrado");
+}
+
+static void editor_loaded(GObject *source, GAsyncResult *result, gpointer data)
+{
+    GtkWidget *page = data;
+    ImageSession *session = g_object_get_data(G_OBJECT(page), "nieves-session");
+    g_autoptr(GError) error = NULL;
+    gboolean loaded = gtk_source_file_loader_load_finish(GTK_SOURCE_FILE_LOADER(source), result, &error);
+    if (session && !session->closing && gtk_widget_get_root(page) && session->note) {
+        Note *note = session->note;
+        note->editor_loading = !loaded;
+        note->capture_loading = FALSE;
+        note->dirty = FALSE;
+        note->draft_pending = FALSE;
+        gtk_text_buffer_set_modified(note->buffer, FALSE);
+        gtk_text_view_set_editable(GTK_TEXT_VIEW(note->view), loaded && !note->editor_preview);
+        gtk_label_set_text(GTK_LABEL(note->status), loaded ?
+            (note->editor_preview ? g_object_get_data(G_OBJECT(page), "editor-preview-message") :
+             g_object_get_data(G_OBJECT(page), "editor-no-highlight") ? "Sin resaltado: archivo grande" : "") : error->message);
+        if (loaded) {
+            GtkTextIter iter;
+            guint line = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(page), "editor-line"));
+            gtk_text_buffer_get_iter_at_line(note->buffer, &iter, MIN((int)line, gtk_text_buffer_get_line_count(note->buffer)) - 1);
+            gtk_text_buffer_place_cursor(note->buffer, &iter);
+            gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(note->view), &iter, 0, FALSE, 0, 0);
+        }
+        note_title(note);
+    }
+    g_object_unref(page);
+}
+
+static void editor_analyzed(GObject *source, GAsyncResult *result, gpointer data)
+{
+    GTask *task = G_TASK(result);
+    EditorLoad *load = g_task_get_task_data(task);
+    ImageSession *caller = g_object_get_data(G_OBJECT(load->caller), "nieves-session");
+    g_autoptr(GError) error = NULL;
+    (void)source; (void)data;
+    if (!caller || caller->closing || !caller->window || !gtk_widget_get_root(load->caller)) return;
+    if (!g_task_propagate_boolean(task, &error)) {
+        link_error(caller->window, error->message);
+        return;
+    }
+    if (load->fallback) {
+        gboolean configured;
+        g_autofree char *editor = fnote_external_editor(&configured);
+        if (editor) {
+            g_auto(GStrv) arguments = fnote_editor_arguments(editor, load->path, (guint)load->line, &error);
+            if (arguments && configured && g_spawn_async(NULL, arguments, NULL,
+                G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                NULL, NULL, NULL, &error)) return;
+            if (arguments && !configured && g_object_get_data(G_OBJECT(caller->window), "preferences-state")) {
+                g_autofree char *working_directory = g_path_get_dirname(load->path);
+                GtkWidget *terminal_page = add_terminal_tab_in_group(caller->window, active_notebook(caller->window), working_directory);
+                ImageSession *terminal = g_object_get_data(G_OBJECT(terminal_page), "nieves-session");
+                GString *command = g_string_new(NULL);
+                for (guint index = 0; arguments[index]; index++) {
+                    g_autofree char *quoted = g_shell_quote(arguments[index]);
+                    if (index) g_string_append_c(command, ' ');
+                    g_string_append(command, quoted);
+                }
+                g_string_append_c(command, '\n');
+                g_object_set_data_full(G_OBJECT(terminal_page), "nieves-initial-command", g_string_free(command, FALSE), g_free);
+                gtk_widget_set_sensitive(GTK_WIDGET(terminal->terminal), FALSE);
+                return;
+            }
+            load->preview_error = g_strdup(error ? error->message : "No se pudo abrir el editor externo");
+            g_clear_error(&error);
+        }
+    }
+    g_autofree char *directory = load->is_note || load->is_rest ? g_strdup(load->cwd) : g_path_get_dirname(load->path);
+    if (!add_note_tab_with_wrap(caller->window, directory, load->path, NULL, NULL, -1, load->is_rest, FALSE)) return;
+    GtkNotebook *notebook = active_notebook(caller->window);
+    GtkWidget *page = gtk_notebook_get_nth_page(notebook, gtk_notebook_get_current_page(notebook));
+    ImageSession *session = g_object_get_data(G_OBJECT(page), "nieves-session");
+    Note *note = session->note;
+    note->editor_preview = load->preview;
+    if (load->is_note || load->is_rest) note->note_etag = g_strdup(load->etag);
+    else if (!load->preview) note->file_etag = g_strdup(load->etag);
+    note->new_file = load->new_file;
+    note->editor_loading = note->capture_loading = TRUE;
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(note->view), FALSE);
+    gtk_label_set_text(GTK_LABEL(note->status), "Cargando…");
+    g_object_set_data(G_OBJECT(page), "editor-line", GUINT_TO_POINTER((guint)load->line));
+    gboolean highlight = !load->preview && editor_highlight_allowed(load->length, load->longest);
+    g_object_set_data(G_OBJECT(page), "editor-no-highlight", GINT_TO_POINTER(!highlight));
+    if (load->preview) {
+        char *message = g_strdup_printf("Vista previa: %" G_GUINT64_FORMAT " bytes · línea de %" G_GUINT64_FORMAT
+            " caracteres. %s", load->analysis.size, load->analysis.longest,
+            load->preview_error ? load->preview_error : "Configura editor_command, VISUAL o EDITOR.");
+        g_object_set_data_full(G_OBJECT(page), "editor-preview-message", message, g_free);
+    }
+    GtkSourceBuffer *buffer = GTK_SOURCE_BUFFER(note->buffer);
+    gtk_source_buffer_set_implicit_trailing_newline(buffer, FALSE);
+    gtk_source_buffer_set_highlight_syntax(buffer, FALSE);
+    g_autoptr(GFile) file = g_file_new_for_path(load->path);
+    if (!load->preview && !load->new_file) {
+        note->capture_monitor = g_file_monitor_file(file, G_FILE_MONITOR_WATCH_MOVES, NULL, NULL);
+        if (note->capture_monitor) g_signal_connect(note->capture_monitor, "changed", G_CALLBACK(editor_file_changed), note);
+    }
+    g_autoptr(GtkSourceFile) source_file = gtk_source_file_new();
+    g_autoptr(GInputStream) stream = g_memory_input_stream_new_from_data(g_steal_pointer(&load->text), load->length, g_free);
+    g_autoptr(GtkSourceFileLoader) loader = g_object_new(GTK_SOURCE_TYPE_FILE_LOADER,
+        "buffer", buffer, "file", source_file, "location", file, "input-stream", stream, NULL);
+    g_object_set_data_full(G_OBJECT(loader), "editor-source-file", g_object_ref(source_file), g_object_unref);
+    if (highlight && !load->is_rest) {
+        GtkSourceLanguage *language = gtk_source_language_manager_guess_language(gtk_source_language_manager_get_default(), load->path, NULL);
+        gtk_source_buffer_set_language(buffer, language);
+    }
+    if (highlight) gtk_source_buffer_set_highlight_syntax(buffer, TRUE);
+    note_title(note);
+    gtk_source_file_loader_load_async(loader, G_PRIORITY_DEFAULT, NULL, NULL, NULL, NULL, editor_loaded, g_object_ref(page));
+}
+
+static gboolean open_editor_async(ImageSession *session, const char *path, guint64 line, gboolean is_note,
+                                  gboolean preview, gboolean is_rest, const char *cwd)
+{
+    EditorLoad *load = g_new0(EditorLoad, 1);
+    load->caller = g_object_ref(session->page);
+    load->path = g_strdup(path);
+    load->line = line;
+    load->is_note = is_note;
+    load->is_rest = is_rest;
+    load->cwd = g_strdup(cwd);
+    load->preview = preview;
+    g_autofree char *mode = fnote_config_value("nex_edit");
+    load->prefer_external = !preview && mode && !g_ascii_strcasecmp(mode, "external");
+    load->max_bytes = fnote_editor_limit("editor_max_size", EDITOR_HARD_MAX_BYTES, TRUE);
+    load->max_line = fnote_editor_limit("editor_max_line", EDITOR_HARD_MAX_LINE, FALSE);
+    GTask *task = g_task_new(NULL, NULL, editor_analyzed, NULL);
+    g_task_set_task_data(task, load, editor_load_free);
+    g_task_run_in_thread(task, editor_analyze);
+    g_object_unref(task);
+    return TRUE;
+}
+
+static gboolean open_requested_editor(ImageSession *session, const char *request, uid_t sender_uid)
+{
+    if (sender_uid != getuid() || session->closing || !session->window || !session->page || !g_str_has_prefix(request, "file=")) return FALSE;
+    g_auto(GStrv) fields = g_strsplit(request + 5, " line=", 2);
+    guint64 line = 1;
+    if (fields[1] && !g_ascii_string_to_unsigned(fields[1], 10, 1, G_MAXINT, &line, NULL)) return FALSE;
+    g_autofree char *path = g_filename_from_uri(fields[0], NULL, NULL);
+    if (!path || !g_path_is_absolute(path)) return FALSE;
+    return open_editor_async(session, path, line, FALSE, FALSE, FALSE, NULL);
+}
 
 static gboolean open_requested_note(ImageSession *session, const char *request, uid_t sender_uid)
 {
@@ -1537,16 +1863,25 @@ static gboolean open_requested_note(ImageSession *session, const char *request, 
     gboolean result = FALSE;
     gboolean capture = g_str_has_prefix(request, "capture=");
     if (sender_uid != getuid() || session->closing || session->window == NULL) return FALSE;
+    if (g_str_has_prefix(request, "file=") || g_str_has_prefix(request, "preview=")) {
+        gboolean preview = g_str_has_prefix(request, "preview=");
+        path = request + (preview ? strlen("preview=") : strlen("file="));
+        if (!session->page || !g_path_is_absolute(path) || !g_utf8_validate(path, -1, NULL)) return FALSE;
+        return open_editor_async(session, path, 1, !preview, preview, FALSE, NULL);
+    }
     if (g_str_has_prefix(request, "cwd=")) {
         cwd = g_strdup(request + 4);
         if (!g_path_is_absolute(cwd) || !g_utf8_validate(cwd, -1, NULL) ||
             strchr(cwd, '\n') != NULL || strchr(cwd, '\r') != NULL || strstr(cwd, "-->") != NULL ||
             !g_file_test(cwd, G_FILE_TEST_IS_DIR) || access(cwd, X_OK) != 0) goto done;
-    } else if (g_str_has_prefix(request, "file=") || capture) {
+    } else if (capture) {
+        struct stat status;
         path = request + (capture ? strlen("capture=") : strlen("file="));
+        if (g_stat(path, &status) != 0 || !S_ISREG(status.st_mode) || status.st_size < 0 ||
+            status.st_size > EDITOR_HARD_MAX_BYTES) goto done;
         cwd = fnote_read_project(path, NULL);
         if (cwd == NULL) goto done;
-        text = fnote_read(path, cwd, NULL);
+        text = fnote_read_capture_bounded(path, cwd, NULL, EDITOR_HARD_MAX_BYTES, NULL);
         if (text == NULL) goto done;
     } else goto done;
     result = add_note_tab(session->window, cwd, path, text, NULL, -1);
@@ -1564,13 +1899,9 @@ done:
 
 static gboolean open_requested_rest(ImageSession *session, const char *request, uid_t sender_uid)
 {
-    static const char template[] = "@base = http://localhost:8080\n\n###\nGET {{base}}/\n";
-    char *cwd = NULL, *path = NULL, *text = NULL;
+    char *cwd = NULL, *path = NULL;
     const char *separator;
-    gboolean result = FALSE, new_file = FALSE;
-    int descriptor = -1;
-    struct stat status;
-    gsize length = 0;
+    gboolean result = FALSE;
     if (sender_uid != getuid() || session->closing || session->window == NULL || !g_str_has_prefix(request, "cwd=")) return FALSE;
     separator = strstr(request + 4, "\nfile=");
     cwd = separator != NULL ? g_strndup(request + 4, separator - request - 4) : g_strdup(request + 4);
@@ -1579,37 +1910,12 @@ static gboolean open_requested_rest(ImageSession *session, const char *request, 
     if (separator != NULL) {
         path = g_strdup(separator + 6);
         if (!g_path_is_absolute(path) || !g_utf8_validate(path, -1, NULL) || strpbrk(path, "\r\n") != NULL) goto done;
-        descriptor = g_open(path, O_RDONLY | O_NONBLOCK, 0);
-        if (descriptor < 0) {
-            if (errno != ENOENT) goto done;
-            new_file = TRUE;
-            text = g_strdup(template);
-        } else {
-            if (fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode) || status.st_size < 0 || status.st_size > FNOTE_MAX_BYTES) goto done;
-            text = g_malloc(FNOTE_MAX_BYTES + 2);
-            while (length < FNOTE_MAX_BYTES + 1) {
-                ssize_t count = read(descriptor, text + length, FNOTE_MAX_BYTES + 1 - length);
-                if (count < 0 && errno == EINTR) continue;
-                if (count < 0) goto done;
-                if (count == 0) break;
-                length += (gsize)count;
-            }
-            text[length] = '\0';
-            if (length > FNOTE_MAX_BYTES || memchr(text, '\0', length) != NULL || !g_utf8_validate(text, length, NULL)) goto done;
-        }
-    } else text = g_strdup(template);
-    result = add_note_tab_internal(session->window, cwd, path, text, NULL, -1, TRUE);
-    if (result && new_file) {
-        GtkNotebook *notebook = active_notebook(session->window);
-        GtkWidget *page = gtk_notebook_get_nth_page(notebook, gtk_notebook_get_current_page(notebook));
-        ImageSession *opened = g_object_get_data(G_OBJECT(page), "nieves-session");
-        opened->note->new_file = TRUE;
-    }
+        if (!session->page) goto done;
+        result = open_editor_async(session, path, 1, FALSE, FALSE, TRUE, cwd);
+    } else result = add_note_tab_internal(session->window, cwd, NULL, rest_template, NULL, -1, TRUE);
 done:
-    if (descriptor >= 0) close(descriptor);
     g_free(cwd);
     g_free(path);
-    g_free(text);
     return result;
 }
 
@@ -2113,6 +2419,54 @@ static int wallpaper_change_option(ImageSession *session, PreferencesState *stat
     return state->profile == NULL ? 2 : 1;
 }
 
+static void fm_clear_picture(ImageSession *session)
+{
+    if (session->fm_picture) {
+        gtk_fixed_remove(session->layer, session->fm_picture);
+        session->fm_picture = NULL;
+    }
+}
+
+static gboolean fm_show_picture(ImageSession *session, const char *request, int descriptor)
+{
+    int column, row, columns, rows, width, height;
+    char extra;
+    if (!session->terminal || !session->layer || session->closing ||
+        sscanf(request, "%d %d %d %d %d %d%c", &column, &row, &columns, &rows, &width, &height, &extra) != 6 ||
+        column < 0 || column > 4096 || row < 0 || row > 4096 || columns < 1 || columns > 4096 ||
+        rows < 1 || rows > 4096 || width < 1 || width > 2048 || height < 1 || height > 2048) return FALSE;
+    gsize length = (gsize)width * height * 4;
+    struct stat status;
+    if (fstat(descriptor, &status) || !S_ISREG(status.st_mode) || (gsize)status.st_size != length) return FALSE;
+    g_autofree guchar *data = g_malloc(length);
+    gsize offset = 0;
+    while (offset < length) {
+        ssize_t count = pread(descriptor, data + offset, length - offset, offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return FALSE;
+        offset += count;
+    }
+    g_autoptr(GBytes) pixels = g_bytes_new_take(g_steal_pointer(&data), length);
+    g_autoptr(GdkTexture) texture = gdk_memory_texture_new(width, height, GDK_MEMORY_R8G8B8A8, pixels, width * 4);
+    int cell_width = MAX(1, vte_terminal_get_char_width(session->terminal));
+    int cell_height = MAX(1, vte_terminal_get_char_height(session->terminal));
+    double scale = MIN(1., MIN((double)columns * cell_width / width, (double)rows * cell_height / height));
+    fm_clear_picture(session);
+    session->fm_picture = gtk_picture_new_for_paintable(GDK_PAINTABLE(texture));
+    gtk_picture_set_can_shrink(GTK_PICTURE(session->fm_picture), TRUE);
+    gtk_widget_set_can_target(session->fm_picture, FALSE);
+    gtk_widget_set_size_request(session->fm_picture, MAX(1, (int)(width * scale)), MAX(1, (int)(height * scale)));
+    gtk_fixed_put(session->layer, session->fm_picture, column * cell_width, row * cell_height);
+    return TRUE;
+}
+
+static gboolean fm_mouse_foreground(ImageSession *session, pid_t owner)
+{
+    VtePty *pty = session->terminal ? vte_terminal_get_pty(session->terminal) : NULL;
+    pid_t group = owner > 0 ? getpgid(owner) : -1;
+    return pty && group > 0 && tcgetpgrp(vte_pty_get_fd(pty)) == group;
+}
+
 static gboolean dispatch_image_request(gint fd, ImageSession *session, char *path, ssize_t length,
                                        int descriptors[16], guint descriptor_count,
                                        uid_t sender_uid, pid_t sender_pid,
@@ -2122,10 +2476,38 @@ static gboolean dispatch_image_request(gint fd, ImageSession *session, char *pat
     unsigned long long clear_sequence;
     char extra;
 
+    if (!strcmp(path, "FM_MOUSE_ON") || !strcmp(path, "FM_MOUSE_OFF")) {
+        int acknowledged = 0;
+        if (!descriptor_count && strlen(path) == (size_t)length && sender_uid == getuid() &&
+            !session->closing && sender_pid > 0) {
+            if (!strcmp(path, "FM_MOUSE_ON") && fm_mouse_foreground(session, sender_pid)) {
+                session->fm_mouse_owner = sender_pid;
+                acknowledged = 1;
+            } else if (!strcmp(path, "FM_MOUSE_OFF") && session->fm_mouse_owner == sender_pid) {
+                session->fm_mouse_owner = 0;
+                acknowledged = 1;
+            }
+        }
+        for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
+        send_image_reply(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT, &sender, sender_length);
+        return G_SOURCE_CONTINUE;
+    }
+    if (!strcmp(path, "FM_CLEAR") || g_str_has_prefix(path, "FM_PICTURE ")) {
+        int acknowledged = 0;
+        if (sender_uid == getuid() && !session->closing && strlen(path) == (size_t)length) {
+            if (!strcmp(path, "FM_CLEAR") && !descriptor_count) { fm_clear_picture(session); acknowledged = 1; }
+            else if (descriptor_count == 1 && g_str_has_prefix(path, "FM_PICTURE "))
+                acknowledged = fm_show_picture(session, path + strlen("FM_PICTURE "), descriptors[0]);
+        }
+        for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
+        send_image_reply(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT, &sender, sender_length);
+        return G_SOURCE_CONTINUE;
+    }
     if (g_str_has_prefix(path, "COMMAND_START ") || g_str_has_prefix(path, "COMMAND_START_DIR ") ||
         g_str_has_prefix(path, "COMMAND_END ")) {
         if (descriptor_count == 0 && strlen(path) == (size_t)length && sender_uid == getuid() &&
             sender_pid > 0 && sender_pid == session->child_pid && !session->closing) {
+            fm_clear_picture(session);
             if (g_str_has_prefix(path, "COMMAND_START ") || g_str_has_prefix(path, "COMMAND_START_DIR ")) {
                 const char *command = path + strlen("COMMAND_START ");
                 g_clear_pointer(&session->command_directory, g_free);
@@ -2239,6 +2621,13 @@ static gboolean dispatch_image_request(gint fd, ImageSession *session, char *pat
     if (strcmp(path, "RELOAD") == 0) {
         int acknowledged = descriptor_count == 0 && strlen(path) == (size_t)length &&
                            request_terminal_reload(session, sender_uid, sender_pid);
+        for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
+        send_image_reply(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT, &sender, sender_length);
+        return G_SOURCE_CONTINUE;
+    }
+    if (g_str_has_prefix(path, "edit ")) {
+        int acknowledged = descriptor_count == 0 && strlen(path) == (size_t)length &&
+                           open_requested_editor(session, path + strlen("edit "), sender_uid);
         for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
         send_image_reply(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT, &sender, sender_length);
         return G_SOURCE_CONTINUE;
@@ -3103,6 +3492,8 @@ static void note_free(Note *note)
     }
     g_free(note->cwd);
     g_free(note->path);
+    g_free(note->file_etag);
+    g_free(note->note_etag);
     g_free(note->planned_path);
     g_free(note->draft);
     g_free(note->lock_path);
@@ -3190,10 +3581,10 @@ static void note_title(Note *note)
 {
     GtkWidget *label = g_object_get_data(G_OBJECT(note->session->page), "nieves-tab-title");
     char *name = note->is_rest && note->path == NULL ? g_strdup("sin guardar") :
-                 g_path_get_basename(note->is_rest ? note->path : note->cwd);
+                 g_path_get_basename(note->is_rest || note->file_etag || note->editor_preview ? note->path : note->cwd);
     char *title = note->capturing ? g_strdup_printf("%s · capturando… · ◌", name) :
         note->capture_status != 0 ? g_strdup_printf("%s · %s", name, note->capture_status == 1 ? "✓" : "✗") :
-        g_strdup_printf(note->is_rest ? "REST · %s%s" : "nota · %s%s", name, note->dirty ? " *" : "");
+        g_strdup_printf(note->file_etag || note->editor_preview ? "%s%s" : note->is_rest ? "REST · %s%s" : "nota · %s%s", name, note->dirty ? " *" : "");
     if (label != NULL && !note->capturing && note->capture_status != 0) {
         PreferencesState *preferences = g_object_get_data(G_OBJECT(note->session->window), "preferences-state");
         GdkRGBA color;
@@ -3222,11 +3613,15 @@ static void note_capture_refresh(Note *note)
 {
     static const char marker[] = "<!-- fnote-capture: active -->\n";
     int status = FNOTE_CAPTURE_NONE;
-    char *text = fnote_read_capture(note->path, note->cwd, &status, NULL);
+    char *text = fnote_read_capture_bounded(note->path, note->cwd, &status, EDITOR_HARD_MAX_BYTES, NULL);
     GtkWidget *scroll;
     GtkAdjustment *adjustment;
     gboolean following, active;
-    if (text == NULL) return;
+    if (text == NULL || !editor_content_safe(text, strlen(text))) {
+        gtk_label_set_text(GTK_LABEL(note->status), "Captura demasiado grande o no válida; el contenido sigue en el archivo.");
+        g_free(text);
+        return;
+    }
     active = status == FNOTE_CAPTURE_ACTIVE || g_str_has_suffix(text, marker);
     if (g_str_has_suffix(text, marker)) text[strlen(text) - strlen(marker)] = '\0';
     else if (note->capturing && status == FNOTE_CAPTURE_NONE) {
@@ -3326,6 +3721,50 @@ static gboolean note_capture_begin(Note *note)
 static gboolean note_save(Note *note, GError **error)
 {
     char *path, *text, *directory;
+    if (note->editor_loading) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PENDING, "El archivo todavía no terminó de cargar");
+        return FALSE;
+    }
+    if (note->editor_preview) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "La vista previa es de solo lectura");
+        return FALSE;
+    }
+    if (note->note_etag) {
+        g_autoptr(GFile) file = g_file_new_for_path(note->path);
+        g_autofree char *body = note_text(note);
+        g_autofree char *contents = note->is_rest ? g_strdup(body) : g_strdup_printf("<!-- fnote: %s -->\n%s", note->cwd, body);
+        char *new_etag = NULL;
+        if (!g_file_test(note->path, G_FILE_TEST_IS_REGULAR)) {
+            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "El archivo ya no está en disco");
+            return FALSE;
+        }
+        if (!g_file_replace_contents(file, contents, strlen(contents), note->note_etag, FALSE,
+                                     G_FILE_CREATE_NONE, &new_etag, NULL, error)) return FALSE;
+        g_free(note->note_etag);
+        note->note_etag = new_etag;
+        note->dirty = FALSE;
+        gtk_text_buffer_set_modified(note->buffer, FALSE);
+        note_discard_draft(note);
+        note_title(note);
+        return TRUE;
+    }
+    if (note->file_etag) {
+        g_autoptr(GFile) file = g_file_new_for_path(note->path);
+        g_autofree char *contents = note_text(note);
+        char *new_etag = NULL;
+        if (!g_file_test(note->path, G_FILE_TEST_IS_REGULAR)) {
+            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "El archivo ya no está en disco");
+            return FALSE;
+        }
+        if (!g_file_replace_contents(file, contents, strlen(contents), note->file_etag, FALSE,
+                                     G_FILE_CREATE_NONE, &new_etag, NULL, error)) return FALSE;
+        g_free(note->file_etag);
+        note->file_etag = new_etag;
+        note->dirty = FALSE;
+        gtk_text_buffer_set_modified(note->buffer, FALSE);
+        note_title(note);
+        return TRUE;
+    }
     if (note->capturing) {
         g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_FAILED, "La captura sigue en curso");
         return FALSE;
@@ -3387,7 +3826,7 @@ static gboolean note_save(Note *note, GError **error)
 
 static gboolean note_needs_confirmation(Note *note)
 {
-    return note->dirty && gtk_text_buffer_get_char_count(note->buffer) > 0;
+    return note->dirty && (note->file_etag || note->note_etag || gtk_text_buffer_get_char_count(note->buffer) > 0);
 }
 
 static void note_dialog_decide(GtkButton *button, gpointer data)
@@ -3638,6 +4077,10 @@ static void on_terminal_link_click(GtkGestureClick *gesture, int count, double x
     int tag = -1;
     (void)count;
     if (!(modifiers & GDK_CONTROL_MASK)) return;
+    if (session->fm_mouse_owner) {
+        if (fm_mouse_foreground(session, session->fm_mouse_owner)) return;
+        session->fm_mouse_owner = 0;
+    }
     match = vte_terminal_check_hyperlink_at(session->terminal, x, y);
     if (match != NULL) {
         gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
@@ -4721,7 +5164,7 @@ static gboolean note_autosave(gpointer data)
     Note *note = data;
     GError *error = NULL;
     char *text;
-    if (!note->draft_pending) return G_SOURCE_CONTINUE;
+    if (note->file_etag || !note->draft_pending) return G_SOURCE_CONTINUE;
     if (!note_prepare_draft(note, &error)) goto failed;
     text = note_text(note);
     if (note->is_rest) {
@@ -4774,14 +5217,31 @@ static void note_changed(GtkTextBuffer *buffer, gpointer data)
     note_title(note);
 }
 
+static gboolean note_insert_safe(Note *note, const GtkTextIter *start, const GtkTextIter *end,
+                                 const char *text, gsize length)
+{
+    g_autofree char *selected = gtk_text_buffer_get_text(note->buffer, start, end, FALSE);
+    gsize remaining = note->bytes - MIN(note->bytes, strlen(selected));
+    GtkTextIter line_end = *end;
+    gsize current = gtk_text_iter_get_line_offset(start);
+    if (remaining > EDITOR_HARD_MAX_BYTES || length > EDITOR_HARD_MAX_BYTES - remaining ||
+        memchr(text, '\0', length) || !g_utf8_validate(text, length, NULL)) return FALSE;
+    gtk_text_iter_forward_to_line_end(&line_end);
+    for (const char *cursor = text; cursor < text + length; cursor = g_utf8_next_char(cursor)) {
+        if (*cursor == '\n') current = 0;
+        else if (++current > EDITOR_HARD_MAX_LINE) return FALSE;
+    }
+    current += gtk_text_iter_get_offset(&line_end) - gtk_text_iter_get_offset(end);
+    return current <= EDITOR_HARD_MAX_LINE;
+}
+
 static void note_insert_text(GtkTextBuffer *buffer, GtkTextIter *location, char *text, int length, gpointer data)
 {
     Note *note = data;
-    (void)location;
-    (void)text;
-    if (length < 0 || (gsize)length > FNOTE_MAX_NOTE_BYTES - note->bytes) {
+    if (length < 0 || (gsize)length > FNOTE_MAX_NOTE_BYTES - note->bytes ||
+        (!note->capture_loading && !note_insert_safe(note, location, location, text, (gsize)length))) {
         g_signal_stop_emission_by_name(buffer, "insert-text");
-        gtk_label_set_text(GTK_LABEL(note->status), "Límite de tamaño de nota alcanzado");
+        gtk_label_set_text(GTK_LABEL(note->status), "Límite de tamaño o longitud de línea alcanzado");
         return;
     }
     note->bytes += (gsize)length;
@@ -4820,17 +5280,16 @@ static void note_paste_received(GObject *source, GAsyncResult *result, gpointer 
     ImageSession *session = g_object_get_data(G_OBJECT(page), "nieves-session");
     GError *error = NULL;
     char *text = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(source), result, &error);
-    if (session != NULL && !session->closing && session->note != NULL && text != NULL) {
+    if (session != NULL && !session->closing && session->note != NULL && text != NULL &&
+        gtk_text_view_get_editable(GTK_TEXT_VIEW(session->note->view))) {
         Note *note = session->note;
         GtkTextIter start, end;
-        gsize selected = 0;
-        if (gtk_text_buffer_get_selection_bounds(note->buffer, &start, &end)) {
-            char *selection = gtk_text_buffer_get_text(note->buffer, &start, &end, FALSE);
-            selected = strlen(selection);
-            g_free(selection);
+        if (!gtk_text_buffer_get_selection_bounds(note->buffer, &start, &end)) {
+            gtk_text_buffer_get_iter_at_mark(note->buffer, &start, gtk_text_buffer_get_insert(note->buffer));
+            end = start;
         }
-        if (strlen(text) > FNOTE_MAX_NOTE_BYTES - (note->bytes - MIN(note->bytes, selected)))
-            gtk_label_set_text(GTK_LABEL(note->status), "Límite de tamaño de nota alcanzado");
+        if (!note_insert_safe(note, &start, &end, text, strlen(text)))
+            gtk_label_set_text(GTK_LABEL(note->status), "Límite de tamaño o longitud de línea alcanzado");
         else {
             gtk_text_buffer_begin_user_action(note->buffer);
             gtk_text_buffer_delete_selection(note->buffer, TRUE, TRUE);
@@ -5788,8 +6247,10 @@ static gboolean note_keys(GtkEventControllerKey *controller, guint keyval, guint
     }
     if (modifiers == GDK_CONTROL_MASK && gdk_keyval_to_lower(keyval) == GDK_KEY_v &&
         gtk_widget_has_focus(note->view)) {
-        GdkClipboard *clipboard = gtk_widget_get_clipboard(note->view);
-        gdk_clipboard_read_text_async(clipboard, NULL, note_paste_received, g_object_ref(note->session->page));
+        if (gtk_text_view_get_editable(GTK_TEXT_VIEW(note->view))) {
+            GdkClipboard *clipboard = gtk_widget_get_clipboard(note->view);
+            gdk_clipboard_read_text_async(clipboard, NULL, note_paste_received, g_object_ref(note->session->page));
+        }
         return TRUE;
     }
     if (modifiers == GDK_CONTROL_MASK && gdk_keyval_to_lower(keyval) == GDK_KEY_s) {
@@ -5832,9 +6293,10 @@ static gboolean note_keys(GtkEventControllerKey *controller, guint keyval, guint
     return FALSE;
 }
 
-static gboolean add_note_tab_internal(GtkWindow *window, const char *cwd, const char *path, const char *text,
-                                      const char *draft, int lock_fd, gboolean is_rest)
+static gboolean add_note_tab_with_wrap(GtkWindow *window, const char *cwd, const char *path, const char *text,
+                                       const char *draft, int lock_fd, gboolean is_rest, gboolean wrap)
 {
+    if (text != NULL && !editor_content_safe(text, strlen(text))) return FALSE;
     GtkNotebook *notebook = fnote_open_in_tab() ? active_notebook(window) : window_notebook(window, TRUE);
     ImageSession *session = g_new0(ImageSession, 1);
     Note *note = g_new0(Note, 1);
@@ -5849,7 +6311,7 @@ static gboolean add_note_tab_internal(GtkWindow *window, const char *cwd, const 
         return FALSE;
     }
     content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    view = is_rest ? gtk_source_view_new() : gtk_text_view_new();
+    view = is_rest || !wrap ? gtk_source_view_new() : gtk_text_view_new();
     scroll = gtk_scrolled_window_new();
     overlay = gtk_overlay_new();
     keys = gtk_event_controller_key_new();
@@ -5902,7 +6364,7 @@ static gboolean add_note_tab_internal(GtkWindow *window, const char *cwd, const 
         gtk_source_gutter_insert(gtk_source_view_get_gutter(GTK_SOURCE_VIEW(view), GTK_TEXT_WINDOW_LEFT), renderer, 0);
         g_object_set_data(G_OBJECT(view), "rest-gutter", renderer);
     }
-    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), wrap ? GTK_WRAP_WORD_CHAR : GTK_WRAP_CHAR);
     if (preferences != NULL) {
         char *family = g_strescape(preferences->theme.font_family[0] != '\0' ? preferences->theme.font_family : "monospace", NULL);
         char *class_name = g_strdup_printf("fnote-%p", (void *)note);
@@ -5950,6 +6412,12 @@ static gboolean add_note_tab_internal(GtkWindow *window, const char *cwd, const 
     gtk_widget_grab_focus(view);
     note->timer = g_timeout_add_seconds(2, note_autosave, note);
     return TRUE;
+}
+
+static gboolean add_note_tab_internal(GtkWindow *window, const char *cwd, const char *path, const char *text,
+                                      const char *draft, int lock_fd, gboolean is_rest)
+{
+    return add_note_tab_with_wrap(window, cwd, path, text, draft, lock_fd, is_rest, TRUE);
 }
 
 static gboolean add_note_tab(GtkWindow *window, const char *cwd, const char *path, const char *text,
@@ -6426,6 +6894,25 @@ static void on_application_shutdown(GApplication *application, gpointer user_dat
     close_instance_socket();
 }
 
+static gboolean load_nex_symbols(void)
+{
+    g_autofree char *binary = g_file_read_link("/proc/self/exe", NULL);
+    if (!binary) return FALSE;
+    g_autofree char *build = g_path_get_dirname(binary);
+    g_autofree char *root = g_path_get_dirname(build);
+    const char *relative = "share/nieves-terminal/fonts/SymbolsNerdFontMono-Regular.ttf";
+    g_autofree char *source = g_build_filename(root, relative, NULL);
+    g_autofree char *installed = g_build_filename(root, "..", "..", relative, NULL);
+    const char *font = g_file_test(source, G_FILE_TEST_IS_REGULAR) ? source : installed;
+    FcConfig *config = FcConfigGetCurrent();
+    static const char scale_symbols[] =
+        "<fontconfig><match target=\"font\"><test name=\"family\"><string>Symbols Nerd Font Mono</string></test>"
+        "<edit name=\"pixelsize\" mode=\"assign\"><times><name>pixelsize</name><double>0.55</double></times></edit>"
+        "</match></fontconfig>";
+    return FcConfigAppFontAddFile(config, (const FcChar8 *)font) &&
+           FcConfigParseAndLoadFromMemory(config, (const FcChar8 *)scale_symbols, FcTrue);
+}
+
 int main(int argc, char **argv)
 {
     GtkApplication *application;
@@ -6451,6 +6938,8 @@ int main(int argc, char **argv)
     if (option_status == 1) { g_free(arguments); return 0; }
     if (option_status == 0 && !tab_option) count = 1;
 
+    if (load_nex_symbols()) g_setenv("NIEVES_NERD_ICONS", "1", TRUE);
+    else g_unsetenv("NIEVES_NERD_ICONS");
     application = gtk_application_new("dev.nieves.terminal", G_APPLICATION_HANDLES_COMMAND_LINE |
                                       (new_instance ? G_APPLICATION_NON_UNIQUE : G_APPLICATION_DEFAULT_FLAGS));
     g_application_add_main_option(G_APPLICATION(application), "tab", 0, G_OPTION_FLAG_NONE,

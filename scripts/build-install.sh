@@ -22,6 +22,12 @@ if [[ -e $launcher || -L $launcher ]]; then
 fi
 
 cd "$root"
+if [[ -e $prefix/bin/nex || -L $prefix/bin/nex ]]; then
+    if [[ $(readlink -- "$prefix/bin/nex") != ../lib/nieves-terminal/modules/fm/fm ]]; then
+        printf 'No se reemplazará el lanzador existente: %s/bin/nex\n' "$prefix" >&2
+        exit 1
+    fi
+fi
 make -B all
 make check
 
@@ -47,6 +53,7 @@ install -m 644 include/imgs/nt.png "$prefix/share/pixmaps/nieves-terminal.png"
 install -m 644 include/imgs/nt.png "$prefix/share/icons/hicolor/512x512/apps/nieves-terminal.png"
 install -m 644 dev.nieves.terminal.desktop "$prefix/share/applications/dev.nieves.terminal.desktop"
 if [[ ! -L $launcher ]]; then ln -s "$launcher_target" "$launcher"; fi
+make install-fm PREFIX="$prefix"
 
 printf '\nNieves instalado en %s\n' "$destination"
 printf '%s\n' 'El tema existente y los perfiles se conservaron. Reinicia Nieves para cargar la nueva versión.'

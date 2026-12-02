@@ -1,0 +1,819 @@
+#!/usr/bin/python3 -B
+import argparse
+import base64
+import curses
+import locale
+import os
+import queue
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from model import date_text, details, entry, extension, icon_prefix, load_rules, owner, safe, size_text, sort_entries
+from desktop import JSON_TOKEN, EditorNotConfigured, PreviewNavigation, actions, applications, bookmarks, cell_slice, cell_width, clip, colors, double_click_ms, icon_set, key_release_ms, launch_application, native_mouse_reporting, preview, request, scrollbar, settings, show_picture, watch, wrapped_lines
+
+
+KEYS = ['↑↓ / j k   Mover', 'Enter / →   Entrar o previsualizar', '← / Retroceso   Subir',
+        'Alt+← / →   Historial', 'Inicio / Fin   Primero o último', 'Tab / Shift+Tab   Panel',
+        '/   Filtrar   ·   .   Ocultos', 'p   Vista previa   ·   i   Metadatos',
+        's   Orden   ·   r   Recargar', 'o   Gestor   ·   x   Aplicación',
+        'e / E   Editor externo', 't   Pestaña   ·   y   Copiar ruta',
+        'q   Salir en esta carpeta   ·   Q   Salir sin cambiar',
+        'Shift+arrastrar   Seleccionar texto en VTE']
+
+SORT_OPTIONS = [('n', 'nombre A→Z', 'name', False), ('N', 'Z→A', 'name', True),
+                ('z', 'tamaño 0→9', 'size', False), ('Z', '9→0', 'size', True),
+                ('f', 'fecha antigua→reciente', 'date', False), ('F', 'reciente→antigua', 'date', True),
+                ('e', 'extensión', 'extension', False)]
+SHORTCUTS = [('o', 'explorador'), ('e', 'editar'), ('a', 'abrir con'), ('/', 'filtrar'),
+             ('s', 'ordenar'), ('.', 'ocultos'), ('i', 'info'), ('?', 'ayuda')]
+
+
+class Browser:
+    def __init__(self, path, args, config, internal):
+        self.path, self.args, self.config, self.internal = path, args, config, internal
+        self.hidden = args.hidden or config.get('fm_show_hidden') == 'true'
+        self.preview = not args.no_preview and config.get('fm_preview', 'true') == 'true'
+        self.metadata = config.get('fm_metadata') == 'true'
+        self.sort = config.get('nex_sort', config.get('fm_sort', 'name'))
+        if self.sort not in ('name', 'size', 'date', 'extension'): self.sort = 'name'
+        self.reverse = False
+        self.rules = load_rules()
+        self.icons = icon_set(config)
+        self.links = bookmarks()
+        self.link_index = self.index = self.offset = self.scroll = 0
+        self.navigation = PreviewNavigation(key_release_ms(config))
+        self.focus = 'list'
+        self.query = ''
+        self.filtering = self.sorting = self.help = self.overlay = False
+        self.applications = None
+        self.app_default = None
+        self.app_number = ''
+        self.app_number_at = None
+        self.app_offset = 0
+        self.sort_start = 0
+        self.entries, self.visible, self.lines = [], [], []
+        self.list_rows, self.row_indexes = [], []
+        self.row_generation = 0
+        self.last_click = None
+        self.double_click_time = double_click_ms() / 1000
+        self.mouse_enabled = False
+        self.ordering = None
+        self.reorder = False
+        self.counts = {}
+        self.count_queue = queue.Queue(maxsize=128)
+        threading.Thread(target=self.count_directories, daemon=True).start()
+        self.history, self.forward, self.positions = [], [], {}
+        self.visits = [path] if path != Path.cwd() else []
+        self.message, self.until = '', 0
+        self.events = queue.SimpleQueue()
+        self.scanning, self.reading = threading.Event(), threading.Event()
+        self.monitor = self.reload_at = None
+        self.pending_preview = None
+        self.deadline = None
+        self.picture = False
+        self.hits = []
+        self.result = None
+        self.done = False
+        self.status = 130 if args.pick else 0
+
+    @property
+    def item(self):
+        return self.visible[self.index] if self.visible else None
+
+    def notify(self, message):
+        self.message, self.until = safe(message), time.monotonic() + 3
+
+    def remember(self):
+        self.positions[self.path] = (self.item.name if self.item else '', self.offset)
+
+    def load(self, path, select=None, history=True):
+        path = Path(os.path.abspath(path))
+        self.scanning.set()
+        token = self.scanning = threading.Event()
+        self.loading = True
+
+        def scan():
+            try:
+                with os.scandir(path) as items:
+                    self.events.put((token, 'start', (path, select, history)))
+                    batch = [entry(path.parent, self.rules, True)] if path.parent != path else []
+                    for child in items:
+                        if token.is_set():
+                            return
+                        try:
+                            batch.append(entry(Path(child.path), self.rules))
+                        except OSError:
+                            continue
+                        if len(batch) >= 512:
+                            self.events.put((token, 'batch', batch))
+                            batch = []
+                    self.events.put((token, 'end', batch))
+            except OSError as error:
+                self.events.put((token, 'error', error))
+
+        threading.Thread(target=scan, daemon=True).start()
+
+    def count_directories(self):
+        while True:
+            token, path = self.count_queue.get()
+            if token.is_set(): continue
+            try:
+                with os.scandir(path) as iterator:
+                    count = 0
+                    for _ in iterator:
+                        if token.is_set(): break
+                        count += 1
+                value = str(count)
+            except OSError: value = '?'
+            self.events.put((token,'count',(path,value)))
+
+    def count_text(self, path):
+        if path not in self.counts:
+            try: self.count_queue.put_nowait((self.scanning, path))
+            except queue.Full: return '…'
+            self.counts[path] = '…'
+        return self.counts[path]
+
+    def refresh(self, name=None):
+        if self.ordering:
+            self.reorder = True
+            return
+        hidden, query, sort, reverse = self.hidden, self.query.casefold(), self.sort, self.reverse
+        entries = self.entries.copy()
+        if sort == 'size':
+            for item in entries:
+                if item.directory and item.kind != 'parent': self.count_text(item.path)
+        counts = self.counts.copy()
+        def ordered():
+            visible = [item for item in entries if
+                       (item.kind == 'parent' or hidden or not item.name.startswith('.')) and query in item.name.casefold()]
+            return sort_entries(visible, sort, reverse, counts)
+        if len(entries) < 1024:
+            self.apply_order(ordered(), name)
+        else:
+            token = self.ordering = self.scanning
+            def order():
+                self.events.put((token,'ordered',ordered()))
+            threading.Thread(target=order,daemon=True).start()
+
+    def apply_order(self, visible, name):
+        selected = name if name is not None else self.item.name if self.item else None
+        self.visible = visible
+        self.index = next((index for index, item in enumerate(visible) if item.name == selected),
+                          min(self.index, max(0, len(visible) - 1)))
+        self.build_list_rows()
+        self.schedule()
+
+    def build_list_rows(self):
+        self.list_rows, self.row_indexes = [], []
+        self.row_generation += 1
+        headers = self.sort == 'extension' and self.config.get('nex_sort_headers', 'true').lower() != 'false'
+        counts = {}
+        if headers:
+            for item in self.visible:
+                if item.kind != 'parent' and not item.directory:
+                    key = (item.name.startswith('.'), extension(item.name))
+                    counts[key] = counts.get(key, 0) + 1
+        previous = None
+        for index, item in enumerate(self.visible):
+            if headers and item.kind != 'parent' and not item.directory:
+                key = (item.name.startswith('.'), extension(item.name))
+                if key != previous:
+                    label = '.' + key[1] if key[1] else 'sin extensión'
+                    self.list_rows.append((None, f'── {label} ({counts[key]}) ──'))
+                previous = key
+            self.row_indexes.append(len(self.list_rows))
+            self.list_rows.append((index, item))
+
+    def schedule(self):
+        self.clear_picture()
+        self.reading.set()
+        self.reading = threading.Event()
+        self.lines, self.scroll = [], 0
+        self.navigation.x = 0
+        self.navigation.direction = self.navigation.last = None
+        self.pending_preview = time.monotonic() + .15
+        self.deadline = None
+
+    def clear_picture(self):
+        if self.picture:
+            try: request('FM_CLEAR')
+            except (OSError,ValueError): pass
+            self.picture = False
+
+    def tick(self):
+        if self.applications is not None and self.app_number_at and time.monotonic() >= self.app_number_at:
+            try: self.select_application(int(self.app_number)-1)
+            except (OSError, ValueError, RuntimeError) as error: self.notify(error)
+        updated = False
+        for _ in range(24):
+            try:
+                token, event, value = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if token.is_set():
+                continue
+            if event == 'start':
+                path, select, record = value
+                if path != self.path:
+                    self.remember()
+                    if record:
+                        self.history.append(self.path)
+                        self.forward.clear()
+                    self.visits.append(path)
+                    self.query = ''
+                self.path = path
+                self.wanted, self.offset = self.positions.get(path, ('', 0))
+                if select is not None:
+                    self.wanted = select
+                self.entries, self.visible, self.index = [], [], 0
+                self.ordering, self.reorder, self.counts = None, False, {}
+                if self.monitor:
+                    self.monitor.cancel()
+                self.monitor = watch(path, self.changed)
+                updated = True
+            elif event in ('batch', 'end'):
+                self.entries.extend(value)
+                self.loading = event != 'end'
+                updated = True
+            elif event == 'ordered':
+                self.ordering = None
+                self.apply_order(value, self.wanted)
+                updated |= self.reorder
+                self.reorder = False
+            elif event == 'count':
+                path, count = value
+                self.counts[path] = count
+                if self.sort == 'size': updated = True
+            elif event == 'preview':
+                self.deadline = None
+                if isinstance(value,list): self.lines = value
+                else:
+                    try:
+                        offset = len(details(self.item)) if self.metadata else 0
+                        if self.height > offset:
+                            show_picture(value,self.preview_start+1,2+offset,self.preview_width,self.height-offset)
+                            self.picture = True
+                    except (OSError,ValueError) as error: self.notify(error)
+            elif event == 'error':
+                self.loading = False
+                self.notify(value)
+                if not self.path.is_dir():
+                    parent = self.path.parent
+                    while parent.parent != parent and not parent.is_dir():
+                        parent = parent.parent
+                    self.load(parent)
+        if updated:
+            self.refresh(self.wanted)
+        if self.reload_at and time.monotonic() >= self.reload_at and not self.loading:
+            self.reload_at = None
+            self.load(self.path, self.item.name if self.item else None)
+        if not self.help and self.pending_preview and time.monotonic() >= self.pending_preview and self.item and (self.overlay or self.preview and self.large):
+            self.pending_preview = None
+            self.deadline = time.monotonic() + 6
+            item, token = self.item, self.reading
+            def read():
+                try:
+                    lines = preview(item, self.rules, token, self.preview_width, self.height, self.icons)
+                except (OSError, ValueError, RuntimeError) as error:
+                    lines = [safe(error)]
+                if not token.is_set():
+                    self.events.put((token, 'preview', lines))
+            threading.Thread(target=read, daemon=True).start()
+        if self.deadline and time.monotonic() >= self.deadline:
+            self.reading.set(); self.deadline = None
+            self.lines = ['Tiempo de espera agotado']
+
+    def changed(self, *_):
+        self.reload_at = time.monotonic() + .25
+
+    def write(self, row, col, text, width, attr=0):
+        if width <= 0:
+            return
+        try:
+            self.screen.addstr(row, col, clip(text, width), attr)
+        except curses.error:
+            pass
+
+    def draw(self):
+        rows, cols = self.screen.getmaxyx()
+        self.height = max(1, rows - 4)
+        self.small = cols < 60 or rows < 15
+        self.large = cols >= 120 and not self.small
+        if self.focus == 'preview':
+            self.overlay = not self.large
+        self.hits = []
+        self.screen.erase()
+        self.write(0,0,'▣',1,self.palette.get('directory',0))
+        sort_label = {'name':'nombre','date':'fecha','size':'tamaño','extension':'extensión'}[self.sort]
+        direction = '' if self.sort == 'extension' else (' ▼' if self.reverse else ' ▲')
+        status = f'{self.index + bool(self.visible)}/{len(self.visible)} · {sort_label}{direction} · ocultos: {"sí" if self.hidden else "no"}'
+        if self.query: status = 'filtro: ' + safe(self.query) + ' · ' + status
+        if time.monotonic() < self.until: status = self.message + ' · ' + status
+        parts = list(self.path.parts)
+        paths = list(reversed(self.path.parents)) + [self.path]
+        if self.path.is_relative_to(Path.home()):
+            paths = [path for path in paths if path.is_relative_to(Path.home())]
+            parts = ['~'] + [path.name for path in paths[1:]]
+        status = clip(status, max(0, cols - 8))
+        budget = max(3, cols - cell_width(status) - 5)
+        if len(parts) > 2 and cell_width('/'.join(parts)) > budget:
+            parts[1] = '…'
+            while len(parts) > 3 and cell_width('/'.join(parts)) > budget:
+                parts.pop(2); paths.pop(1)
+        col = 2
+        for text, path in zip(parts, paths):
+            segment = safe(text) + ('/' if path != self.path and text != '/' else '')
+            width = max(0, min(budget + 2 - col, cell_width(segment)))
+            self.write(0, col, segment, width, curses.A_BOLD)
+            self.hits.append((0, col, col + width, 'path', path)); col += width
+        if status:
+            self.write(0, cols - cell_width(status) - 1, status, cell_width(status))
+        left = 20 if not self.small else cols if self.focus == 'links' else 0
+        if self.overlay and not self.large:
+            left = 0
+        right = cols - left - int(cols * .4) if self.large and self.preview else cols if self.overlay else 0
+        right = max(0, min(cols - left, right))
+        center = cols - left - right
+        self.preview_width = max(8, right - 2)
+        def title(start, width, text, focus):
+            if width < 3: return
+            label = '╭ ' + clip(text,max(1,width-5)) + ' '
+            self.write(1,start,label+'─'*max(0,width-cell_width(label)-1)+'╮',width,
+                       curses.A_BOLD | (self.palette.get('directory',0) if self.focus == focus else curses.A_DIM))
+            border = self.palette.get('directory',0) | curses.A_BOLD if self.focus == focus else curses.A_DIM
+            self.write(rows-2,start,'╰'+'─'*(width-2)+'╯',width,border)
+            for row in range(2,rows-2):
+                self.write(row,start,'│',1,border)
+                self.write(row,start+width-1,'│',1,border)
+        if left:
+            title(0, left, 'Accesos', 'links')
+            group, links, selected = 'Accesos', [], 0
+            for idx, (label,path,section) in enumerate(self.links):
+                if section != group:
+                    links.append((None,'─ '+section+' ─',None)); group = section
+                if idx == self.link_index: selected = len(links)
+                links.append((idx,label,path))
+            start = max(0, selected - self.height + 1)
+            for row, (idx,label,path) in enumerate(links[start:start+self.height], 2):
+                attr = curses.A_DIM if path is None else curses.A_REVERSE if self.focus == 'links' and idx == self.link_index else curses.A_BOLD if self.path.is_relative_to(path) else 0
+                self.write(row, 1, ' ' + safe(label), left-2, attr)
+                if path is not None: self.hits.append((row, 0, left, 'link', (idx,path)))
+        if center:
+            title(left, center, safe(self.path.name or '/') + (' · cargando…' if self.loading else ''), 'list')
+            if len(self.row_indexes) != len(self.visible): self.build_list_rows()
+            selected_row = self.row_indexes[self.index] if self.visible else 0
+            self.offset = max(0, min(self.offset, selected_row))
+            self.offset = max(self.offset, selected_row - self.height + 1)
+            if not self.visible and self.query:
+                self.write(2, left+1, f'sin coincidencias para "{safe(self.query)}"', center-2, curses.A_DIM)
+            for row, (idx, item) in enumerate(self.list_rows[self.offset:self.offset+self.height], 2):
+                if idx is None:
+                    self.write(row, left+1, item, center-2, curses.A_DIM)
+                    continue
+                prefix = icon_prefix(item, self.rules, self.icons, opened=idx == self.index and (self.overlay or self.preview and self.large))
+                text = ('▶' if idx == self.index else ' ') + prefix + safe(item.name)
+                attr = self.palette.get(item.kind, 0) | (curses.A_DIM if item.name.startswith('.') else 0)
+                if idx == self.index:
+                    attr |= curses.A_REVERSE | (curses.A_DIM if self.focus == 'preview' else 0)
+                extra = ''
+                if self.metadata and center > 24:
+                    extra = ('—' if item.kind == 'broken' else size_text(item.info.st_size)) if not item.directory else self.count_text(item.path)
+                    if center > 43:
+                        extra += '  ' + date_text(item.info.st_mtime, self.config.get('fm_date') == 'absolute')
+                    if center > 62:
+                        extra += '  ' + stat.filemode(item.info.st_mode)[1:]
+                    if center > 76:
+                        extra += '  ' + safe(owner(item.info.st_uid))
+                available = center - cell_width(extra) - 3
+                self.write(row, left+1, text, available, attr)
+                length = cell_width(text)
+                if item.target and length < available:
+                    self.write(row,left+1+length,' → '+safe(item.target),available-length,attr|curses.A_DIM)
+                self.write(row, left + center - cell_width(extra) - 1, extra, cell_width(extra), attr)
+                self.hits.append((row, left, left+center, 'entry', (idx, item, self.row_generation)))
+        if right:
+            start = cols-right
+            meta = details(self.item) if self.metadata and self.item else []
+            lines = meta + self.lines if meta else self.lines
+            width = max(1, right-2)
+            longest = max((cell_width(line) for line in lines), default=0)
+            self.navigation.maximum = 0 if self.navigation.wrap else max(0, longest-width)
+            self.navigation.x = min(self.navigation.x, self.navigation.maximum)
+            display = wrapped_lines(lines, width) if self.navigation.wrap else list(enumerate(lines))
+            self.scroll = min(self.scroll, max(0, len(display)-self.height))
+            heading = safe(self.item.name) + (' → '+safe(self.item.target) if self.item.target else '') + ' · ' + size_text(self.item.info.st_size) if self.item else 'Vista previa'
+            if self.focus == 'preview' and self.item:
+                current = display[self.scroll][0] + 1 if display else 0
+                column = self.navigation.x + 1 if longest else 0
+                end = min(longest, self.navigation.x + width)
+                info = f' · línea {current}/{len(lines)} · col {column}–{end}/{longest}'
+                heading = clip(safe(self.item.name), max(1, right-5-cell_width(info))) + info
+            title(start, right, heading, 'preview')
+            for row, (line_index, line) in enumerate(display[self.scroll:self.scroll+self.height], 2):
+                fragment = cell_slice(line, self.navigation.x, width)
+                self.write(row, start+1, fragment, width)
+                if self.item and self.item.path.suffix.lower() == '.json' and line_index >= len(meta) and not self.navigation.wrap and self.navigation.x == 0:
+                    for token in JSON_TOKEN.finditer(fragment):
+                        value = token.group()
+                        kind = 'key' if token.group('key') else 'string' if value.startswith('"') else 'number' if value[0] in '-0123456789' else 'literal'
+                        shift = cell_width(fragment[:token.start()])
+                        self.write(row,start+1+shift,value,width-shift,self.palette.get(kind,0))
+            thumb = self.palette.get('thumb' if self.focus == 'preview' else 'thumb_unfocused', 0)
+            track = self.palette.get('track', curses.A_DIM)
+            offset, length = scrollbar(self.height, self.height, len(display), self.scroll)
+            if length:
+                for position in range(self.height):
+                    active = offset <= position < offset + length
+                    self.write(2+position, start+right-1, '┃' if active else '│', 1, thumb if active else track)
+            offset, length = scrollbar(width, width, longest, self.navigation.x)
+            if length and not self.navigation.wrap:
+                for position in range(width):
+                    active = offset <= position < offset + length
+                    self.write(rows-2, start+1+position, '━' if active else '─', 1, thumb if active else track)
+            self.preview_start = start
+        else:
+            self.preview_start = cols
+        if self.filtering:
+            self.write(rows-1, 0, '/ ' + safe(self.query), cols, curses.A_BOLD)
+        elif self.sorting:
+            self.write(rows-1, 0, 'Ordenar: ', cols, curses.A_BOLD)
+            col = cell_width('Ordenar: ')
+            limit = max(col, cols - cell_width(' › Esc cerrar'))
+            if self.sort_start and col < limit:
+                self.write(rows-1, col, '‹ ', 2)
+                self.hits.append((rows-1, col, col+1, 'shortcut', curses.KEY_LEFT))
+                col += 2
+            shown = self.sort_start
+            for key, label, sort, reverse in SORT_OPTIONS[self.sort_start:]:
+                text = f'{key} {label}'
+                if col + cell_width(text) > limit: break
+                self.write(rows-1, col, text, cell_width(text), curses.A_REVERSE if (self.sort, self.reverse) == (sort, reverse) else 0)
+                self.hits.append((rows-1, col, col+cell_width(text), 'shortcut', key))
+                shown += 1
+                col += cell_width(text)
+                if col + 3 <= limit: self.write(rows-1, col, ' · ', 3); col += 3
+            if shown < len(SORT_OPTIONS) and cols >= 12:
+                self.write(rows-1, cols-12, '›', 1)
+                self.hits.append((rows-1, cols-12, cols-11, 'shortcut', curses.KEY_RIGHT))
+            if cols >= 10:
+                self.write(rows-1, cols-10, 'Esc cerrar', 10)
+                self.hits.append((rows-1, cols-10, cols, 'shortcut', '\x1b'))
+        else:
+            help_text = '? ayuda'
+            col = 0
+            for key, label in SHORTCUTS[:-1]:
+                text = f'{key} {label}'
+                width = cell_width(text)
+                if col + width + 3 + cell_width(help_text) > cols: break
+                self.write(rows-1, col, text, width, curses.A_BOLD)
+                self.hits.append((rows-1, col, col+width, 'shortcut', key))
+                col += width
+                self.write(rows-1, col, ' · ', 3); col += 3
+            width = min(cols-col, cell_width(help_text))
+            self.write(rows-1, col, help_text, width, curses.A_BOLD)
+            self.hits.append((rows-1, col, col+width, 'shortcut', '?'))
+        if self.help:
+            self.screen.erase()
+            for row, text in enumerate(['Nex · Teclas', *KEYS][:rows]):
+                self.write(row, 1, text, cols-2)
+        if self.applications is not None:
+            available = max(1, rows - 3)
+            self.app_offset = max(0, min(self.app_offset, max(0, len(self.applications)-available)))
+            first = rows - min(available, len(self.applications)) - 2
+            for row in range(first, rows): self.write(row, 0, ' ' * max(0, cols-1), cols-1)
+            self.write(first, 0, f'Abrir {safe(self.item.name)} con:', cols-1, curses.A_BOLD)
+            for row, index in enumerate(range(self.app_offset, min(len(self.applications), self.app_offset+available)), first+1):
+                app = self.applications[index]
+                default = ' (predeterminada)' if self.app_default and app.equal(self.app_default) else ''
+                text = f'{index+1} {safe(app.get_display_name())}{default}'
+                self.write(row, 0, text, cols-1)
+                self.hits.append((row, 0, min(cols-1, cell_width(text)), 'application', index))
+            self.write(rows-1, 0, 'Esc cancelar' + (f' · {self.app_number}' if self.app_number else ''), cols-1)
+        self.screen.refresh()
+
+    def move(self, delta):
+        if self.focus == 'preview':
+            self.scroll = max(0, self.scroll + delta)
+        elif self.focus == 'links':
+            self.link_index = min(len(self.links)-1, max(0, self.link_index + delta))
+        elif self.visible:
+            self.index = max(0, min(len(self.visible)-1, self.index + delta))
+            self.wanted = self.item.name
+            self.schedule()
+
+    def activate(self):
+        if self.focus == 'links':
+            self.load(self.links[self.link_index][1]); self.focus = 'list'
+        elif self.item:
+            if self.item.directory:
+                self.load(self.item.path, self.path.name if self.item.kind == 'parent' else None)
+            elif self.args.pick:
+                self.done, self.status, self.result = True, 0, ('pick', self.item.path)
+            else:
+                self.preview, self.overlay, self.focus = True, not self.large, 'preview'
+                self.schedule()
+
+    def leave_preview(self):
+        self.overlay = False
+        self.focus = 'list'
+        self.navigation.direction = self.navigation.last = None
+
+    def focus_preview(self):
+        if self.focus != 'preview' and self.item and not self.item.directory:
+            self.preview, self.overlay, self.focus = True, not self.large, 'preview'
+            self.scroll = self.navigation.x = 0
+            self.navigation.direction = self.navigation.last = None
+
+    def edit_file(self):
+        if not self.item: return
+        if self.item.directory:
+            self.notify('es una carpeta'); return
+        try:
+            actions(self, 'E')
+        except EditorNotConfigured:
+            self.focus_preview()
+            self.schedule()
+            self.notify('Vista previa: configura editor_command, VISUAL o EDITOR; usa a para elegir aplicación')
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            self.notify('No se pudo abrir el editor: ' + str(error))
+
+    def open_with(self):
+        if not self.item: return
+        if self.item.directory:
+            self.notify('es una carpeta'); return
+        found, default = applications(self.item.path)
+        if not found:
+            self.notify('Sin aplicaciones para este tipo de archivo'); return
+        self.applications, self.app_default = found, default
+        self.app_offset, self.app_number, self.app_number_at = 0, '', None
+
+    def select_application(self, index):
+        if self.applications is not None and 0 <= index < len(self.applications):
+            app, path = self.applications[index], self.item.path
+            self.applications = None
+            self.app_number_at = None
+            launch_application(app, path)
+
+    def handle(self, key):
+        if key != curses.KEY_MOUSE: self.last_click = None
+        if self.help:
+            self.help = False; self.schedule(); return
+        if self.applications is not None:
+            if key == curses.KEY_MOUSE:
+                try: _, col, row, _, button = curses.getmouse()
+                except curses.error: return
+                if button & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED):
+                    for hitrow, low, high, kind, value in self.hits:
+                        if kind == 'application' and hitrow == row and low <= col < high:
+                            self.select_application(value); break
+                elif button & (curses.BUTTON4_PRESSED | curses.BUTTON5_PRESSED):
+                    self.app_offset += -1 if button & curses.BUTTON4_PRESSED else 1
+                return
+            if key == '\x1b': self.applications = None; self.app_number_at = None
+            elif key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE):
+                self.app_offset += {curses.KEY_UP:-1, curses.KEY_DOWN:1, curses.KEY_PPAGE:-self.height, curses.KEY_NPAGE:self.height}[key]
+            elif key in ('\n', '\r', curses.KEY_ENTER):
+                if self.app_number: self.select_application(int(self.app_number)-1)
+            elif isinstance(key, str) and key.isascii() and key.isdigit():
+                self.app_number += key
+                number = int(self.app_number)
+                if number < 1 or number > len(self.applications): self.app_number = ''; self.app_number_at = None
+                elif not any(str(index).startswith(self.app_number) for index in range(number+1, len(self.applications)+1)):
+                    self.select_application(number-1)
+                else:
+                    self.app_number_at = time.monotonic() + .6
+            return
+        if self.filtering:
+            if key == '\x1b':
+                self.query = ''; self.filtering = False
+            elif key in ('\n', '\r', curses.KEY_ENTER):
+                self.filtering = False
+            elif key in ('\b','\x7f',curses.KEY_BACKSPACE):
+                self.query = self.query[:-1]
+            elif isinstance(key, str) and key.isprintable():
+                self.query += key
+            self.refresh(); return
+        if self.sorting and key != curses.KEY_MOUSE:
+            if key == '\x1b': self.sorting = False
+            elif key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+                self.sort_start = max(0, min(len(SORT_OPTIONS)-1, self.sort_start + (-1 if key == curses.KEY_LEFT else 1)))
+            else:
+                choice = next(((sort, reverse) for option, _, sort, reverse in SORT_OPTIONS if key == option), None)
+                if choice:
+                    self.sort, self.reverse = choice
+                    self.sorting = False
+                    self.refresh()
+            return
+        if key == curses.KEY_MOUSE:
+            try:
+                _, col, row, _, button = curses.getmouse()
+            except curses.error:
+                return
+            if button & (curses.BUTTON4_PRESSED | curses.BUTTON5_PRESSED):
+                self.last_click = None
+                direction = -1 if button & curses.BUTTON4_PRESSED else 1
+                if col >= self.preview_start:
+                    if button & getattr(curses, 'BUTTON_SHIFT', 0):
+                        self.navigation.x = max(0, min(self.navigation.maximum, self.navigation.x + direction * 4))
+                    else:
+                        self.scroll = max(0, self.scroll + direction * 3)
+                else:
+                    kind = next((kind for hitrow, low, high, kind, value in self.hits if hitrow == row and low <= col < high), 'list')
+                    if kind == 'link':
+                        self.link_index = min(len(self.links)-1, max(0, self.link_index + direction * 3))
+                    else:
+                        self.focus = 'list'
+                        self.move(direction * 3)
+                return
+            if col >= self.preview_start and 2 <= row < self.screen.getmaxyx()[0]-2:
+                self.last_click = None
+                if button & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED): self.focus_preview()
+                return
+            if not button & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED): return
+            for hitrow, low, high, kind, value in self.hits:
+                if hitrow == row and low <= col < high:
+                    if self.sorting and kind != 'shortcut': continue
+                    if kind == 'entry':
+                        index, item, generation = value
+                        if generation != self.row_generation or index >= len(self.visible) or self.visible[index] is not item:
+                            self.last_click = None
+                            return
+                        self.focus = 'list'; self.move(index-self.index)
+                        if button & getattr(curses, 'BUTTON_CTRL', 0):
+                            self.last_click = None
+                            actions(self, 'o')
+                        else:
+                            now = time.monotonic()
+                            previous = self.last_click
+                            self.last_click = (item, row, self.offset, generation, now)
+                            if previous and previous[0] is item and previous[1:4] == (row, self.offset, generation) and now - previous[4] <= self.double_click_time:
+                                self.last_click = None
+                                self.activate()
+                    elif kind == 'link':
+                        self.last_click = None
+                        self.link_index, path = value; self.load(path); self.focus = 'list'
+                    elif kind == 'path':
+                        self.last_click = None
+                        self.load(value)
+                    elif kind == 'shortcut':
+                        self.last_click = None
+                        self.handle(value)
+                    break
+            else: self.last_click = None
+            return
+        if self.focus == 'preview':
+            if key == '\x1b':
+                self.leave_preview(); return
+            if key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+                if self.navigation.horizontal(-1 if key == curses.KEY_LEFT else 1, time.monotonic()):
+                    self.leave_preview()
+                return
+            self.navigation.direction = self.navigation.last = None
+            if key in (curses.KEY_HOME, curses.KEY_END):
+                self.navigation.x = 0 if key == curses.KEY_HOME else self.navigation.maximum
+                return
+            if key == 'w':
+                self.navigation.wrap = not self.navigation.wrap
+                self.navigation.x = self.scroll = 0
+                return
+            if key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE, 'g', 'G', 'j', 'k'):
+                steps = {curses.KEY_UP:-1, curses.KEY_DOWN:1, curses.KEY_PPAGE:-self.height, curses.KEY_NPAGE:self.height,
+                         'g':-sys.maxsize, 'G':sys.maxsize, 'j':1, 'k':-1}
+                self.move(steps[key]); return
+            if key in ('\n', '\r', curses.KEY_ENTER): return
+        if key in ('\n','\r',curses.KEY_ENTER,curses.KEY_RIGHT,'l'):
+            self.activate()
+        elif key in ('\x1b','Q','q','\x03'):
+            if key == '\x1b' and (self.overlay or self.focus != 'list'):
+                self.overlay = False; self.focus = 'list'; self.schedule()
+            else:
+                self.done = True
+                if key == 'q' and self.internal and not self.args.pick and self.config.get('fm_quit_cd','true') != 'false':
+                    self.result = 'cd', self.path
+        elif key in ('h', curses.KEY_LEFT, curses.KEY_BACKSPACE, '\x7f', '\b'):
+            self.load(self.path.parent, self.path.name)
+        elif key in ('k',curses.KEY_UP,'j',curses.KEY_DOWN,curses.KEY_PPAGE,curses.KEY_NPAGE,'g','G',curses.KEY_HOME,curses.KEY_END):
+            steps = {'k':-1,curses.KEY_UP:-1,'j':1,curses.KEY_DOWN:1,curses.KEY_PPAGE:-self.height,curses.KEY_NPAGE:self.height,
+                     'g':-sys.maxsize,'G':sys.maxsize,curses.KEY_HOME:-sys.maxsize,curses.KEY_END:sys.maxsize}
+            self.move(steps[key])
+        elif key in ('\t',curses.KEY_BTAB):
+            if self.focus == 'preview':
+                self.leave_preview()
+            elif self.large and self.preview:
+                self.focus_preview()
+        elif key == '/': self.filtering = True
+        elif key == '.': self.hidden = not self.hidden; self.refresh()
+        elif key == 'i': self.metadata = not self.metadata; self.schedule()
+        elif key == 'p':
+            if self.large:
+                self.preview = not self.preview
+            else:
+                self.overlay = not self.overlay
+            self.focus = 'preview' if self.overlay and self.item and not self.item.directory else 'list'; self.schedule()
+        elif key == 'r': self.load(self.path, self.item.name if self.item else None)
+        elif key == 's':
+            self.sorting = True
+            self.sort_start = next((index for index, (_, _, sort, reverse) in enumerate(SORT_OPTIONS)
+                                    if (sort, reverse) == (self.sort, self.reverse)), 0)
+        elif key == 'a': self.open_with()
+        elif key in ('e', 'E'): self.edit_file()
+        elif key == '?': self.help = True; self.clear_picture()
+        elif key in ('BACK','NEXT'):
+            source, dest = (self.history,self.forward) if key == 'BACK' else (self.forward,self.history)
+            if source:
+                dest.append(self.path); self.load(source.pop(), history=False)
+        elif key in ('o','x','t','y'):
+            actions(self, key)
+
+    def run(self, screen):
+        from gi.repository import GLib
+        self.screen = screen
+        screen.keypad(True); screen.timeout(70)
+        curses.set_escdelay(40)
+        try: curses.curs_set(0)
+        except curses.error: pass
+        available, _ = curses.mousemask(curses.ALL_MOUSE_EVENTS)
+        curses.mouseinterval(0)
+        self.mouse_enabled = bool(available)
+        if self.mouse_enabled: native_mouse_reporting(True)
+        self.palette = colors(self.config)
+        self.large = False; self.height = 1; self.preview_width = 40
+        self.load(self.path)
+        try:
+            while not self.done:
+                while GLib.MainContext.default().iteration(False): pass
+                self.tick(); self.draw()
+                try: key = screen.get_wch()
+                except curses.error: continue
+                if key == '\x1b':
+                    screen.timeout(35)
+                    tail = ''
+                    try:
+                        while len(tail) < 6:
+                            part = screen.get_wch()
+                            if part in (curses.KEY_LEFT,curses.KEY_RIGHT):
+                                key = 'BACK' if part == curses.KEY_LEFT else 'NEXT'; break
+                            if not isinstance(part,str): break
+                            tail += part
+                            if tail.endswith(('D','C')):
+                                key = 'BACK' if tail.endswith('D') else 'NEXT'; break
+                    except curses.error: pass
+                    screen.timeout(70)
+                if key == curses.KEY_RESIZE: self.schedule()
+                else:
+                    try: self.handle(key)
+                    except (OSError, ValueError, RuntimeError, GLib.Error, subprocess.SubprocessError) as error: self.notify(error)
+        finally:
+            if self.mouse_enabled: native_mouse_reporting(False)
+            self.reading.set(); self.scanning.set()
+            self.clear_picture()
+            if self.monitor: self.monitor.cancel()
+
+
+def main():
+    parser = argparse.ArgumentParser(prog='nex', allow_abbrev=False, description='Nex · Explorador de Nieves. q solo cambia la ruta dentro de nieves-shell.')
+    parser.add_argument('--hidden', action='store_true'); parser.add_argument('--no-preview', action='store_true')
+    parser.add_argument('--pick', action='store_true'); parser.add_argument('directory', nargs='?', default='.')
+    args = parser.parse_args()
+    path = Path(os.path.abspath(os.path.expanduser(args.directory)))
+    try:
+        with os.scandir(path): pass
+    except OSError as error:
+        print('nex:', safe(error), file=sys.stderr); return 1
+    internal = os.environ.pop('NIEVES_FM_INTERNAL', '') == '1'
+    browser = Browser(path, args, settings(), internal)
+    output = os.dup(1)
+    try:
+        if not os.isatty(0) or not os.isatty(2):
+            tty = os.open('/dev/tty', os.O_RDWR)
+            os.dup2(tty, 0); os.dup2(tty, 1); os.close(tty)
+        else: os.dup2(2, 1)
+        def stop(signum, frame): raise KeyboardInterrupt
+        for number in (signal.SIGTERM,signal.SIGHUP): signal.signal(number, stop)
+        locale.setlocale(locale.LC_ALL, '')
+        curses.wrapper(browser.run)
+        with os.fdopen(os.dup(output),'wb') as stream:
+            if internal:
+                for visit in browser.visits:
+                    stream.write(b'visit ' + base64.b64encode(os.fsencode(visit)) + b'\n')
+                if browser.result:
+                    action, path = browser.result
+                    stream.write(action.encode() + b' ' + base64.b64encode(os.fsencode(path)) + b'\n')
+            elif browser.result and browser.result[0] == 'pick':
+                stream.write(os.fsencode(browser.result[1]) + b'\n')
+        return browser.status
+    except KeyboardInterrupt: return 130
+    except (OSError,curses.error) as error:
+        print('nex:', safe(error), file=sys.stderr); return 1
+    finally: os.close(output)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

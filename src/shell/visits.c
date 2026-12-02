@@ -101,7 +101,12 @@ static int visit_prune(time_t now)
 
 void shell_visit_record(void)
 {
-    char *directory = g_get_current_dir();
+    g_autofree char *directory = g_get_current_dir();
+    shell_visit_record_path(directory);
+}
+
+void shell_visit_record_path(const char *directory)
+{
     char *path = visit_path();
     char *parent = g_path_get_dirname(path);
     char *encoded = g_base64_encode((const guchar *)directory, strlen(directory));
@@ -118,7 +123,6 @@ void shell_visit_record(void)
     g_free(encoded);
     g_free(parent);
     g_free(path);
-    g_free(directory);
 }
 
 static int visit_compare(gconstpointer first, gconstpointer second, gpointer data)
