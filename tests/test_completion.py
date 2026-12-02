@@ -112,6 +112,15 @@ class CompletionTests(unittest.TestCase):
         output = ANSI.sub(b"", self.send(b"/bin/pwd\r"))
         self.assertIn(os.fsencode(spaced), output)
 
+    def test_cd_option_terminator(self):
+        target = self.directory / "-l"
+        target.mkdir()
+        self.assertIn(b"\x1b]133;D;2\x07", self.send(b"cd -l\r"))
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b"cd -- -l\r"))
+        self.assertIn(os.fsencode(target), ANSI.sub(b"", self.send(b"/bin/pwd\r")))
+        self.assertIn(b"\x1b]133;D;0\x07", self.send(b"cd --\r"))
+        self.assertIn(os.fsencode(self.directory), ANSI.sub(b"", self.send(b"/bin/pwd\r")))
+
     def test_z_numbered_lists_help_and_selection(self):
         alpha = self.directory / "alpha directory"
         beta = self.directory / "beta directory"
@@ -124,7 +133,7 @@ class CompletionTests(unittest.TestCase):
         visits.write_text(f"{now} {encode(alpha)}\n{now} {encode(alpha)}\n{now} {encode(beta)}\n"
                           f"{now - 7200} {encode('/old/only')}\n", encoding="ascii")
         help_output = self.send(b"z -h\r")
-        self.assertIn(b"z -o", help_output)
+        self.assertIn(b"z NUMBER", help_output)
         self.assertIn(b"\x1b]133;D;0\x07", help_output)
         output = ANSI.sub(b"", self.send(b"z 1h\r"))
         self.assertIn(b"1  (2 visitas)  " + os.fsencode(alpha), output)
@@ -136,7 +145,7 @@ class CompletionTests(unittest.TestCase):
         self.assertIn(os.fsencode(alpha), ANSI.sub(b"", self.send(b"/bin/pwd\r")))
         output = ANSI.sub(b"", self.send(b"z -l 1h\r"))
         self.assertIn(b"1  (4 visitas)  " + os.fsencode(beta), output)
-        self.assertIn(os.fsencode(alpha), ANSI.sub(b"", self.send(b"z -o 2\r")))
+        self.assertIn(os.fsencode(alpha), ANSI.sub(b"", self.send(b"z 2\r")))
         self.assertIn(os.fsencode(alpha), ANSI.sub(b"", self.send(b"/bin/pwd\r")))
         self.assertIn(b"\x1b]133;D;2\x07", self.send(b"z 0\r"))
         self.assertIn(b"\x1b]133;D;1\x07", self.send(b"z 99\r"))
@@ -158,7 +167,7 @@ class CompletionTests(unittest.TestCase):
         self.send(b"z -l\r")
         self.send(b"cd /\r")
         numeric.rmdir()
-        self.assertIn(b"\x1b]133;D;1\x07", self.send(b"z -o 1\r"))
+        self.assertIn(b"\x1b]133;D;1\x07", self.send(b"z 1\r"))
         for command in (b"z -o\r", b"z -o abc\r", b"z 999999999999999999999999\r", b"z -- ''\r"):
             self.assertIn(b"\x1b]133;D;2\x07", self.send(command))
         visits.unlink()
@@ -176,8 +185,9 @@ class CompletionTests(unittest.TestCase):
         recent = f"{now - 60} {encoded}\n"
         visits.write_text(expired + recent + expired, encoding="ascii")
         self.assertIn(b"\x1b]133;D;0\x07", self.send(b"z -h\r"))
-        self.assertEqual(visits.read_text(encoding="ascii"), recent)
+        self.assertEqual(visits.read_text(encoding="ascii"), expired + recent + expired)
         output = ANSI.sub(b"", self.send(b"z\r"))
+        self.assertEqual(visits.read_text(encoding="ascii"), recent)
         self.assertIn(b"1  (1 visita)  " + os.fsencode(target), output)
         self.assertIn(b"\x1b]133;D;0\x07", self.send(b"z 1\r"))
         self.assertEqual(len(visits.read_text(encoding="ascii").splitlines()), 2)
@@ -243,20 +253,22 @@ class CompletionTests(unittest.TestCase):
         config.write_text(f"fnote_dir = {self.directory}\n", encoding="utf-8")
         output = self.send(b'fnote --run "printf capture-pty; exit 7"\r')
         self.assertIn(b"\x1b]133;D;7\x07", output)
-        note_directory = self.directory / (self.directory.name + "-fnote")
+        note_directory = self.directory / self.directory.name
         notes = list(note_directory.glob("*.md"))
         self.assertEqual(len(notes), 1)
         contents = notes[0].read_text(encoding="utf-8")
-        self.assertIn(f"<!-- fnote: {self.directory} -->", contents)
+        self.assertIn(f"<!-- fnote: [capture=7] {self.directory} -->", contents)
         self.assertIn("- inicio: ", contents)
         self.assertIn("✗ código 7", contents)
         self.assertIn("capture-pty", contents)
         output = ANSI.sub(b"", self.send(b"fnote -f capture-pty\r"))
         self.assertRegex(output, rb"1:\d+: capture-pty")
         self.assertIn(b"\x1b]133;D;0\x07", self.send(b'fnote -c "notas rapidas"\r'))
-        self.assertTrue((note_directory / "notas rapidas.md").is_file())
+        self.assertEqual(len(list(note_directory.glob("notas-rapidas-*.md"))), 1)
         self.assertIn(b"\x1b]133;D;0\x07", self.send(b'fnote --run "printf named-capture" -c node\r'))
-        self.assertIn("named-capture", (note_directory / "node.md").read_text(encoding="utf-8"))
+        named = list(note_directory.glob("node-*.md"))
+        self.assertEqual(len(named), 1)
+        self.assertIn("named-capture", named[0].read_text(encoding="utf-8"))
 
     @unittest.skipUnless(shutil.which("pdftoppm"), "Poppler no está instalado")
     def test_preview_renders_pdf(self):
@@ -912,7 +924,7 @@ class LsColorTests(unittest.TestCase):
         self.assertTrue(self.run_shell("/usr/bin/printenv LS_COLORS").stdout.strip().endswith("di=00;36"))
         self.run_shell("profile -p config")
         self.assertTrue(self.run_shell("/usr/bin/printenv LS_COLORS").stdout.strip().endswith("di=00;31"))
-        result = self.run_shell("profile -p missing")
+        result = self.run_shell("profile --pick missing\n/bin/true")
         self.assertIn("no se pudo abrir el perfil", result.stderr)
         self.assertEqual((config / "selected-profile").read_text(), "config")
         self.run_shell("profile -p default")
@@ -960,18 +972,33 @@ class LsColorTests(unittest.TestCase):
         self.assertEqual(result.stderr, "")
         result = self.run_shell('alias -i entrar')
         self.assertIn("sin descripción", result.stdout)
-        self.run_shell('alias -c entrar "/bin/echo cambiado" "Nueva"')
+        result = self.run_shell('alias --create entrar "/bin/echo cambiado" "Nueva"\n/bin/true')
+        self.assertIn("--force", result.stderr)
+        self.assertIn("Comando: cd", self.run_shell('alias --info entrar').stdout)
+        result = self.run_shell('alias --create entrar "/bin/echo cambiado" "Nueva" --force')
+        self.assertEqual(result.returncode, 0, result.stderr)
         result = self.run_shell('alias -ed entrar ""\nalias -i entrar')
         self.assertIn("sin descripción", result.stdout)
         self.assertIn("/bin/echo cambiado", result.stdout)
         for operation in ('alias -c "../outside" "echo bad"', 'alias -c cd "echo bad"',
                           'alias -c bad ""', 'alias -ev missing "echo bad"',
                           'alias -ed missing bad', 'alias -rm missing', 'alias -c short'):
-            self.assertNotEqual(self.run_shell(operation).stderr, "", operation)
+            self.assertNotEqual(self.run_shell(operation + "\n/bin/true").stderr, "", operation)
         result = self.run_shell('alias -c uno dos\nalias -c dos uno\nuno\n/bin/echo siguiente')
         self.assertIn("expansión recursiva", result.stderr)
         self.assertIn("siguiente", result.stdout)
         self.assertNotIn("outside", self.run_shell("alias -l").stdout)
+
+    def test_alias_long_options(self):
+        result = self.run_shell('alias --create prueba "/bin/echo uno" "original"\n'
+                                'alias --edit-value prueba "/bin/echo dos"\n'
+                                'alias --edit-desc prueba "cambiada"\n'
+                                'alias --info prueba\nalias --list')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("/bin/echo dos", result.stdout)
+        self.assertIn("cambiada", result.stdout)
+        self.assertEqual(self.run_shell('alias --remove prueba').returncode, 0)
+        self.assertNotIn("prueba", self.run_shell('alias --list').stdout)
 
     def test_alias_config_paths_and_corruption(self):
         config = self.directory / "xdg"

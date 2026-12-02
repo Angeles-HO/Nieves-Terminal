@@ -291,20 +291,25 @@ int todo_run(int argc, char **argv, const Theme *theme)
     GPtrArray *items = g_ptr_array_new_with_free_func(todo_item_free);
     GError *error = NULL;
     int lock_fd = -1, result = 1;
-    gboolean listing = argc == 2 && strcmp(argv[1], "-l") == 0;
-    gboolean deleting = argc == 3 && strcmp(argv[1], "-d") == 0;
+    gboolean listing = argc == 2 && (strcmp(argv[1], "-l") == 0 || strcmp(argv[1], "--list") == 0);
+    gboolean deleting = argc == 3 && (strcmp(argv[1], "-rm") == 0 || strcmp(argv[1], "--remove") == 0);
     gboolean json = structured_json_requested(argc, argv);
     TodoScan scan = {0};
     (void)theme;
+    if (argc > 1 && strcmp(argv[1], "-d") == 0) {
+        fputs("todo: opción retirada '-d'; usa 'todo -rm N'\n", stderr);
+        result = 2;
+        goto done_early;
+    }
     if (argc == 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
-        puts("Uso: todo [-l | -d N | -h]\n  todo     Escanear el directorio actual\n  todo -l  Listar la última instantánea\n  todo -d N  Eliminar una entrada guardada, sin editar el archivo");
+        puts("Uso: todo [-l | --list | -rm N | --remove N | -h]\n  todo     Escanear el directorio actual\n  todo -l, --list  Listar la última instantánea\n  todo -rm, --remove N  Eliminar una entrada guardada, sin editar el archivo");
         result = 0;
         goto done_early;
     }
     if ((json && (argc != 2 || strcmp(argv[1], "--json") != 0)) ||
         (argc != 1 && !listing && !deleting && !json)) {
         if (json) structured_json_error("Invalid todo arguments", 2);
-        else fputs("Uso: todo [-l | -d N | -h]\n", stderr);
+        else fputs("Uso: todo [-l | --list | -rm N | --remove N | -h]\n", stderr);
         result = 2;
         goto done_early;
     }

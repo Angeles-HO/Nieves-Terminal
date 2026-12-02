@@ -198,13 +198,16 @@ int alias_run(int argc, char **argv, const Theme *theme)
     char *value = NULL, *description = NULL;
     GKeyFile *aliases = NULL;
     int lock = -1, success = 0;
-    int list = argc == 2 && strcmp(argv[1], "-l") == 0;
-    int inspect = argc == 3 && strcmp(argv[1], "-i") == 0;
-    int create = (argc == 4 || argc == 5) && strcmp(argv[1], "-c") == 0;
-    int edit_value = argc == 4 && strcmp(argv[1], "-ev") == 0;
-    int edit_editor = argc == 3 && strcmp(argv[1], "-e") == 0;
-    int edit_description = argc == 4 && strcmp(argv[1], "-ed") == 0;
-    int remove = argc == 3 && strcmp(argv[1], "-rm") == 0;
+    int force = argc >= 5 && (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "--create") == 0) &&
+                strcmp(argv[argc - 1], "--force") == 0;
+    if (force) argc--;
+    int list = argc == 2 && (strcmp(argv[1], "-l") == 0 || strcmp(argv[1], "--list") == 0);
+    int inspect = argc == 3 && (strcmp(argv[1], "-i") == 0 || strcmp(argv[1], "--info") == 0);
+    int create = (argc == 4 || argc == 5) && (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "--create") == 0);
+    int edit_value = argc == 4 && (strcmp(argv[1], "-ev") == 0 || strcmp(argv[1], "--edit-value") == 0);
+    int edit_editor = argc == 3 && (strcmp(argv[1], "-e") == 0 || strcmp(argv[1], "--edit") == 0);
+    int edit_description = argc == 4 && (strcmp(argv[1], "-ed") == 0 || strcmp(argv[1], "--edit-desc") == 0);
+    int remove = argc == 3 && (strcmp(argv[1], "-rm") == 0 || strcmp(argv[1], "--remove") == 0);
     int modifying = create || edit_value || edit_editor || edit_description || remove;
 
     (void)theme;
@@ -245,6 +248,10 @@ int alias_run(int argc, char **argv, const Theme *theme)
     }
     aliases = load_aliases(path);
     if (aliases == NULL) goto done;
+    if (create && !force && g_key_file_has_group(aliases, argv[2])) {
+        fprintf(stderr, "alias: '%s' ya existe; usa --force para reemplazarlo\n", argv[2]);
+        goto done;
+    }
     if (list) {
         gsize count, index;
         char **names = g_key_file_get_groups(aliases, &count);

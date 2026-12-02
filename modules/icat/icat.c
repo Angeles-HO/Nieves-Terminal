@@ -192,8 +192,11 @@ int icat_run(int argc, char **argv, const Theme *theme)
     for (int index = 1; index < argc; index++) {
         if (!end_options && strcmp(argv[index], "--") == 0) {
             end_options = TRUE;
+        } else if (!end_options && strcmp(argv[index], "-h") == 0 && argc > 2) {
+            fputs("icat: '-h' es ayuda; usa 'icat -H ALTO RUTA' para la altura\n", stderr);
+            return 2;
         } else if (!end_options && (strcmp(argv[index], "-w") == 0 || strcmp(argv[index], "--width") == 0 ||
-                                    strcmp(argv[index], "-h") == 0 || strcmp(argv[index], "--height") == 0)) {
+                                    strcmp(argv[index], "-H") == 0 || strcmp(argv[index], "--height") == 0)) {
             gboolean width_option = strcmp(argv[index], "-w") == 0 || strcmp(argv[index], "--width") == 0;
             char *end = NULL;
             guint64 value;
@@ -328,6 +331,6 @@ int icat_run(int argc, char **argv, const Theme *theme)
     free(output.data);
     return 0;
 invalid_arguments:
-    fprintf(stderr, "Uso: icat [-w ANCHO|--width ANCHO] [-h ALTO|--height ALTO] [--] <ruta-de-imagen>\n");
+    fprintf(stderr, "Uso: icat [-w ANCHO|--width ANCHO] [-H ALTO|--height ALTO] [--] <ruta-de-imagen>\n");
     return 2;
 }

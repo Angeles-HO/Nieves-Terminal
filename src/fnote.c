@@ -14,16 +14,81 @@ static gboolean valid_project(const char *cwd)
            strchr(cwd, '\n') == NULL && strchr(cwd, '\r') == NULL && strstr(cwd, "-->") == NULL;
 }
 
+char *fnote_project_root(const char *cwd)
+{
+    char *repository = NULL;
+    char *arguments[] = {"git", "-C", (char *)cwd, "rev-parse", "--show-toplevel", NULL};
+    int status = 0;
+    if (!valid_project(cwd)) return NULL;
+    if (!g_spawn_sync(NULL, arguments, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
+                      NULL, NULL, &repository, NULL, &status, NULL) ||
+        !g_spawn_check_wait_status(status, NULL)) g_clear_pointer(&repository, g_free);
+    if (repository != NULL) {
+        gsize length = strlen(repository);
+        if (length > 0 && repository[length - 1] == '\n') repository[length - 1] = '\0';
+        if (!valid_project(repository)) g_clear_pointer(&repository, g_free);
+    }
+    return repository != NULL ? repository : g_canonicalize_filename(cwd, NULL);
+}
+
 char *fnote_project_directory(const char *base, const char *cwd)
 {
-    char *name, *directory, *result;
+    char *name, *repository, *result;
     if (base == NULL || !g_path_is_absolute(base) || !valid_project(cwd)) return NULL;
-    name = g_path_get_basename(cwd);
-    directory = g_strconcat(name, "-fnote", NULL);
-    result = g_build_filename(base, directory, NULL);
-    g_free(directory);
+    repository = fnote_project_root(cwd);
+    if (repository == NULL) return NULL;
+    name = g_path_get_basename(repository);
+    result = g_build_filename(base, name, NULL);
+    g_free(repository);
     g_free(name);
     return result;
+}
+
+char *fnote_sanitize_name(const char *name)
+{
+    GString *clean;
+    char *result;
+    if (name == NULL || !g_utf8_validate(name, -1, NULL)) return NULL;
+    clean = g_string_new(NULL);
+    for (const char *cursor = name; *cursor != '\0'; cursor = g_utf8_next_char(cursor)) {
+        gunichar character = g_utf8_get_char(cursor);
+        if (character == '/' || g_unichar_iscntrl(character)) continue;
+        if (g_unichar_isspace(character)) g_string_append_c(clean, '-');
+        else g_string_append_unichar(clean, character);
+    }
+    if (g_str_has_suffix(clean->str, ".md")) g_string_truncate(clean, clean->len - 3);
+    if (clean->len == 0 || clean->len > 230 || strspn(clean->str, "-") == clean->len ||
+        strcmp(clean->str, ".") == 0 || strcmp(clean->str, "..") == 0) {
+        g_string_free(clean, TRUE);
+        return NULL;
+    }
+    result = g_string_free(clean, FALSE);
+    return result;
+}
+
+char *fnote_note_name(const char *path, gint64 *timestamp)
+{
+    char *name = g_path_get_basename(path), *separator;
+    if (timestamp != NULL) *timestamp = 0;
+    if (g_str_has_suffix(name, ".md")) name[strlen(name) - 3] = '\0';
+    separator = strrchr(name, '-');
+    if (separator != NULL && strlen(separator + 1) >= 12 && strlen(separator + 1) <= 19 &&
+        strspn(separator + 1, "0123456789") == strlen(separator + 1)) {
+        char *end;
+        gint64 value;
+        errno = 0;
+        value = g_ascii_strtoll(separator + 1, &end, 10);
+        if (errno == 0 && *end == '\0' && value > 0) {
+            *separator = '\0';
+            if (timestamp != NULL) *timestamp = value;
+        }
+    }
+    return name;
+}
+
+char *fnote_note_filename(const char *name, gint64 timestamp)
+{
+    return g_strdup_printf("%s-%" G_GINT64_FORMAT ".md", name, timestamp);
 }
 
 static char *fnote_config_value(const char *key)
@@ -59,7 +124,7 @@ char *fnote_base_directory(void)
     char *result = fnote_config_value("fnote_dir");
     const char *desktop = g_get_user_special_dir(G_USER_DIRECTORY_DESKTOP);
     if (result != NULL && !g_path_is_absolute(result)) g_clear_pointer(&result, g_free);
-    if (result == NULL && desktop != NULL) result = g_strdup(desktop);
+    if (result == NULL && desktop != NULL) result = g_build_filename(desktop, "fnote", NULL);
     return result;
 }
 
@@ -81,7 +146,47 @@ gboolean fnote_run_open(void)
 
 static gint compare_paths(gconstpointer first, gconstpointer second)
 {
-    return g_strcmp0(*(char * const *)first, *(char * const *)second);
+    const char *left = *(char * const *)first, *right = *(char * const *)second;
+    gint64 left_time, right_time;
+    char *left_name = fnote_note_name(left, &left_time), *right_name = fnote_note_name(right, &right_time);
+    int result = g_strcmp0(left_name, right_name);
+    if (result == 0) result = left_time > right_time ? -1 : left_time < right_time ? 1 : g_strcmp0(left, right);
+    g_free(left_name);
+    g_free(right_name);
+    return result;
+}
+
+static void fnote_add_legacy_notes(GPtrArray *notes, const char *base, const char *cwd, const char *current)
+{
+    GDir *root = g_dir_open(base, 0, NULL);
+    const char *name;
+    if (root == NULL) return;
+    while ((name = g_dir_read_name(root)) != NULL) {
+        char *directory;
+        GDir *dir;
+        const char *entry;
+        if (!g_str_has_suffix(name, "-fnote")) continue;
+        directory = g_build_filename(base, name, NULL);
+        if (g_strcmp0(directory, current) == 0 || g_file_test(directory, G_FILE_TEST_IS_SYMLINK)) {
+            g_free(directory);
+            continue;
+        }
+        dir = g_dir_open(directory, 0, NULL);
+        if (dir != NULL) {
+            while ((entry = g_dir_read_name(dir)) != NULL) {
+                char *path, *text;
+                if (!g_str_has_suffix(entry, ".md")) continue;
+                path = g_build_filename(directory, entry, NULL);
+                text = fnote_read(path, cwd, NULL);
+                if (text != NULL) g_ptr_array_add(notes, path);
+                else g_free(path);
+                g_free(text);
+            }
+            g_dir_close(dir);
+        }
+        g_free(directory);
+    }
+    g_dir_close(root);
 }
 
 GPtrArray *fnote_list(const char *base, const char *cwd, GError **error)
@@ -103,12 +208,11 @@ GPtrArray *fnote_list(const char *base, const char *cwd, GError **error)
         else {
             g_propagate_error(error, local_error);
             g_ptr_array_unref(notes);
-            notes = NULL;
+            g_free(directory);
+            return NULL;
         }
-        g_free(directory);
-        return notes;
     }
-    while ((name = g_dir_read_name(dir)) != NULL) {
+    while (dir != NULL && (name = g_dir_read_name(dir)) != NULL) {
         if (g_str_has_suffix(name, ".md")) {
             char *path = g_build_filename(directory, name, NULL);
             char *text = fnote_read(path, cwd, NULL);
@@ -117,7 +221,14 @@ GPtrArray *fnote_list(const char *base, const char *cwd, GError **error)
             g_free(text);
         }
     }
-    g_dir_close(dir);
+    if (dir != NULL) g_dir_close(dir);
+    fnote_add_legacy_notes(notes, base, cwd, directory);
+    {
+        const char *desktop = g_get_user_special_dir(G_USER_DIRECTORY_DESKTOP);
+        char *default_base = desktop != NULL ? g_build_filename(desktop, "fnote", NULL) : NULL;
+        if (g_strcmp0(base, default_base) == 0) fnote_add_legacy_notes(notes, desktop, cwd, directory);
+        g_free(default_base);
+    }
     g_free(directory);
     g_ptr_array_sort(notes, compare_paths);
     return notes;
@@ -228,7 +339,7 @@ done:
 
 char *fnote_read_capture(const char *path, const char *cwd, int *capture_status, GError **error)
 {
-    char *contents = NULL, *header, *text = NULL;
+    char *contents = NULL, *header, *text = NULL, *project = NULL;
     int descriptor;
     struct stat status;
     gsize length = 0, capacity;
@@ -250,7 +361,7 @@ char *fnote_read_capture(const char *path, const char *cwd, int *capture_status,
         g_free(header);
         return NULL;
     }
-    if (status.st_size < 0 || (guint64)status.st_size > (guint64)strlen(header) + 32 + FNOTE_MAX_NOTE_BYTES) {
+    if (status.st_size < 0 || (guint64)status.st_size > 8192 + (guint64)FNOTE_MAX_NOTE_BYTES) {
         g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Nota demasiado grande");
         close(descriptor);
         g_free(header);
@@ -279,6 +390,19 @@ char *fnote_read_capture(const char *path, const char *cwd, int *capture_status,
     }
     close(descriptor);
     contents[length] = '\0';
+    project = fnote_read_project(path, NULL);
+    if (project != NULL && strcmp(project, cwd) != 0) {
+        char *expected_root = fnote_project_root(cwd);
+        char *actual_root = fnote_project_root(project);
+        if (g_strcmp0(expected_root, actual_root) != 0 || expected_root == NULL)
+            g_clear_pointer(&project, g_free);
+        g_free(expected_root);
+        g_free(actual_root);
+    }
+    if (project != NULL) {
+        g_free(header);
+        header = g_strdup_printf("<!-- fnote: %s -->\n", project);
+    }
     if (g_str_has_prefix(contents, "<!-- fnote: [capture=")) {
         const char *value = contents + strlen("<!-- fnote: [capture=");
         const char *separator = strstr(value, "] ");
@@ -292,12 +416,13 @@ char *fnote_read_capture(const char *path, const char *cwd, int *capture_status,
             }
             if (parsed != FNOTE_CAPTURE_NONE) {
                 g_free(header);
-                header = g_strdup_printf("<!-- fnote: [capture=%.*s] %s -->\n", (int)(separator - value), value, cwd);
+                header = g_strdup_printf("<!-- fnote: [capture=%.*s] %s -->\n", (int)(separator - value), value,
+                                         project != NULL ? project : cwd);
                 if (capture_status != NULL) *capture_status = parsed;
             }
         }
     }
-    if (length < strlen(header) || length > (gsize)status.st_size || length - strlen(header) > FNOTE_MAX_NOTE_BYTES ||
+    if (project == NULL || length < strlen(header) || length > (gsize)status.st_size || length - strlen(header) > FNOTE_MAX_NOTE_BYTES ||
         memchr(contents, '\0', length) != NULL || !g_utf8_validate(contents, length, NULL) ||
         !g_str_has_prefix(contents, header)) {
         g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Nota inválida o de otro proyecto");
@@ -306,6 +431,7 @@ char *fnote_read_capture(const char *path, const char *cwd, int *capture_status,
         text = contents;
         contents = NULL;
     }
+    g_free(project);
     g_free(header);
     g_free(contents);
     return text;

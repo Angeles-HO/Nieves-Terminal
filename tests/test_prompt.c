@@ -91,8 +91,8 @@ static int check_command_help(void)
     static const struct { const char *command; const char *detail; } cases[] = {
         {"icat", "--height"}, {"preview", "pdftoppm"}, {"alias", "-ed"}, {"mon", "--top"},
         {"killport", "SIGTERM"}, {"fnote", "--append"}, {"req", "--history"}, {"ts", "MILLISECONDS"},
-        {"todo", "-d"}, {"wallpaper", "--clear"}, {"cd", "HOME"}, {"exit", "status"},
-        {"help", "killport"}, {"profile", "-c"}, {"reload", "--reload"}, {"nt", "--reload"}, {"z", "-o"}
+        {"todo", "--remove"}, {"wallpaper", "--remove"}, {"cd", "HOME"}, {"exit", "status"},
+        {"help", "killport"}, {"profile", "-c"}, {"reload", "--reload"}, {"nt", "--reload"}, {"z", "--list"}
     };
     int success = 1;
     for (size_t index = 0; index < G_N_ELEMENTS(cases); index++) {
@@ -119,7 +119,7 @@ static int check_command_help(void)
     }
     {
         char *output = NULL;
-        if (!help_run("exit -h\nnt   --help\nmon --help -n\n", NULL, NULL, &output) ||
+        if (!help_run("exit -h\nnt   --help\nmon --keys\n", NULL, NULL, &output) ||
             strstr(output, "Usage: nt") == NULL || strstr(output, "Ctrl+T") == NULL) success = 0;
         g_free(output);
     }
@@ -253,14 +253,14 @@ static int check_profile_management(void)
     g_subprocess_launcher_unsetenv(launcher, "NIEVES_IMAGE_SOCKET");
     process = g_subprocess_launcher_spawn(launcher, NULL, g_getenv("NIEVES_TEST_SHELL"), NULL);
     if (process != NULL) {
-        success = g_subprocess_communicate_utf8(process, "profile -c work\nprofile -rm work\n", NULL, NULL, NULL, NULL) &&
+        success = g_subprocess_communicate_utf8(process, "profile --create work\nprofile --remove work\n", NULL, NULL, NULL, NULL) &&
                   g_subprocess_get_if_exited(process) && g_subprocess_get_exit_status(process) == 1 &&
                   g_file_test(path, G_FILE_TEST_IS_REGULAR);
         g_object_unref(process);
     }
     process = g_subprocess_launcher_spawn(launcher, NULL, g_getenv("NIEVES_TEST_SHELL"), NULL);
     if (process != NULL) {
-        success = success && g_subprocess_communicate_utf8(process, "profile -d\nprofile -rm work\n", NULL, NULL, NULL, NULL) &&
+        success = success && g_subprocess_communicate_utf8(process, "profile --pick default\nprofile --remove work\n", NULL, NULL, NULL, NULL) &&
                   g_subprocess_get_if_exited(process) && g_subprocess_get_exit_status(process) == 0 &&
                   !g_file_test(path, G_FILE_TEST_EXISTS) &&
                   g_file_get_contents(selection_path, &selection, NULL, NULL) && g_strcmp0(selection, "default") == 0;

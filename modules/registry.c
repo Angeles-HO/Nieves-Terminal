@@ -11,12 +11,92 @@ static const InternalCommand commands[] = {
     {"mon", "Mostrar métricas del sistema", mon_run},
     {"killport", "Finalizar el dueño de un puerto con confirmación", killport_run},
     {"fnote", "Administrar notas del proyecto", fnote_run},
+    {"pinfo", "Detectar tipos de proyecto", pinfo_run},
     {"req", "Solicitudes HTTP y archivos REST", req_run},
     {"ts", "Convertir timestamps en milisegundos", ts_run},
     {"todo", "Buscar tareas del proyecto", todo_run},
     {"wallpaper", "Cambiar el fondo de la pestaña", wallpaper_run}
 };
 static const char *shell_commands[] = {"cd", "exit", "help", "profile", "reload", "nt", "z"};
+
+#define HELP(command) {command, "-h", "--help", 1, 0, "text"}
+#define OPTION(command, short_name, long_name, reserved, destructive) \
+    {command, short_name, long_name, reserved, destructive, "text"}
+static const CommandOption options[] = {
+    HELP("cd"), HELP("exit"), HELP("help"), HELP("reload"),
+    HELP("nt"), OPTION("nt", NULL, "--reload", 0, 0),
+    HELP("z"), OPTION("z", "-l", "--list", 1, 0),
+    HELP("profile"), OPTION("profile", "-l", "--list", 1, 0),
+    OPTION("profile", "-c", "--create", 1, 0), OPTION("profile", "-e", "--edit", 1, 0),
+    OPTION("profile", "-rm", "--remove", 1, 0), OPTION("profile", "-p", "--pick", 0, 0),
+    HELP("alias"), OPTION("alias", "-l", "--list", 1, 0), OPTION("alias", "-i", "--info", 1, 0),
+    OPTION("alias", "-c", "--create", 1, 0), OPTION("alias", "-e", "--edit", 1, 0),
+    OPTION("alias", "-rm", "--remove", 1, 0), OPTION("alias", "-ev", "--edit-value", 0, 0),
+    OPTION("alias", "-ed", "--edit-desc", 0, 0), OPTION("alias", NULL, "--force", 1, 1),
+    HELP("icat"), OPTION("icat", "-w", "--width", 0, 0), OPTION("icat", "-H", "--height", 0, 0),
+    HELP("preview"), HELP("killport"),
+    HELP("mon"), OPTION("mon", "-t", "--top", 0, 0), OPTION("mon", "-1", "--once", 0, 0),
+    OPTION("mon", NULL, "--keys", 0, 0), OPTION("mon", NULL, "--json", 1, 0),
+    HELP("fnote"), OPTION("fnote", "-c", "--create", 1, 0), OPTION("fnote", "-e", "--edit", 1, 0),
+    OPTION("fnote", "-i", "--info", 1, 0), OPTION("fnote", "-l", "--list", 1, 0),
+    OPTION("fnote", "-f", "--find", 1, 0), OPTION("fnote", "-rm", "--remove", 1, 0),
+    OPTION("fnote", "-y", "--yes", 1, 0), OPTION("fnote", "-q", "--quiet", 0, 0),
+    OPTION("fnote", NULL, "--run", 0, 0), OPTION("fnote", NULL, "--open", 0, 0),
+    OPTION("fnote", NULL, "--append", 0, 0), OPTION("fnote", NULL, "--force", 1, 1),
+    OPTION("fnote", NULL, "--capture", 0, 0), OPTION("fnote", NULL, "--command", 0, 0),
+    HELP("pinfo"), OPTION("pinfo", "-l", "--list", 1, 0),
+    OPTION("pinfo", "-v", "--verbose", 1, 0),
+    OPTION("pinfo", "-i", "--info", 1, 0), OPTION("pinfo", NULL, "--json", 1, 0),
+    OPTION("pinfo", NULL, "--depth", 0, 0),
+    HELP("req"), OPTION("req", "-l", "--list", 1, 0), OPTION("req", "-n", "--count", 1, 0),
+    OPTION("req", "-e", "--edit", 1, 0), OPTION("req", "-r", "--file", 0, 0),
+    OPTION("req", "-H", "--header", 0, 0), OPTION("req", "-d", "--data", 0, 0),
+    OPTION("req", "-s", "--send", 0, 0), OPTION("req", NULL, "--history", 0, 0),
+    OPTION("req", NULL, "--all", 0, 0), OPTION("req", NULL, "--request", 0, 0),
+    OPTION("req", NULL, "--metadata-json", 0, 0), OPTION("req", NULL, "--json", 1, 0),
+    OPTION("req", NULL, "--clear", 0, 1),
+    HELP("todo"), OPTION("todo", "-l", "--list", 1, 0), OPTION("todo", "-rm", "--remove", 1, 0),
+    OPTION("todo", NULL, "--json", 1, 0), HELP("ts"),
+    HELP("wallpaper"), OPTION("wallpaper", "-rm", "--remove", 1, 0),
+    OPTION("wallpaper", "-m", "--mode", 0, 0), OPTION("wallpaper", "-d", "--dim", 0, 0),
+    OPTION("wallpaper", NULL, "--opacity", 0, 0), OPTION("wallpaper", "-a", "--animate", 0, 0),
+    OPTION("wallpaper", "-b", "--battery-pause", 0, 0)
+};
+#undef OPTION
+#undef HELP
+
+const CommandOption *registry_options(size_t *count)
+{
+    if (count != NULL) *count = sizeof(options) / sizeof(options[0]);
+    return options;
+}
+
+int registry_is_reserved_option(const char *name)
+{
+    static const char *names[] = {
+        "-h", "--help", "-l", "--list", "-i", "--info", "-c", "--create",
+        "-e", "--edit", "-rm", "--remove", "-f", "--find", "-o", "--output",
+        "-n", "--count", "-y", "--yes", "-v", "--verbose", "--force", "--json"
+    };
+    for (size_t index = 0; index < G_N_ELEMENTS(names); index++)
+        if (strcmp(name, names[index]) == 0) return 1;
+    return 0;
+}
+
+int registry_check_reserved(int argc, char **argv)
+{
+    if (argc < 2) return 0;
+    if ((strcmp(argv[0], "z") == 0 && strcmp(argv[1], "-o") == 0) ||
+        (strcmp(argv[0], "wallpaper") == 0 &&
+         (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "-o") == 0))) return 0;
+    if (!registry_is_reserved_option(argv[1])) return 0;
+    for (size_t index = 0; index < G_N_ELEMENTS(options); index++)
+        if (strcmp(argv[0], options[index].command) == 0 &&
+            (g_strcmp0(argv[1], options[index].short_name) == 0 || strcmp(argv[1], options[index].long_name) == 0))
+            return 0;
+    fprintf(stderr, "%s: opción reservada no admitida: %s\n", argv[0], argv[1]);
+    return 2;
+}
 
 int registry_print_command_help(const char *command, const char *key)
 {
@@ -51,9 +131,8 @@ int registry_command_help(int argc, char **argv)
 {
     const char *key = "text";
     gboolean known = FALSE;
-    if (argc < 2 || (strcmp(argv[1], "-h") != 0 && strcmp(argv[1], "--help") != 0)) return -1;
-    if (argc == 3 && strcmp(argv[0], "mon") == 0 && strcmp(argv[2], "-n") == 0) key = "navigation";
-    else if (argc != 2) return -1;
+    if (argc == 2 && strcmp(argv[0], "mon") == 0 && strcmp(argv[1], "--keys") == 0) key = "navigation";
+    else if (argc != 2 || (strcmp(argv[1], "-h") != 0 && strcmp(argv[1], "--help") != 0)) return -1;
     for (size_t index = 0; index < registry_completion_count(); index++)
         if (strcmp(argv[0], registry_completion_name(index)) == 0) { known = TRUE; break; }
     if (known && strcmp(argv[0], "mon") == 0 && g_getenv("NIEVES_MON_LANGUAGE_FILE") != NULL &&
@@ -88,12 +167,13 @@ int registry_run(int argc, char **argv, const Theme *theme)
     if (argc == 0) {
         return 1;
     }
+    if (registry_check_reserved(argc, argv) != 0) return 2;
     {
         int help = registry_command_help(argc, argv);
         if (help >= 0) return help;
     }
     if (strcmp(argv[0], "help") == 0) {
-        return registry_print_command_help("help", "text");
+        return argc == 1 ? registry_print_command_help("help", "text") : 2;
     }
 
     for (index = 0; index < sizeof(commands) / sizeof(commands[0]); index++) {

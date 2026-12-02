@@ -334,7 +334,13 @@ static void test_note_editor(void)
                     ==, "text-editor-symbolic");
     g_assert_null(strstr(gtk_label_get_text(GTK_LABEL(g_object_get_data(G_OBJECT(page), "nieves-tab-title"))), "📝"));
     g_assert_nonnull(session->note->path);
-    g_assert_true(g_str_has_suffix(session->note->path, "/node.md"));
+    {
+        gint64 timestamp;
+        char *name = fnote_note_name(session->note->path, &timestamp);
+        g_assert_cmpstr(name, ==, "node");
+        g_assert_cmpint(timestamp, >, 0);
+        g_free(name);
+    }
     text = note_text(session->note);
     g_assert_nonnull(strstr(text, "```text\ncaptura-grafica"));
     g_assert_true(gtk_text_view_get_editable(GTK_TEXT_VIEW(session->note->view)));
@@ -527,6 +533,13 @@ static void test_note_editor(void)
     g_assert_true(gtk_text_buffer_get_has_selection(session->note->buffer));
     g_assert_true(note_keys(NULL, GDK_KEY_s, 0, GDK_CONTROL_MASK, session->note));
     g_assert_nonnull(session->note->path);
+    {
+        gint64 timestamp;
+        char *name = fnote_note_name(session->note->path, &timestamp);
+        g_assert_cmpstr(name, ==, "nota");
+        g_assert_cmpint(timestamp, >, 0);
+        g_free(name);
+    }
     saved = g_strdup(session->note->path);
     g_assert_false(g_file_test(draft, G_FILE_TEST_EXISTS));
     g_assert_false(session->note->dirty);
@@ -1119,6 +1132,13 @@ static void test_terminal_session_ids(void)
     g_free(second_id);
 }
 
+static void test_instance_peer_allowed(void)
+{
+    g_assert_true(peer_allowed((uid_t)1000, (uid_t)1000));
+    g_assert_false(peer_allowed((uid_t)1001, (uid_t)1000));
+    g_assert_false(peer_allowed((uid_t)0, (uid_t)1000));
+}
+
 static void test_instance_client_errors(void)
 {
     int pair[2];
@@ -1255,18 +1275,20 @@ static void test_move_between_windows(void)
     config_path = g_build_filename(config_dir, "nieves.conf", NULL);
     config_text = g_strdup_printf("fnote_dir = %s\n", config_root);
     note_dir = fnote_project_directory(config_root, "/tmp");
-    note_path = g_build_filename(note_dir, "move-test.md", NULL);
+    note_path = NULL;
     g_assert_cmpint(g_mkdir_with_parents(config_dir, 0700), ==, 0);
     g_assert_true(g_file_set_contents(config_path, config_text, -1, NULL));
     g_setenv("XDG_CONFIG_HOME", config_root, TRUE);
     g_object_ref_sink(source_window);
     g_object_ref_sink(target_window);
+    g_signal_connect(source_window, "close-request", G_CALLBACK(on_window_close_request), NULL);
     theme_load(&source_preferences.theme, "theme.conf");
     theme_load(&target_preferences.theme, "theme.conf");
     g_object_set_data(G_OBJECT(source_window), "preferences-state", &source_preferences);
     g_object_set_data(G_OBJECT(target_window), "preferences-state", &target_preferences);
     source = create_tab_group(GTK_WINDOW(source_window));
     target = create_tab_group(GTK_WINDOW(target_window));
+    g_assert_cmpstr(gtk_notebook_get_group_name(source), ==, gtk_notebook_get_group_name(target));
     gtk_window_set_child(GTK_WINDOW(source_window), GTK_WIDGET(source));
     gtk_window_set_child(GTK_WINDOW(target_window), GTK_WIDGET(target));
     session->window = GTK_WINDOW(source_window);
@@ -1328,12 +1350,27 @@ static void test_move_between_windows(void)
         g_strfreev(environment);
         g_free(shell_path);
     }
-    g_assert_true(move_session_into(session, target, FALSE));
+    {
+        GtkWidget *label = gtk_notebook_get_tab_label(source, page);
+        g_assert_true(gtk_notebook_get_tab_detachable(source, page));
+        g_object_ref(page);
+        g_object_ref(label);
+        gtk_notebook_detach_tab(source, page);
+        gtk_notebook_append_page(target, page, label);
+        g_object_unref(label);
+        g_object_unref(page);
+    }
     g_assert_true(session->window == GTK_WINDOW(target_window));
     g_assert_true(session->notebook == target);
     g_assert_true(gtk_notebook_get_nth_page(target, 0) == page);
     g_assert_true(g_object_get_data(G_OBJECT(session->terminal), "preferences-state") == &target_preferences);
-    gtk_window_destroy(GTK_WINDOW(source_window));
+    {
+        gint64 deadline = g_get_monotonic_time() + 2 * G_USEC_PER_SEC;
+        while (g_object_get_data(G_OBJECT(source_window), "nieves-closing-window") == NULL &&
+               g_get_monotonic_time() < deadline) g_main_context_iteration(NULL, FALSE);
+        g_assert_nonnull(g_object_get_data(G_OBJECT(source_window), "nieves-closing-window"));
+        g_assert_false(gtk_widget_get_visible(source_window));
+    }
     g_assert_true(find_terminal_session(tab_id) == session);
     g_assert_true(session->window == GTK_WINDOW(target_window));
     g_assert_true(session->terminal == VTE_TERMINAL(session->focus_widget));
@@ -1364,6 +1401,17 @@ static void test_move_between_windows(void)
         vte_terminal_feed_child(session->terminal, "exit\r", -1);
     }
     test_shell_request(session, "fnote --run 'printf moved' -c move-test --open\nexit\n");
+    {
+        GPtrArray *notes = fnote_list(config_root, "/tmp", NULL);
+        char *name;
+        g_assert_nonnull(notes);
+        g_assert_cmpuint(notes->len, ==, 1);
+        note_path = g_strdup(g_ptr_array_index(notes, 0));
+        name = fnote_note_name(note_path, NULL);
+        g_assert_cmpstr(name, ==, "move-test");
+        g_free(name);
+        g_ptr_array_unref(notes);
+    }
     {
         GtkNotebook *groups[4];
         gboolean found = FALSE;
@@ -1432,6 +1480,152 @@ static gboolean test_count_close(GtkWindow *window, gpointer data)
     return TRUE;
 }
 
+static ImageSession *test_append_session(GtkWindow *window, GtkNotebook *notebook)
+{
+    ImageSession *session = g_new0(ImageSession, 1);
+    session->window = window;
+    session->page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    g_object_set_data_full(G_OBJECT(session->page), "nieves-session", session, free_image_session);
+    gtk_notebook_append_page(notebook, session->page, create_tab_label(session));
+    register_terminal_session(session);
+    return session;
+}
+
+static void test_split_drop_between_windows(void)
+{
+    for (int zone = DROP_CENTER; zone <= DROP_DOWN; zone++) {
+        GtkWindow *source_window = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
+        GtkWindow *target_window = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
+        GtkNotebook *source = create_tab_group(source_window), *target = create_tab_group(target_window);
+        GtkNotebook *groups[4];
+        ImageSession *session;
+        char *tab_id;
+        guint expected = zone == DROP_LEFT ? 5u : zone == DROP_RIGHT ? 10u : zone == DROP_UP ? 3u : 12u;
+        gtk_window_set_child(source_window, GTK_WIDGET(source));
+        gtk_window_set_child(target_window, GTK_WIDGET(target));
+        session = test_append_session(source_window, source);
+        test_append_session(target_window, target);
+        tab_id = g_strdup(session->tab_id);
+        g_assert_true(apply_split_drop(target_window, target, session, zone));
+        g_assert_true(session->window == target_window);
+        g_assert_true(find_terminal_session(tab_id) == session);
+        g_assert_cmpint(gtk_notebook_get_n_pages(source), ==, 0);
+        if (zone == DROP_CENTER) {
+            g_assert_true(session->notebook == target);
+            g_assert_cmpint(gtk_notebook_get_n_pages(target), ==, 2);
+            g_assert_cmpuint(window_groups(target_window, groups), ==, 1);
+        } else {
+            g_assert_cmpuint(window_groups(target_window, groups), ==, 2);
+            g_assert_cmpuint(layout_slots(target_window, session->notebook), ==, expected);
+        }
+        g_free(tab_id);
+        gtk_window_destroy(source_window);
+        gtk_window_destroy(target_window);
+        g_object_unref(source_window);
+        g_object_unref(target_window);
+    }
+    {
+        GtkWindow *source_window = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
+        GtkWindow *target_window = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
+        GtkNotebook *source = create_tab_group(source_window), *target = create_tab_group(target_window), *groups[4];
+        ImageSession *session;
+        gtk_window_set_child(source_window, GTK_WIDGET(source));
+        gtk_window_set_child(target_window, GTK_WIDGET(target));
+        session = test_append_session(source_window, source);
+        for (int index = 0; index < 4; index++) test_append_session(target_window, target);
+        g_assert_true(layout_apply(target_window, 7));
+        g_assert_cmpuint(window_groups(target_window, groups), ==, 4);
+        target = groups[0];
+        for (int zone = DROP_LEFT; zone <= DROP_DOWN; zone++)
+            g_assert_false(split_drop_allowed(target_window, target, session, zone));
+        g_assert_true(apply_split_drop(target_window, target, session, DROP_CENTER));
+        g_assert_cmpuint(window_groups(target_window, groups), ==, 4);
+        g_assert_cmpint(gtk_notebook_get_n_pages(target), ==, 2);
+        gtk_window_destroy(source_window);
+        gtk_window_destroy(target_window);
+        g_object_unref(source_window);
+        g_object_unref(target_window);
+    }
+}
+
+static void test_create_window_for_tab(void)
+{
+    GtkApplication *application = gtk_application_new("org.nieves.Terminal.TestDetach", G_APPLICATION_NON_UNIQUE);
+    GtkNotebook *source, *destination = NULL;
+    GtkWindow *source_window, *destination_window;
+    PreferencesState *source_state, *destination_state;
+    ImageSession *sessions[2];
+    GtkWidget *pages[2], *label;
+    GError *error = NULL;
+    g_assert_true(g_application_register(G_APPLICATION(application), NULL, &error));
+    g_assert_no_error(error);
+    source = create_application_window(application, NULL, NULL, TRUE);
+    g_assert_nonnull(source);
+    source_window = GTK_WINDOW(gtk_widget_get_root(GTK_WIDGET(source)));
+    source_state = g_object_get_data(G_OBJECT(source_window), "preferences-state");
+    g_free(source_state->profile);
+    source_state->profile = g_strdup("test-profile");
+    source_state->theme.font_size = 17;
+    gtk_window_set_default_size(source_window, 900, 600);
+    for (int index = 0; index < 2; index++) {
+        sessions[index] = g_new0(ImageSession, 1);
+        pages[index] = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        sessions[index]->window = source_window;
+        sessions[index]->page = pages[index];
+        g_object_set_data_full(G_OBJECT(pages[index]), "nieves-session", sessions[index], free_image_session);
+        gtk_notebook_append_page(source, pages[index], create_tab_label(sessions[index]));
+        if (index == 0) {
+            g_signal_emit_by_name(source, "create-window", pages[index], &destination);
+            g_assert_null(destination);
+        }
+    }
+    g_signal_emit_by_name(source, "create-window", pages[1], &destination);
+    g_assert_nonnull(destination);
+    destination_window = GTK_WINDOW(gtk_widget_get_root(GTK_WIDGET(destination)));
+    destination_state = g_object_get_data(G_OBJECT(destination_window), "preferences-state");
+    g_assert_cmpstr(gtk_notebook_get_group_name(source), ==, gtk_notebook_get_group_name(destination));
+    g_assert_cmpstr(destination_state->profile, ==, "test-profile");
+    g_assert_cmpint(destination_state->theme.font_size, ==, 17);
+    g_assert_cmpint(gtk_notebook_get_n_pages(destination), ==, 0);
+    label = gtk_notebook_get_tab_label(source, pages[1]);
+    g_object_ref(pages[1]);
+    g_object_ref(label);
+    gtk_notebook_detach_tab(source, pages[1]);
+    gtk_notebook_append_page(destination, pages[1], label);
+    g_object_unref(label);
+    g_object_unref(pages[1]);
+    g_assert_true(sessions[1]->window == destination_window);
+    g_assert_true(sessions[1]->notebook == destination);
+    g_assert_cmpint(gtk_notebook_get_n_pages(source), ==, 1);
+    g_assert_cmpint(gtk_notebook_get_n_pages(destination), ==, 1);
+    {
+        GtkWidget *button = g_object_ref_sink(gtk_button_new());
+        gint64 deadline;
+        g_object_ref(destination_window);
+        g_object_set_data(G_OBJECT(button), "nieves-move-window", source_window);
+        tab_move_window_clicked(GTK_BUTTON(button), sessions[1]);
+        g_assert_true(sessions[1]->window == source_window);
+        g_assert_cmpint(gtk_notebook_get_n_pages(source), ==, 2);
+        deadline = g_get_monotonic_time() + 2 * G_USEC_PER_SEC;
+        while (g_object_get_data(G_OBJECT(destination_window), "nieves-closing-window") == NULL &&
+               g_get_monotonic_time() < deadline) g_main_context_iteration(NULL, FALSE);
+        g_assert_nonnull(g_object_get_data(G_OBJECT(destination_window), "nieves-closing-window"));
+        g_object_unref(destination_window);
+        tab_move_new_window_clicked(GTK_BUTTON(button), sessions[1]);
+        destination_window = sessions[1]->window;
+        destination = sessions[1]->notebook;
+        g_assert_true(destination_window != source_window);
+        g_assert_cmpint(gtk_notebook_get_n_pages(source), ==, 1);
+        g_assert_cmpint(gtk_notebook_get_n_pages(destination), ==, 1);
+        destination_state = g_object_get_data(G_OBJECT(destination_window), "preferences-state");
+        g_assert_cmpstr(destination_state->profile, ==, "test-profile");
+        g_object_unref(button);
+    }
+    gtk_window_destroy(source_window);
+    gtk_window_destroy(destination_window);
+    g_object_unref(application);
+}
+
 static void test_rest_response_between_windows(void)
 {
     GtkWidget *source_window = gtk_window_new(), *target_window = gtk_window_new();
@@ -1466,6 +1660,16 @@ static void test_rest_response_between_windows(void)
     g_assert_nonnull(editor->note->response_page);
     response = g_object_get_data(G_OBJECT(editor->note->response_page), "nieves-session");
     g_assert_true(move_session_into(response, target, FALSE));
+    g_assert_true(response->window == GTK_WINDOW(target_window));
+    g_assert_true(response->rest_owner == editor->note);
+    g_assert_true(editor->note->response_page == response->page);
+    g_assert_true(move_session_into(editor, target, FALSE));
+    g_assert_true(editor->window == GTK_WINDOW(target_window));
+    g_assert_true(response->rest_owner == editor->note);
+    g_assert_true(editor->note->response_page == response->page);
+    source = window_notebook(GTK_WINDOW(source_window), FALSE);
+    g_assert_nonnull(source);
+    g_assert_true(move_session_into(editor, source, FALSE));
     close_tab_page(GTK_WINDOW(source_window), editor->page);
     g_assert_cmpuint(source_closes, ==, 1);
     g_assert_cmpuint(target_closes, ==, 1);
@@ -1480,17 +1684,68 @@ static void test_rest_response_between_windows(void)
     g_object_unref(target_dialog);
 }
 
+static void test_note_target_name(void)
+{
+    GError *error = NULL;
+    char *root = g_dir_make_tmp("nieves-note-target-XXXXXX", &error);
+    char *config_dir = g_build_filename(root, "nieves-terminal", NULL);
+    char *config_path = g_build_filename(config_dir, "nieves.conf", NULL);
+    char *config = g_strdup_printf("fnote_dir = %s\n", root);
+    char *old_config = g_strdup(g_getenv("XDG_CONFIG_HOME"));
+    GtkWidget *window = gtk_window_new();
+    ImageSession session = {0};
+    Note note = {0};
+    gint64 timestamp;
+    char *path, *name, *directory, *expected;
+    g_assert_no_error(error);
+    g_assert_cmpint(g_mkdir_with_parents(config_dir, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(config_path, config, -1, &error));
+    g_assert_no_error(error);
+    g_setenv("XDG_CONFIG_HOME", root, TRUE);
+    session.window = GTK_WINDOW(window);
+    note.session = &session;
+    note.cwd = "/tmp";
+    path = note_target(&note);
+    g_assert_nonnull(path);
+    name = fnote_note_name(path, &timestamp);
+    g_assert_cmpstr(name, ==, "nota");
+    g_assert_cmpint(timestamp, >, 0);
+    directory = g_path_get_dirname(path);
+    expected = g_build_filename(root, "tmp", NULL);
+    g_assert_cmpstr(directory, ==, expected);
+    g_free(expected);
+    g_free(directory);
+    g_free(name);
+    g_free(path);
+    g_free(note.planned_path);
+    gtk_window_destroy(GTK_WINDOW(window));
+    if (old_config != NULL) g_setenv("XDG_CONFIG_HOME", old_config, TRUE);
+    else g_unsetenv("XDG_CONFIG_HOME");
+    g_remove(config_path);
+    g_rmdir(config_dir);
+    g_rmdir(root);
+    g_free(old_config);
+    g_free(config);
+    g_free(config_path);
+    g_free(config_dir);
+    g_free(root);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_setenv("GTK_IM_MODULE", "simple", TRUE);
     if (!gtk_init_check()) return 77;
+    g_test_add_func("/fnote/gui/target-name", test_note_target_name);
     g_test_add_func("/fnote/gui/editor", test_note_editor);
     g_test_add_func("/req/gui/editor", test_rest_editor);
     g_test_add_func("/tabs/gui/move-between-windows", test_move_between_windows);
     g_test_add_func("/tabs/gui/session-ids", test_terminal_session_ids);
     g_test_add_func("/tabs/gui/instance-socket", test_instance_socket);
     g_test_add_func("/tabs/gui/instance-client-errors", test_instance_client_errors);
+    g_test_add_func("/tabs/gui/instance-peer-allowed", test_instance_peer_allowed);
+    g_test_add_func("/tabs/gui/create-window", test_create_window_for_tab);
+    g_test_add_func("/tabs/gui/split-drop-between-windows", test_split_drop_between_windows);
     g_test_add_func("/req/gui/response-between-windows", test_rest_response_between_windows);
     return g_test_run();
 }

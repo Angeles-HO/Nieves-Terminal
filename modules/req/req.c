@@ -353,12 +353,12 @@ static int run_history(int argc, char **argv, const Theme *theme)
         if (!req_history_clear(&error)) goto failed;
         return 0;
     }
-    if (argc == 4 && strcmp(argv[2], "-n") == 0) {
+    if (argc == 4 && (strcmp(argv[2], "-n") == 0 || strcmp(argv[2], "--count") == 0)) {
         char *end;
         guint64 parsed = g_ascii_strtoull(argv[3], &end, 10);
         if (*argv[3] == '\0' || *end != '\0' || parsed == 0 || parsed > 200) return 2;
         limit = (guint)parsed;
-    } else if (argc == 3 || (argc == 4 && strcmp(argv[3], "-s") == 0)) {
+    } else if (argc == 3 || (argc == 4 && (strcmp(argv[3], "-s") == 0 || strcmp(argv[3], "--send") == 0))) {
         id = argv[2];
         send = argc == 4;
         if (strlen(id) < 8) return 2;
@@ -450,28 +450,33 @@ static int req_run_options(int argc, char **argv, const Theme *theme, gboolean j
 {
     int offset = 1;
     gboolean metadata_json = FALSE;
-    while (offset < argc && (strcmp(argv[offset], "-s") == 0 || strcmp(argv[offset], "--metadata-json") == 0)) {
-        if (strcmp(argv[offset], "--metadata-json") == 0) {
-            if (metadata_json) goto usage;
-            metadata_json = TRUE;
-        }
+    while (offset < argc && strcmp(argv[offset], "--metadata-json") == 0) {
+        if (metadata_json) goto usage;
+        metadata_json = TRUE;
         offset++;
     }
+    if (offset < argc && strcmp(argv[offset], "-s") == 0) {
+        fprintf(stderr, "req: opción directa retirada '-s'; usa 'req MÉTODO URL'\n");
+        if (json) structured_json_error("Direct -s was removed; use req METHOD URL", 2);
+        return 2;
+    }
     if (json && (metadata_json || offset >= argc || argv[offset][0] == '-')) goto usage;
-    if (argc >= 2 && (strcmp(argv[1], "-l") == 0 || strcmp(argv[1], "--history") == 0))
+    if (argc >= 2 && (strcmp(argv[1], "-l") == 0 || strcmp(argv[1], "--list") == 0 || strcmp(argv[1], "--history") == 0))
         return run_history(argc, argv, theme);
-    if (argc >= 2 && strcmp(argv[1], "-e") == 0) {
+    if (argc >= 2 && (strcmp(argv[1], "-e") == 0 || strcmp(argv[1], "--edit") == 0)) {
         if (argc == 2 || argc == 3) return edit_request(argc == 3 ? argv[2] : NULL);
         goto usage;
     }
     if (argc == 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
-        puts("Uso: req [-s] MÉTODO URL [-H CABECERA] [-d CUERPO] | req -r ARCHIVO [--list | --all | --request NOMBRE] | req -e [ARCHIVO] | req -l [-n N | ID [-s] | --clear]");
+        puts("Uso: req MÉTODO URL [-H CABECERA] [-d CUERPO] | req -r ARCHIVO [--list | --all | --request NOMBRE] | req -e [ARCHIVO] | req -l [-n N | ID [-s] | --clear]");
+        puts("  -H, --header CABECERA; -d, --data CUERPO; -r, --file ARCHIVO; -e, --edit [ARCHIVO]");
+        puts("  -l, --list, --history; -n, --count N; ID -s, --send; --clear; --json; --metadata-json");
         return 0;
     }
-    if (argc >= 3 && strcmp(argv[1], "-r") == 0) {
+    if (argc >= 3 && (strcmp(argv[1], "-r") == 0 || strcmp(argv[1], "--file") == 0)) {
         if (argc == 3) return run_document(argv[2], "--list", NULL, theme);
-        if (argc == 4 && (strcmp(argv[3], "--list") == 0 || strcmp(argv[3], "--all") == 0))
-            return run_document(argv[2], argv[3], NULL, theme);
+        if (argc == 4 && (strcmp(argv[3], "-l") == 0 || strcmp(argv[3], "--list") == 0 || strcmp(argv[3], "--all") == 0))
+            return run_document(argv[2], strcmp(argv[3], "-l") == 0 ? "--list" : argv[3], NULL, theme);
         if (argc == 5 && strcmp(argv[3], "--request") == 0) return run_document(argv[2], argv[3], argv[4], theme);
         goto usage;
     }
@@ -484,10 +489,14 @@ static int req_run_options(int argc, char **argv, const Theme *theme, gboolean j
         request.url = argv[offset + 1];
         request.headers = g_ptr_array_new_with_free_func(g_free);
         for (int index = offset + 2; index < argc; index++) {
-            if (strcmp(argv[index], "-H") == 0 && index + 1 < argc)
+            if ((strcmp(argv[index], "-H") == 0 || strcmp(argv[index], "--header") == 0) && index + 1 < argc)
                 g_ptr_array_add(request.headers, g_strdup(argv[++index]));
-            else if (strcmp(argv[index], "-d") == 0 && index + 1 < argc && request.body == NULL)
+            else if ((strcmp(argv[index], "-d") == 0 || strcmp(argv[index], "--data") == 0) && index + 1 < argc && request.body == NULL)
                 request.body = argv[++index];
+            else if (strcmp(argv[index], "-s") == 0) {
+                fprintf(stderr, "req: opción directa retirada '-s'; usa 'req MÉTODO URL'\n");
+                goto direct_done;
+            }
             else goto direct_done;
         }
         result = send_request(document, &request, responses, NULL, theme, "cli", "cli", TRUE, metadata_json, json);
@@ -500,7 +509,7 @@ direct_done:
     }
 usage:
     if (json) structured_json_error("Invalid req arguments", 2);
-    else fprintf(stderr, "Uso: req [-s] MÉTODO URL [-H CABECERA] [-d CUERPO] | req -r ARCHIVO [--list | --all | --request NOMBRE] | req -e [ARCHIVO] | req -l [-n N | ID [-s] | --clear]\n");
+    else fprintf(stderr, "Uso: req MÉTODO URL [-H CABECERA] [-d CUERPO] | req -r ARCHIVO [--list | --all | --request NOMBRE] | req -e [ARCHIVO] | req -l [-n N | ID [-s] | --clear]\n");
     return 2;
 }
 
@@ -517,7 +526,8 @@ int req_run(int argc, char **argv, const Theme *theme)
         } else {
             filtered[count++] = argv[index];
             if (value) value = FALSE;
-            else value = strcmp(argv[index], "-H") == 0 || strcmp(argv[index], "-d") == 0;
+            else value = strcmp(argv[index], "-H") == 0 || strcmp(argv[index], "--header") == 0 ||
+                         strcmp(argv[index], "-d") == 0 || strcmp(argv[index], "--data") == 0;
         }
     }
     result = duplicate ? structured_json_error("Duplicate --json option", 2) : req_run_options(count, filtered, theme, json);

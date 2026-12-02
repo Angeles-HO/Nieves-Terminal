@@ -170,35 +170,35 @@ int shell_visit_run(int argc, char **argv)
     gboolean list = TRUE;
     int result = 0;
 
+    if (argc > 1 && strcmp(argv[1], "-o") == 0) {
+        fprintf(stderr, "z: opción retirada '-o'; usa 'z N'\n");
+        return 2;
+    }
     if (now == (time_t)-1) {
         fprintf(stderr, "z: no se pudo obtener la hora actual\n");
         return 1;
     }
     if (visit_prune(now) != 0) return 1;
     if (argc == 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
-        puts("Uso: z [-l [tiempo]] | z tiempo | z texto | z número | z -o número | z -- texto\n"
-             "  z, z -l        Listar directorios por frecuencia\n"
+           puts("Uso: z [-l [tiempo]] | z tiempo | z texto | z número | z -- texto\n"
+               "  z, z -l, z --list  Listar directorios por frecuencia\n"
              "  z 1h           Listar los visitados en la última hora (m, h, d, w)\n"
              "  z número       Abrir una entrada de la última lista\n"
-             "  z -o número    Abrir una entrada de la última lista\n"
              "  z texto        Saltar por coincidencia difusa\n"
              "  z -- texto     Buscar texto numérico o que empiece por '-'");
         return 0;
     }
-    if (argc == 2 && strcmp(argv[1], "-l") == 0) {
+    if (argc == 2 && (strcmp(argv[1], "-l") == 0 || strcmp(argv[1], "--list") == 0)) {
         argument = NULL;
-    } else if (argc == 3 && strcmp(argv[1], "-l") == 0) {
+    } else if (argc == 3 && (strcmp(argv[1], "-l") == 0 || strcmp(argv[1], "--list") == 0)) {
         argument = argv[2];
-    } else if (argc == 3 && strcmp(argv[1], "-o") == 0) {
-        argument = argv[2];
-        list = FALSE;
     } else if (argc == 3 && strcmp(argv[1], "--") == 0) {
         query = argv[2];
         list = FALSE;
     } else if (argc == 2) {
         argument = argv[1];
     } else if (argc != 1) {
-        fprintf(stderr, "Uso: z [-l [tiempo]] | z tiempo | z texto | z número | z -o número\n");
+        fprintf(stderr, "Uso: z [-l [tiempo]] | z tiempo | z texto | z número\n");
         return 2;
     }
     if (argument != NULL) {
@@ -207,7 +207,7 @@ int shell_visit_run(int argc, char **argv)
         errno = 0;
         value = g_ascii_strtoull(argument, &end, 10);
         if (g_ascii_isdigit(argument[0]) && *end == '\0') {
-            if (argc == 3 && strcmp(argv[1], "-l") == 0) {
+            if (argc == 3 && (strcmp(argv[1], "-l") == 0 || strcmp(argv[1], "--list") == 0)) {
                 fprintf(stderr, "z: indica un intervalo como 1h o 30m\n");
                 return 2;
             }

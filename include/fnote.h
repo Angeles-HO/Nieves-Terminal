@@ -9,6 +9,10 @@
 #define FNOTE_CAPTURE_ACTIVE (-1)
 
 char *fnote_project_directory(const char *base, const char *cwd);
+char *fnote_project_root(const char *cwd);
+char *fnote_sanitize_name(const char *name);
+char *fnote_note_name(const char *path, gint64 *timestamp);
+char *fnote_note_filename(const char *name, gint64 timestamp);
 char *fnote_base_directory(void);
 gboolean fnote_open_in_tab(void);
 gboolean fnote_run_open(void);

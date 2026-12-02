@@ -59,6 +59,10 @@ Para instalar el ejecutable `nt`, su archivo de escritorio y el icono en `/usr/l
 
 Con una sola pestaña, usa `Ctrl+Shift+T` o el menú contextual para abrir otra. `Ctrl+Shift+N` abre una ventana y `Ctrl+W` cierra la pestaña activa. La [guía de funcionalidades](Docs/features.md) describe los demás atajos, perfiles, alias y configuración.
 
+Arrastra una pestaña al centro de otro grupo para añadirla, o a uno de sus cuatro bordes para dividirlo. Se admiten hasta cuatro grupos en una disposición de 2×2; con cuatro grupos solo se permite añadir al centro. También puedes usar el menú contextual de la pestaña para moverla a otra ventana de la misma instancia o a una nueva. Al soltarla fuera se crea otra ventana, salvo que sea la única pestaña de la ventana original. Las instancias independientes no comparten pestañas.
+
+La pestaña adopta el perfil visual de la ventana de destino; los colores cargados por la shell que ya está ejecutándose permanecen hasta iniciar una shell nueva. En X11 la ventana desprendida se sitúa en el punto de soltado; en Wayland su posición depende del compositor.
+
 Cada instancia usa un único socket privado en `$XDG_RUNTIME_DIR/nieves/app-<pid>.sock` para sus ventanas. La shell recibe `NIEVES_APP_SOCKET` y un `NIEVES_TAB_ID` estable por terminal; el servidor comprueba las credenciales del cliente y rechaza los ID de pestañas cerradas. `NIEVES_IMAGE_SOCKET` es un alias de la misma ruta, no un socket adicional. Si el directorio runtime no es privado o el socket no puede crearse, la aplicación no abre ventanas.
 
 `scrollback_lines` controla las líneas de historial de cada terminal: por defecto son 10000, `0` lo desactiva y se admiten valores hasta 10000000. Se puede guardar en el perfil del tema.
@@ -87,8 +91,19 @@ La prueba gráfica requiere una pantalla disponible; sin ella puede omitirse. Pa
 
 ```sh
 G_DEBUG=fatal-criticals NIEVES_TEST_TABS_ONLY=1 xvfb-run -a make test-image-overlay
+G_DEBUG=fatal-criticals NIEVES_TEST_CROSS_DRAG_ONLY=1 xvfb-run -a make test-image-overlay
 G_DEBUG=fatal-criticals xvfb-run -a make test-fnote-gui
 ```
+
+El ciclo entre ventanas usa XTest cuando está disponible. Si no puede simular el desprendimiento fuera de la ventana, prueba en una sesión gráfica real: abre dos ventanas de la misma instancia con una terminal en cada una, anota `echo $$` en ambas y arrastra una pestaña al centro de la otra ventana. Comprueba que se cierra el origen y que ambos PID siguen iguales; arrastra una de las pestañas fuera, comprueba los PID y vuelve a fusionarlas. Verifica también los cuatro bordes, el límite de cuatro grupos y que una segunda instancia independiente no acepte sus pestañas. En Wayland comprueba el desprendimiento sin exigir una posición concreta.
+
+Para comprobar manualmente los permisos del socket, desde una shell de Nieves y con `socat` instalado:
+
+```sh
+sudo -u nobody socat - "UNIX-CONNECT:${NIEVES_APP_SOCKET},socktype=5" </dev/null
+```
+
+Debe fallar con permiso denegado: el directorio runtime y el socket son privados. `socktype=5` selecciona `SOCK_SEQPACKET`. Esta comprobación solo prueba los permisos del sistema de archivos; la comparación de UID que usa `SO_PEERCRED` se cubre por separado en `test-fnote-gui`. No cambies los permisos de la instancia real para realizar la prueba.
 
 Para medir una carga simultánea aislada en Linux:
 

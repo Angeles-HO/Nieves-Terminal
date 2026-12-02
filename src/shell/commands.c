@@ -93,7 +93,14 @@ static void apply_ls_colors(const char *overrides)
 
 static int change_directory(int argc, char **argv)
 {
-    const char *path = argc < 2 ? getenv("HOME") : argv[1];
+    int path_index = argc > 1 && strcmp(argv[1], "--") == 0 ? 2 : 1;
+    const char *path;
+
+    if (argc > path_index + 1 || (argc > path_index && path_index == 1 && argv[path_index][0] == '-')) {
+        fputs("Uso: cd [--] [DIRECTORIO]\n", stderr);
+        return 2;
+    }
+    path = argc <= path_index ? getenv("HOME") : argv[path_index];
 
     if (path == NULL || path[0] == '\0') {
         fprintf(stderr, "cd: no se encontró el directorio HOME\n");
@@ -378,7 +385,12 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_
     }
     if (strcmp(token, "nt") == 0) {
         const char *remainder = g_strstrip(save_pointer);
-        if (strcmp(remainder, "--reload") != 0 && strcmp(remainder, "-h") != 0 && strcmp(remainder, "--help") != 0)
+        char **nt_arguments = NULL;
+        int nt_count = 0;
+        gboolean reserved = g_shell_parse_argv(remainder, &nt_count, &nt_arguments, NULL) &&
+                            nt_count > 0 && registry_is_reserved_option(nt_arguments[0]);
+        g_strfreev(nt_arguments);
+        if (strcmp(remainder, "--reload") != 0 && !reserved)
             internal = 0;
     }
     if (has_shell_operator(command)) {
@@ -448,6 +460,13 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_
         }
     }
     {
+        if (registry_check_reserved(argument_count, arguments) != 0) {
+            *exit_status = 2;
+            g_strfreev(arguments);
+            free(command);
+            g_free(line);
+            return 1;
+        }
         int help = registry_command_help(argument_count, arguments);
         if (help >= 0) {
             *exit_status = help;
@@ -458,6 +477,14 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_
         }
     }
     if (strcmp(arguments[0], "exit") == 0) {
+        if (argument_count != 1) {
+            fputs("Uso: exit\n", stderr);
+            *exit_status = 2;
+            g_strfreev(arguments);
+            free(command);
+            g_free(line);
+            return 1;
+        }
         g_strfreev(arguments);
         free(command);
         g_free(line);
@@ -478,31 +505,28 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_
     }
     if (strcmp(arguments[0], "profile") == 0) {
         *exit_status = 0;
-        if (argument_count == 2 && (strcmp(arguments[1], "-h") == 0 || strcmp(arguments[1], "--help") == 0)) {
+        if (argument_count > 1 && strcmp(arguments[1], "-d") == 0) {
+            fputs("profile: opción retirada '-d'; usa 'profile default'\n", stderr);
+            *exit_status = 2;
+        } else if (argument_count == 2 && (strcmp(arguments[1], "-h") == 0 || strcmp(arguments[1], "--help") == 0)) {
             puts("Uso: profile -l | profile -c NOMBRE | profile -e NOMBRE | profile [-p] NOMBRE\n"
                  "  -l          Listar perfiles\n"
                  "  -c NOMBRE   Crear y seleccionar un perfil con la configuración actual\n"
                  "  -e NOMBRE   Editar un perfil guardado con VISUAL o EDITOR\n"
                  "  -p NOMBRE   Seleccionar un perfil existente");
-        } else if (argument_count == 2 && strcmp(arguments[1], "-l") == 0) {
+        } else if (argument_count == 2 && (strcmp(arguments[1], "-l") == 0 || strcmp(arguments[1], "--list") == 0)) {
             puts("default");
             if (theme_config_profile_available()) puts("config");
             if (!theme_list_profiles()) *exit_status = 1;
-        } else if (argument_count == 3 && strcmp(arguments[1], "-c") == 0) {
+        } else if (argument_count == 3 && (strcmp(arguments[1], "-c") == 0 || strcmp(arguments[1], "--create") == 0)) {
             *exit_status = create_profile(arguments[2], theme);
             if (*exit_status == 0) printf("Perfil creado y seleccionado: %s\n", arguments[2]);
-        } else if (argument_count == 3 && strcmp(arguments[1], "-e") == 0) {
+        } else if (argument_count == 3 && (strcmp(arguments[1], "-e") == 0 || strcmp(arguments[1], "--edit") == 0)) {
             *exit_status = edit_profile(arguments[2], theme, term_signal);
-        } else if (argument_count == 2 && strcmp(arguments[1], "-d") == 0) {
-            if (theme_select_profile("default")) {
-                theme_load(theme, "theme.conf");
-                notify_profile_changed("default", 0);
-                puts("Perfil desactivado; seleccionado: default");
-            } else *exit_status = 1;
-        } else if (argument_count == 3 && strcmp(arguments[1], "-rm") == 0) {
+        } else if (argument_count == 3 && (strcmp(arguments[1], "-rm") == 0 || strcmp(arguments[1], "--remove") == 0)) {
             *exit_status = theme_delete_profile(arguments[2]) ? 0 : 1;
         } else if ((argument_count == 2 && arguments[1][0] != '-') ||
-                   (argument_count == 3 && strcmp(arguments[1], "-p") == 0)) {
+                   (argument_count == 3 && (strcmp(arguments[1], "-p") == 0 || strcmp(arguments[1], "--pick") == 0))) {
             const char *name = arguments[argument_count - 1];
             if (theme_select_profile(name)) {
                 theme_load(theme, "theme.conf");
@@ -525,12 +549,17 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_
         int path_index = 1;
 
         path += strspn(path, " \t\r\n");
+        if (strcmp(arguments[0], "cd") == 0 && path_index < argument_count && strcmp(arguments[path_index], "--") == 0) {
+            path += strcspn(path, " \t\r\n");
+            path += strspn(path, " \t\r\n");
+            path_index++;
+        }
         path += strcspn(path, " \t\r\n");
         path += strspn(path, " \t\r\n");
         if (strcmp(arguments[0], "icat") == 0 || strcmp(arguments[0], "preview") == 0) {
             while (path_index < argument_count &&
                    (strcmp(arguments[path_index], "-w") == 0 || strcmp(arguments[path_index], "--width") == 0 ||
-                    strcmp(arguments[path_index], "-h") == 0 || strcmp(arguments[path_index], "--height") == 0)) {
+                    strcmp(arguments[path_index], "-H") == 0 || strcmp(arguments[path_index], "--height") == 0)) {
                 for (int skipped = 0; skipped < 2 && path_index < argument_count; skipped++, path_index++) {
                     path += strcspn(path, " \t\r\n");
                     path += strspn(path, " \t\r\n");
@@ -556,7 +585,9 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_
     }
     if (strcmp(arguments[0], "cd") == 0) {
         *exit_status = change_directory(argument_count, arguments);
-        if (*exit_status == 0 && argument_count == 2 && isatty(STDIN_FILENO)) shell_visit_record();
+        if (*exit_status == 0 && isatty(STDIN_FILENO) &&
+            ((argument_count == 2 && strcmp(arguments[1], "--") != 0) ||
+             (argument_count == 3 && strcmp(arguments[1], "--") == 0))) shell_visit_record();
     } else if (strcmp(arguments[0], "z") == 0) {
         *exit_status = shell_visit_run(argument_count, arguments);
     } else {

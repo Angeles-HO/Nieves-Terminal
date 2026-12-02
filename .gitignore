@@ -3,6 +3,9 @@
 !Docs/
 !Docs/commands.md
 !Docs/req-reference.md
+!Docs/implementaciones/
+!Docs/implementaciones/propuestas.md
+!Docs/implementaciones/text-glow.md
 !modules/
 !modules/mon/
 !modules/mon/mon.c
@@ -19,6 +22,8 @@
 !modules/wallpaper/wallpaper.c
 !modules/fnote/
 !modules/fnote/fnote.c
+!modules/pinfo/
+!modules/pinfo/pinfo.c
 !modules/icat/
 !modules/icat/preview.c
 !modules/req/
@@ -45,8 +50,13 @@
 !src/fnote.c
 !src/shell/
 !src/shell/visits.c
+!share/
+!share/nieves-terminal/
+!share/nieves-terminal/pinfo/
+!share/nieves-terminal/pinfo/*.ini
 !tests/
 !tests/test_mon.c
+!tests/test_catalog.c
 !tests/test_prompt.c
 !tests/test_fnote.c
 !tests/test_fnote_gui.c
@@ -55,6 +65,8 @@
 !tests/test_req.c
 !tests/test_todo.c
 !tests/test_ts.c
+!tests/test_pinfo.c
+!tests/test_vte_glow_probe.c
 
 nieves-terminal/tests/*
 tests/__pycache__/test_completion.cpython-312.pyc

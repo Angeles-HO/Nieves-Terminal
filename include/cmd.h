@@ -13,6 +13,18 @@ typedef struct {
     CommandHandler handler;
 } InternalCommand;
 
+typedef struct {
+    const char *command;
+    const char *short_name;
+    const char *long_name;
+    int reserved;
+    int destructive;
+    const char *help_key;
+} CommandOption;
+
+const CommandOption *registry_options(size_t *count);
+int registry_is_reserved_option(const char *name);
+int registry_check_reserved(int argc, char **argv);
 int registry_run(int argc, char **argv, const Theme *theme);
 int registry_command_help(int argc, char **argv);
 int registry_print_command_help(const char *command, const char *key);
@@ -25,6 +37,7 @@ int alias_run(int argc, char **argv, const Theme *theme);
 int mon_run(int argc, char **argv, const Theme *theme);
 int killport_run(int argc, char **argv, const Theme *theme);
 int fnote_run(int argc, char **argv, const Theme *theme);
+int pinfo_run(int argc, char **argv, const Theme *theme);
 int req_run(int argc, char **argv, const Theme *theme);
 int ts_run(int argc, char **argv, const Theme *theme);
 int todo_run(int argc, char **argv, const Theme *theme);

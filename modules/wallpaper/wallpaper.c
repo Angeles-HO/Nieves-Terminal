@@ -16,32 +16,41 @@ int wallpaper_run(int argc, char **argv, const Theme *theme)
     int descriptor = -1, acknowledged = 0, result = 1;
     gboolean clear, query = argc == 1;
     (void)theme;
+    if (argc > 1) {
+        const char *replacement = NULL;
+        if (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "--clear") == 0) replacement = "wallpaper -rm";
+        else if (strcmp(argv[1], "-o") == 0) replacement = "wallpaper --opacity N";
+        else if (strcmp(argv[1], "-fill") == 0 || strcmp(argv[1], "-fit") == 0 ||
+                 strcmp(argv[1], "-center") == 0 || strcmp(argv[1], "-tile") == 0) replacement = "wallpaper -m MODO";
+        if (replacement != NULL) {
+            fprintf(stderr, "wallpaper: opción retirada '%s'; usa '%s'\n", argv[1], replacement);
+            return 2;
+        }
+    }
     if (argc == 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
         puts("Uso: wallpaper [RUTA | OPCIÓN]\n"
-             "  -rm, -c, --clear       Quitar el fondo\n"
-             "  -m MODO                Ajuste: fill, fit, center o tile\n"
-             "  -fill|-fit|-center|-tile  Atajos de ajuste\n"
-             "  -d 0..100              Oscurecimiento\n"
-             "  -o 0..100              Opacidad de la imagen\n"
-             "  -a focus|always|never   Animación\n"
-             "  -b true|false          Pausar animación con batería\n"
+             "  -rm, --remove          Quitar el fondo\n"
+             "  -m, --mode MODO         Ajuste: fill, fit, center o tile\n"
+             "  -d, --dim 0..100        Oscurecimiento\n"
+             "  --opacity 0..100        Opacidad de la imagen\n"
+             "  -a, --animate MODO      Animación\n"
+             "  -b, --battery-pause true|false  Pausar animación con batería\n"
              "Sin argumentos muestra la configuración actual.");
         return 0;
     }
     if ((!query && argc != 2 && argc != 3) || (!query && argv[1][0] == '\0')) {
-        fputs("Uso: wallpaper [RUTA | -rm | -m fill|fit|center|tile | -fill|-fit|-center|-tile | -d 0..100 | -o 0..100 | -a focus|always|never | -b true|false]\n", stderr);
+        fputs("Uso: wallpaper [RUTA | -rm | -m MODO | -d 0..100 | --opacity 0..100 | -a MODO | -b true|false]\n", stderr);
         return 2;
     }
-    clear = !query && (strcmp(argv[1], "--clear") == 0 || strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "-rm") == 0);
+    clear = !query && (strcmp(argv[1], "--remove") == 0 || strcmp(argv[1], "-rm") == 0);
     if (query) request = g_strdup("WALLPAPER_STATUS");
-    else if (argc == 3 && (strcmp(argv[1], "-m") == 0 || strcmp(argv[1], "-d") == 0 || strcmp(argv[1], "-o") == 0 ||
-                           strcmp(argv[1], "-a") == 0 || strcmp(argv[1], "-b") == 0))
-        request = g_strdup_printf("WALLPAPER_OPTION %s %s", strcmp(argv[1], "-m") == 0 ? "mode" :
-            strcmp(argv[1], "-d") == 0 ? "dim" : strcmp(argv[1], "-o") == 0 ? "opacity" :
-            strcmp(argv[1], "-a") == 0 ? "animate" : "battery", argv[2]);
-    else if (argc == 2 && (strcmp(argv[1], "-fill") == 0 || strcmp(argv[1], "-fit") == 0 ||
-                           strcmp(argv[1], "-center") == 0 || strcmp(argv[1], "-tile") == 0))
-        request = g_strdup_printf("WALLPAPER_OPTION mode %s", argv[1] + 1);
+    else if (argc == 3 && (strcmp(argv[1], "-m") == 0 || strcmp(argv[1], "--mode") == 0 ||
+                           strcmp(argv[1], "-d") == 0 || strcmp(argv[1], "--dim") == 0 || strcmp(argv[1], "--opacity") == 0 ||
+                           strcmp(argv[1], "-a") == 0 || strcmp(argv[1], "--animate") == 0 ||
+                           strcmp(argv[1], "-b") == 0 || strcmp(argv[1], "--battery-pause") == 0))
+        request = g_strdup_printf("WALLPAPER_OPTION %s %s", strcmp(argv[1], "-m") == 0 || strcmp(argv[1], "--mode") == 0 ? "mode" :
+            strcmp(argv[1], "-d") == 0 || strcmp(argv[1], "--dim") == 0 ? "dim" : strcmp(argv[1], "--opacity") == 0 ? "opacity" :
+            strcmp(argv[1], "-a") == 0 || strcmp(argv[1], "--animate") == 0 ? "animate" : "battery", argv[2]);
     else if (argc != 2 || (argv[1][0] == '-' && !clear)) {
         fputs("wallpaper: opción inválida\n", stderr);
         return 2;

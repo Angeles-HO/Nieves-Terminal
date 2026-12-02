@@ -77,10 +77,10 @@
 #define MON_TEXT_EXTRA_EMPTY mon_language_text("extra_empty", "No data available or access denied.")
 #define MON_TEXT_EXTRA_FOOTER mon_language_text("extra_footer", "q quit | space pause | Up/Down scroll | +/- interval")
 #define MON_TEXT_HELP mon_language_text("help", \
-	"Usage: mon [cpu|gpu|mm|proc|port|net|disk|temp|-t [N]|--top [N]|-1|-h|--help]\n" \
+	"Usage: mon [cpu|gpu|mm|proc|port|net|disk|temp|-t [N]|--top [N]|-1|--once|--json|--keys|-h|--help]\n" \
 	"Examples: mon cpu; mon mm; mon -t 10\n" \
 	"Keys: q quit; space pause; c/m/g/p panels; Tab and arrows navigate; Enter select/sort.\n" \
-	"Use mon -h -n for navigation and process actions.")
+	"Use mon --keys for navigation and process actions.")
 #define MON_TEXT_NAVIGATION_HELP mon_language_text("navigation_help", \
 	"In a terminal: q quit; Esc deselect/quit; space pause; c/m/g/p panel;\n" \
 	"Tab selects columns then processes; left/right select a column;\n" \

@@ -232,7 +232,11 @@ static void test_history(void)
     g_assert_true(entry->masked);
     {
         char *arguments[] = {"req", "-l", entry->id, "-s", NULL};
+        char *count[] = {"req", "--list", "--count", "1", NULL};
+        char *invalid_count[] = {"req", "--list", "--count", "0", NULL};
         g_assert_cmpint(req_run(4, arguments, NULL), ==, 1);
+        g_assert_cmpint(req_run(4, count, NULL), ==, 0);
+        g_assert_cmpint(req_run(4, invalid_count, NULL), ==, 2);
     }
     g_ptr_array_unref(entries);
     g_assert_cmpint(g_chmod(path, 0644), ==, 0);
@@ -317,7 +321,7 @@ static void test_cli_pipe(void)
         GSubprocess *process;
         char *command = variant == 0 ? g_strdup_printf("req GET %s | %s\nexit\n", url, jq != NULL ? "jq -c ." : "cat") :
                 variant == 1 ? g_strdup_printf("req GET %sescape | cat\nexit\n", url) :
-                           g_strdup_printf("req GET %s -H 'Authorization: Bearer abc' | cat\nexit\n", url);
+                           g_strdup_printf("req GET %s --header 'Authorization: Bearer abc' | cat\nexit\n", url);
         process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), NULL);
         g_assert_no_error(error);
         state.loop = g_main_loop_new(NULL, FALSE);
@@ -367,7 +371,7 @@ static void test_cli_pipe(void)
         ShellResult state = {0};
         GSubprocess *process;
         if (variant == 6) process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"),
-                                      "--req", "POST", target, "-d", "--json", "--json", NULL);
+                                      "--req", "POST", target, "--data", "--json", "--json", NULL);
         else process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"),
                                "--req", "GET", target, "--json", NULL);
         JsonObject *object;
@@ -425,7 +429,24 @@ static void test_cli_pipe(void)
         GSubprocess *process;
         g_assert_true(g_file_set_contents(rest_path, document, -1, &error));
         g_assert_no_error(error);
-        process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), "--req", "-r", rest_path, "--all", NULL);
+        {
+            char *short_output = NULL, *long_output = NULL;
+            GSubprocess *short_list = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"),
+                                                                   "--req", "--file", rest_path, "-l", NULL);
+            g_assert_no_error(error);
+            g_assert_true(g_subprocess_communicate_utf8(short_list, NULL, NULL, &short_output, NULL, &error));
+            g_assert_true(g_subprocess_get_successful(short_list));
+            GSubprocess *long_list = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"),
+                                                                  "--req", "--file", rest_path, "--list", NULL);
+            g_assert_no_error(error);
+            g_assert_true(g_subprocess_communicate_utf8(long_list, NULL, NULL, &long_output, NULL, &error));
+            g_assert_true(g_subprocess_get_successful(long_list));
+            g_assert_cmpstr(short_output, ==, long_output);
+            g_assert_nonnull(strstr(short_output, "GET"));
+            g_free(short_output); g_free(long_output);
+            g_object_unref(short_list); g_object_unref(long_list);
+        }
+        process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), "--req", "--file", rest_path, "--all", NULL);
         g_assert_no_error(error);
         state.loop = g_main_loop_new(NULL, FALSE);
         g_subprocess_communicate_utf8_async(process, NULL, NULL, shell_finished, &state);
@@ -464,7 +485,7 @@ static void test_cli_pipe(void)
         g_assert_nonnull(file_id);
         {
             ShellResult state = {0};
-            process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), "--req", "-l", file_id, "-s", NULL);
+            process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), "--req", "--list", file_id, "--send", NULL);
             g_assert_no_error(error);
             state.loop = g_main_loop_new(NULL, FALSE);
             g_subprocess_communicate_utf8_async(process, "s\n", NULL, shell_finished, &state);

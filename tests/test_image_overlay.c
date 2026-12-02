@@ -81,18 +81,20 @@ static void drag_dispatch(void)
     }
 }
 
-static int test_real_split_drag(GtkWindow *window, ImageSession *session, ImageSession *destination, SplitDropZone zone)
+static int test_real_split_drag_check(GtkWindow *window, ImageSession *session, ImageSession *destination,
+                                      SplitDropZone zone, gboolean expect_rejection)
 {
     void *library = dlopen("libXtst.so.6", RTLD_NOW | RTLD_LOCAL), *symbol;
     int (*motion)(Display *, int, int, int, unsigned long) = NULL;
     int (*button)(Display *, unsigned int, Bool, unsigned long) = NULL;
     GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
+    GdkSurface *source_surface = gtk_native_get_surface(GTK_NATIVE(session->window));
     GtkWidget *label = gtk_notebook_get_tab_label(session->notebook, session->page);
     GtkWidget *overlay = gtk_widget_get_parent(GTK_WIDGET(destination->layer));
     graphene_rect_t label_bounds, overlay_bounds;
     Display *display;
     Window ignored;
-    int origin_x, origin_y, start_x, start_y, end_x, end_y;
+    int origin_x, origin_y, source_x, source_y, start_x, start_y, end_x, end_y;
     guint expected_slots = layout_slots(window, destination->notebook) &
         (zone == DROP_LEFT ? 5u : zone == DROP_RIGHT ? 10u : zone == DROP_UP ? 3u : 12u);
     int result = 0;
@@ -100,19 +102,21 @@ static int test_real_split_drag(GtkWindow *window, ImageSession *session, ImageS
         g_printerr("SKIP: XTest no está disponible para probar el arrastre\n");
         return -1;
     }
-    if (!GDK_IS_X11_SURFACE(surface)) goto done;
+    if (!GDK_IS_X11_SURFACE(surface) || !GDK_IS_X11_SURFACE(source_surface)) goto done;
     symbol = dlsym(library, "XTestFakeMotionEvent");
     memcpy(&motion, &symbol, sizeof(motion));
     symbol = dlsym(library, "XTestFakeButtonEvent");
     memcpy(&button, &symbol, sizeof(button));
     if (motion == NULL || button == NULL || label == NULL || overlay == NULL ||
-        !gtk_widget_compute_bounds(label, GTK_WIDGET(window), &label_bounds) ||
+        !gtk_widget_compute_bounds(label, GTK_WIDGET(session->window), &label_bounds) ||
         !gtk_widget_compute_bounds(overlay, GTK_WIDGET(window), &overlay_bounds)) goto done;
     display = gdk_x11_display_get_xdisplay(gtk_widget_get_display(GTK_WIDGET(window)));
     if (!XTranslateCoordinates(display, gdk_x11_surface_get_xid(surface), DefaultRootWindow(display),
-                               0, 0, &origin_x, &origin_y, &ignored)) goto done;
-    start_x = origin_x + (int)(label_bounds.origin.x + MIN(label_bounds.size.width / 3, 20));
-    start_y = origin_y + (int)(label_bounds.origin.y + label_bounds.size.height / 2);
+                               0, 0, &origin_x, &origin_y, &ignored) ||
+        !XTranslateCoordinates(display, gdk_x11_surface_get_xid(source_surface), DefaultRootWindow(display),
+                               0, 0, &source_x, &source_y, &ignored)) goto done;
+    start_x = source_x + (int)(label_bounds.origin.x + MIN(label_bounds.size.width / 3, 20));
+    start_y = source_y + (int)(label_bounds.origin.y + label_bounds.size.height / 2);
     end_x = origin_x + (int)(overlay_bounds.origin.x + overlay_bounds.size.width *
                              (zone == DROP_LEFT ? 0.1 : zone == DROP_RIGHT ? 0.9 : 0.5));
     end_y = origin_y + (int)(overlay_bounds.origin.y + overlay_bounds.size.height *
@@ -139,8 +143,13 @@ static int test_real_split_drag(GtkWindow *window, ImageSession *session, ImageS
              window_notebook(window, TRUE) != NULL && layout_slots(window, session->notebook) == expected_slots;
 done:
     if (library != NULL) dlclose(library);
-    if (!result) g_printerr("Falló el arrastre real de pestaña\n");
+    if (!result && !expect_rejection) g_printerr("Falló el arrastre real de pestaña\n");
     return result;
+}
+
+static int test_real_split_drag(GtkWindow *window, ImageSession *session, ImageSession *destination, SplitDropZone zone)
+{
+    return test_real_split_drag_check(window, session, destination, zone, FALSE);
 }
 
 static gboolean test_real_drag_designs(GtkWindow *window, ImageSession *first, ImageSession *second, const char *directory)
@@ -616,7 +625,7 @@ static int test_wallpaper(void)
     request = g_strconcat("WALLPAPER ", path, NULL);
     quoted = g_shell_quote(path);
     if (!wallpaper_shell_command(&current, quoted, NULL, TRUE) ||
-        !wallpaper_shell_command(&current, "-center", NULL, TRUE) ||
+        !wallpaper_shell_command(&current, "--mode center", NULL, TRUE) ||
         !wallpaper_shell_command(&current, "", "wallpaper_mode=center", TRUE) ||
         !wallpaper_shell_command(&current, "-a never", NULL, TRUE) ||
         !wallpaper_shell_command(&current, "-b false", NULL, TRUE) ||
@@ -625,9 +634,9 @@ static int test_wallpaper(void)
         !wallpaper_shell_command(&current, "-b invalid", NULL, FALSE) ||
         !wallpaper_shell_command(&current, "-m fit", NULL, TRUE) ||
         !wallpaper_shell_command(&current, "-d 42", NULL, TRUE) ||
-        !wallpaper_shell_command(&current, "-o 45", NULL, TRUE) ||
-        !wallpaper_shell_command(&current, "-o 101", NULL, FALSE) ||
-        !wallpaper_shell_command(&current, "-o 100", NULL, TRUE) ||
+        !wallpaper_shell_command(&current, "--opacity 45", NULL, TRUE) ||
+        !wallpaper_shell_command(&current, "--opacity 101", NULL, FALSE) ||
+        !wallpaper_shell_command(&current, "--opacity 100", NULL, TRUE) ||
         !wallpaper_shell_command(&current, "", "wallpaper_mode=fit\nwallpaper_dim=42", TRUE) ||
         !wallpaper_shell_command(&current, "-d 101", NULL, FALSE) ||
         !wallpaper_shell_command(&current, "-d 0", NULL, TRUE) ||
@@ -1092,7 +1101,7 @@ static int test_tab_sessions(void)
     if (window == NULL) goto done;
     g_object_ref(window);
     notebook = window_notebook(window, FALSE);
-    if (gtk_notebook_get_show_tabs(notebook)) goto cleanup_window;
+    if (!gtk_notebook_get_show_tabs(notebook)) goto cleanup_window;
     first_page = gtk_notebook_get_nth_page(notebook, 0);
     first = g_object_get_data(G_OBJECT(first_page), "nieves-session");
     gif_fd = g_file_open_tmp("nieves-shared-XXXXXX.gif", &gif_path, NULL);
@@ -1561,7 +1570,7 @@ static int test_tab_sessions(void)
     }
     if (gtk_notebook_get_n_pages(notebook) != 1 || kill(second_pid, 0) == 0 ||
         test_process_running(command_pid) || kill(first->child_pid, 0) != 0 ||
-        gtk_notebook_get_show_tabs(notebook)) goto cleanup;
+        !gtk_notebook_get_show_tabs(notebook)) goto cleanup;
     stage = 7;
     first_pid = first->child_pid;
     gtk_window_close(window);
@@ -2406,7 +2415,7 @@ static int test_real_image_commands(void)
         !g_file_test(selection_path, G_FILE_TEST_EXISTS) || !window_opacity_matches(window, 0.45)) goto done;
     if (g_getenv("NIEVES_TEST_IMAGE_SIZES_ONLY") != NULL) {
         const char *commands[] = {"icat -w 30 first.png\r", "icat --height 80 ~/first.png\r",
-                                  "icat --width 42 -h 31 first.png\r", "icat --width 2147483647 first.png\r"};
+                                  "icat --width 42 -H 31 first.png\r", "icat --width 2147483647 first.png\r"};
         const int widths[] = {30, 30, 42, 0};
         const int heights[] = {80, 80, 31, 0};
         test.target_row = 0;
@@ -2712,6 +2721,123 @@ static int test_layout_slots(void)
     g_object_unref(window);
     if (result != 0) g_printerr("Falló el cálculo de casillas del árbol de pestañas\n");
     return result;
+}
+
+#if defined(GDK_WINDOWING_X11)
+static gboolean test_window_stacked_above(GtkWindow *upper, GtkWindow *lower)
+{
+    GdkSurface *upper_surface = gtk_native_get_surface(GTK_NATIVE(upper));
+    GdkSurface *lower_surface = gtk_native_get_surface(GTK_NATIVE(lower));
+    Display *display = gdk_x11_display_get_xdisplay(gdk_surface_get_display(upper_surface));
+    Atom actual_type;
+    unsigned long count, remaining;
+    unsigned char *values = NULL;
+    int format, upper_index = -1, lower_index = -1;
+    if (XGetWindowProperty(display, DefaultRootWindow(display), XInternAtom(display, "_NET_CLIENT_LIST_STACKING", False),
+                           0, 4096, False, XA_WINDOW, &actual_type, &format, &count, &remaining,
+                           &values) == Success && actual_type == XA_WINDOW && format == 32) {
+        for (unsigned long index = 0; index < count; index++) {
+            if (((Window *)values)[index] == gdk_x11_surface_get_xid(upper_surface)) upper_index = (int)index;
+            if (((Window *)values)[index] == gdk_x11_surface_get_xid(lower_surface)) lower_index = (int)index;
+        }
+    }
+    if (values != NULL) XFree(values);
+    return lower_index >= 0 && upper_index > lower_index;
+}
+#endif
+
+static int test_floating_window(void)
+{
+#if defined(GDK_WINDOWING_X11)
+    GtkApplication *application = gtk_application_new("dev.nieves.terminal.floatingtest", G_APPLICATION_NON_UNIQUE);
+    GtkWindow *window = NULL, *floating = NULL;
+    GtkNotebook *source;
+    GtkWidget *page, *button = NULL;
+    ImageSession *session, *destination;
+    gint64 deadline;
+    int width, height, dragged;
+    int result = 1;
+    int stage = 0;
+    if (!window_supports_above_display(gdk_display_get_default())) {
+        g_object_unref(application);
+        return 0;
+    }
+    if (!g_application_register(G_APPLICATION(application), NULL, NULL)) goto done;
+    stage = 1;
+    source = create_application_window(application, NULL, NULL, FALSE);
+    if (source == NULL) goto done;
+    window = GTK_WINDOW(gtk_widget_get_root(GTK_WIDGET(source)));
+    g_object_ref(window);
+    destination = g_object_get_data(G_OBJECT(gtk_notebook_get_nth_page(source, 0)), "nieves-session");
+    add_terminal_tab(window, NULL);
+    page = gtk_notebook_get_nth_page(source, 1);
+    session = g_object_get_data(G_OBJECT(page), "nieves-session");
+    if (session == NULL || destination == NULL) goto done;
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while ((session->child_pid <= 0 || destination->child_pid <= 0) && g_get_monotonic_time() < deadline) drag_dispatch();
+    if (session->child_pid <= 0 || destination->child_pid <= 0) goto done;
+    stage = 2;
+    button = gtk_button_new();
+    g_object_ref_sink(button);
+    g_object_set_data(G_OBJECT(button), "nieves-floating", GINT_TO_POINTER(1));
+    tab_move_new_window_clicked(GTK_BUTTON(button), session);
+    floating = session->window;
+    if (floating == window) { floating = NULL; goto done; }
+    g_object_ref(floating);
+    stage = 3;
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (g_object_get_data(G_OBJECT(floating), "nieves-window-above") == NULL && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_usleep(1000);
+    }
+    if (g_object_get_data(G_OBJECT(floating), "nieves-window-above") == NULL ||
+        !g_str_has_suffix(gtk_window_get_title(floating), " · encima")) goto done;
+    stage = 4;
+    gtk_window_present(window);
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while ((!gtk_window_is_active(window) || !test_window_stacked_above(floating, window)) &&
+           g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_usleep(1000);
+    }
+    if (!gtk_window_is_active(window) || !test_window_stacked_above(floating, window)) goto done;
+    gtk_window_get_default_size(floating, &width, &height);
+    if (width != 640 || height != 420 || gtk_widget_get_width(GTK_WIDGET(floating)) > 768 ||
+        gtk_widget_get_height(GTK_WIDGET(floating)) > 540) goto done;
+    stage = 5;
+    if (!window_set_above(floating, FALSE)) goto done;
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (g_object_get_data(G_OBJECT(floating), "nieves-window-above") != NULL && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_usleep(1000);
+    }
+    if (g_object_get_data(G_OBJECT(floating), "nieves-window-above") != NULL ||
+        g_str_has_suffix(gtk_window_get_title(floating), " · encima")) goto done;
+    {
+        Display *display = gdk_x11_display_get_xdisplay(gtk_widget_get_display(GTK_WIDGET(window)));
+        XMoveResizeWindow(display, gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(floating))), 30, 40, 480, 400);
+        XMoveResizeWindow(display, gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window))), 650, 40, 480, 400);
+        XFlush(display);
+        gtk_window_present(floating);
+        drag_dispatch();
+    }
+    stage = 6;
+    dragged = test_real_split_drag(window, session, destination, DROP_CENTER);
+    if (dragged < 0) {
+        if (!move_session_into(session, source, FALSE)) goto done;
+    } else if (dragged != 1) goto done;
+    if (session->window != window) goto done;
+    result = 0;
+done:
+    if (button != NULL) g_object_unref(button);
+    if (floating != NULL) { gtk_window_destroy(floating); g_object_unref(floating); }
+    if (window != NULL) { gtk_window_destroy(window); g_object_unref(window); }
+    g_object_unref(application);
+    if (result != 0) g_printerr("Falló la ventana flotante X11 en la etapa %d\n", stage);
+    return result;
+#else
+    return 0;
+#endif
 }
 
 static int test_tab_indicators(void)
@@ -3146,6 +3272,206 @@ static int test_layout_ratios(void)
     return result;
 }
 
+#if defined(GDK_WINDOWING_X11)
+static gboolean test_drag_outside(ImageSession *session, int end_x, int end_y)
+{
+    void *library = dlopen("libXtst.so.6", RTLD_NOW | RTLD_LOCAL), *symbol;
+    int (*motion)(Display *, int, int, int, unsigned long) = NULL;
+    int (*button)(Display *, unsigned int, Bool, unsigned long) = NULL;
+    GtkWindow *window = session->window;
+    GtkWidget *label = gtk_notebook_get_tab_label(session->notebook, session->page);
+    GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
+    graphene_rect_t bounds;
+    Display *display;
+    Window ignored;
+    int origin_x, origin_y, start_x, start_y;
+    gboolean detached = FALSE;
+    if (library == NULL) return FALSE;
+    symbol = dlsym(library, "XTestFakeMotionEvent"); memcpy(&motion, &symbol, sizeof(motion));
+    symbol = dlsym(library, "XTestFakeButtonEvent"); memcpy(&button, &symbol, sizeof(button));
+    if (motion == NULL || button == NULL || !GDK_IS_X11_SURFACE(surface) || label == NULL ||
+        !gtk_widget_compute_bounds(label, GTK_WIDGET(window), &bounds)) goto done;
+    display = gdk_x11_display_get_xdisplay(gdk_surface_get_display(surface));
+    if (!XTranslateCoordinates(display, gdk_x11_surface_get_xid(surface), DefaultRootWindow(display),
+                               0, 0, &origin_x, &origin_y, &ignored)) goto done;
+    start_x = origin_x + (int)(bounds.origin.x + MIN(bounds.size.width / 3, 20));
+    start_y = origin_y + (int)(bounds.origin.y + bounds.size.height / 2);
+    motion(display, -1, start_x, start_y, CurrentTime); XFlush(display); drag_dispatch();
+    button(display, 1, True, CurrentTime); XFlush(display); drag_dispatch();
+    for (int step = 1; step <= 20; step++) {
+        motion(display, -1, start_x + (end_x - start_x) * step / 20,
+               start_y + (end_y - start_y) * step / 20, CurrentTime);
+        XFlush(display); drag_dispatch();
+    }
+    button(display, 1, False, CurrentTime); XFlush(display);
+    for (int step = 0; step < 30 && session->window == window; step++) drag_dispatch();
+    detached = session->window != window;
+done:
+    dlclose(library);
+    return detached;
+}
+
+static int test_cross_window_drag(void)
+{
+    GtkApplication *application = gtk_application_new("dev.nieves.terminal.dragtest", G_APPLICATION_NON_UNIQUE);
+    GtkWindow *source = NULL, *destination = NULL, *separated = NULL;
+    GtkNotebook *source_group, *destination_group, *new_group = NULL;
+    ImageSession *moving, *staying;
+    Display *display;
+    GPid moving_pid = 0, staying_pid = 0;
+    gint64 deadline;
+    int result = 1, dragged;
+    if (!g_application_register(G_APPLICATION(application), NULL, NULL)) goto done;
+    activate(application, NULL);
+    source = gtk_application_get_active_window(application);
+    if (source == NULL) goto done;
+    g_object_ref(source);
+    activate(application, NULL);
+    destination = gtk_application_get_active_window(application);
+    if (destination == NULL || destination == source) goto done;
+    g_object_ref(destination);
+    if (!GDK_IS_X11_DISPLAY(gtk_widget_get_display(GTK_WIDGET(source)))) {
+        g_printerr("SKIP: el arrastre entre ventanas requiere X11 y XTest\n");
+        result = 0;
+        goto done;
+    }
+    display = gdk_x11_display_get_xdisplay(gtk_widget_get_display(GTK_WIDGET(source)));
+    XMoveResizeWindow(display, gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(source))), 30, 40, 480, 400);
+    XMoveResizeWindow(display, gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(destination))), 650, 40, 480, 400);
+    XFlush(display);
+    source_group = window_notebook(source, FALSE);
+    destination_group = window_notebook(destination, FALSE);
+    moving = g_object_get_data(G_OBJECT(gtk_notebook_get_nth_page(source_group, 0)), "nieves-session");
+    staying = g_object_get_data(G_OBJECT(gtk_notebook_get_nth_page(destination_group, 0)), "nieves-session");
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while ((moving->child_pid <= 0 || staying->child_pid <= 0) && g_get_monotonic_time() < deadline) drag_dispatch();
+    moving_pid = moving->child_pid;
+    staying_pid = staying->child_pid;
+    if (moving_pid <= 0 || staying_pid <= 0) goto done;
+    drag_dispatch();
+    {
+        char *group = g_strdup(gtk_notebook_get_group_name(source_group));
+        gtk_notebook_set_group_name(source_group, "nieves-foreign-instance");
+        dragged = test_real_split_drag_check(destination, moving, staying, DROP_CENTER, TRUE);
+        gtk_notebook_set_group_name(source_group, group);
+        g_free(group);
+        if (dragged < 0) { result = 0; goto done; }
+        if (dragged != 0 || moving->window != source || gtk_notebook_get_n_pages(destination_group) != 1) goto done;
+    }
+    dragged = test_real_split_drag(destination, moving, staying, DROP_CENTER);
+    if (dragged < 0) { result = 0; goto done; }
+    if (dragged != 1 || moving->window != destination || gtk_notebook_get_n_pages(destination_group) != 2 ||
+        g_object_get_data(G_OBJECT(source), "nieves-closing-window") == NULL ||
+        kill(moving_pid, 0) != 0 || kill(staying_pid, 0) != 0) goto done;
+    {
+        int width, height;
+        gtk_widget_set_size_request(GTK_WIDGET(destination_group), -1, -1);
+        g_signal_emit_by_name(moving->terminal, "char-size-changed", 10u, 20u);
+        gtk_widget_get_size_request(GTK_WIDGET(destination_group), &width, &height);
+        if (width <= 0 || height <= 0) goto done;
+    }
+    if (test_drag_outside(moving, 550, 700)) {
+        Window ignored;
+        int x, y;
+        separated = g_object_ref(moving->window);
+        new_group = moving->notebook;
+        if (!XTranslateCoordinates(display, gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(separated))),
+                                   DefaultRootWindow(display), 0, 0, &x, &y, &ignored) || x != 550 || y != 700) goto done;
+        g_print("XTest: fusión, desprendimiento y refusión con procesos intactos\n");
+    } else {
+        g_printerr("SKIP: el desprendimiento XTest fuera de la ventana requiere verificación manual\n");
+        g_signal_emit_by_name(destination_group, "create-window", moving->page, &new_group);
+        if (new_group == NULL) goto done;
+        separated = GTK_WINDOW(gtk_widget_get_root(GTK_WIDGET(new_group)));
+        g_object_ref(separated);
+        {
+            GtkWidget *page = moving->page, *label = gtk_notebook_get_tab_label(destination_group, page);
+            g_object_ref(page); g_object_ref(label);
+            gtk_notebook_detach_tab(destination_group, page);
+            gtk_notebook_append_page(new_group, page, label);
+            g_object_unref(label); g_object_unref(page);
+        }
+    }
+    XMoveResizeWindow(display, gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(separated))), 30, 40, 480, 400);
+    XFlush(display);
+    drag_dispatch();
+    if (test_real_split_drag(destination, moving, staying, DROP_CENTER) != 1 || moving->window != destination ||
+        gtk_notebook_get_n_pages(destination_group) != 2 ||
+        g_object_get_data(G_OBJECT(separated), "nieves-closing-window") == NULL ||
+        moving->child_pid != moving_pid || staying->child_pid != staying_pid ||
+        kill(moving_pid, 0) != 0 || kill(staying_pid, 0) != 0) goto done;
+    result = 0;
+done:
+    if (source != NULL) { g_object_set_data(G_OBJECT(source), "nieves-allow-close", GINT_TO_POINTER(1)); gtk_window_close(source); g_object_unref(source); }
+    if (separated != NULL) { g_object_set_data(G_OBJECT(separated), "nieves-allow-close", GINT_TO_POINTER(1)); gtk_window_close(separated); g_object_unref(separated); }
+    if (destination != NULL) { g_object_set_data(G_OBJECT(destination), "nieves-allow-close", GINT_TO_POINTER(1)); gtk_window_close(destination); g_object_unref(destination); }
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (g_get_monotonic_time() < deadline &&
+           ((moving_pid > 0 && kill(moving_pid, 0) == 0) || (staying_pid > 0 && kill(staying_pid, 0) == 0))) drag_dispatch();
+    g_object_unref(application);
+    if (result != 0) g_printerr("Falló el ciclo de arrastre entre ventanas\n");
+    return result;
+}
+#endif
+
+static int test_split_indicator_transitions(void)
+{
+    GtkWidget *overlay = gtk_overlay_new();
+    GtkWindow *window = GTK_WINDOW(gtk_window_new());
+    GtkSettings *settings = gtk_settings_get_default();
+    GtkWidget *indicator;
+    gboolean animations;
+    gint64 deadline;
+    int result = 0;
+    g_object_ref_sink(overlay);
+    g_object_ref_sink(window);
+    setup_split_indicator(overlay);
+    for (int zone = DROP_CENTER; zone <= DROP_DOWN; zone++) {
+        char key[32];
+        GtkWidget *indicator, *fill;
+        g_snprintf(key, sizeof(key), "nieves-split-zone-%d", zone);
+        indicator = g_object_get_data(G_OBJECT(overlay), key);
+        if (!GTK_IS_REVEALER(indicator)) { result = 1; break; }
+        fill = gtk_revealer_get_child(GTK_REVEALER(indicator));
+        if (gtk_widget_get_can_target(indicator) || gtk_widget_get_can_target(fill) ||
+            gtk_revealer_get_reveal_child(GTK_REVEALER(indicator)) ||
+            gtk_revealer_get_transition_type(GTK_REVEALER(indicator)) != GTK_REVEALER_TRANSITION_TYPE_CROSSFADE ||
+            gtk_revealer_get_transition_duration(GTK_REVEALER(indicator)) != 140) { result = 1; break; }
+        set_split_indicator(indicator, TRUE, TRUE);
+        if (!gtk_revealer_get_reveal_child(GTK_REVEALER(indicator)) || !gtk_widget_has_css_class(fill, "active")) { result = 1; break; }
+        set_split_indicator(indicator, TRUE, FALSE);
+        if (!gtk_revealer_get_reveal_child(GTK_REVEALER(indicator)) || gtk_widget_has_css_class(fill, "active")) { result = 1; break; }
+        set_split_indicator(indicator, FALSE, FALSE);
+        if (gtk_revealer_get_reveal_child(GTK_REVEALER(indicator))) { result = 1; break; }
+    }
+    g_object_get(settings, "gtk-enable-animations", &animations, NULL);
+    g_object_set(settings, "gtk-enable-animations", TRUE, NULL);
+    gtk_overlay_set_child(GTK_OVERLAY(overlay), gtk_box_new(GTK_ORIENTATION_VERTICAL, 0));
+    indicator = g_object_get_data(G_OBJECT(overlay), "nieves-split-zone-0");
+    gtk_widget_set_size_request(indicator, 100, 100);
+    gtk_window_set_default_size(window, 300, 200);
+    gtk_window_set_child(window, overlay);
+    gtk_window_present(window);
+    deadline = g_get_monotonic_time() + 200 * G_TIME_SPAN_MILLISECOND;
+    while (g_get_monotonic_time() < deadline) { while (g_main_context_iteration(NULL, FALSE)) {} g_usleep(1000); }
+    set_split_indicator(indicator, TRUE, TRUE);
+    if (gtk_revealer_get_child_revealed(GTK_REVEALER(indicator))) result = 1;
+    deadline = g_get_monotonic_time() + 400 * G_TIME_SPAN_MILLISECOND;
+    while (g_get_monotonic_time() < deadline) { while (g_main_context_iteration(NULL, FALSE)) {} g_usleep(1000); }
+    if (!gtk_revealer_get_child_revealed(GTK_REVEALER(indicator))) result = 1;
+    g_object_set(settings, "gtk-enable-animations", FALSE, NULL);
+    set_split_indicator(indicator, FALSE, FALSE);
+    deadline = g_get_monotonic_time() + 80 * G_TIME_SPAN_MILLISECOND;
+    while (g_get_monotonic_time() < deadline) { while (g_main_context_iteration(NULL, FALSE)) {} g_usleep(1000); }
+    if (gtk_revealer_get_child_revealed(GTK_REVEALER(indicator))) result = 1;
+    g_object_set(settings, "gtk-enable-animations", animations, NULL);
+    gtk_window_destroy(window);
+    g_object_unref(window);
+    g_object_unref(overlay);
+    if (result != 0) g_printerr("Falló la transición de las zonas de arrastre\n");
+    return result;
+}
+
 int main(void)
 {
     GtkWidget *terminal_widget;
@@ -3158,6 +3484,7 @@ int main(void)
     }
     if (!setup_instance_socket(g_getenv("XDG_RUNTIME_DIR"))) return 1;
     atexit(close_instance_socket);
+    if (test_split_indicator_transitions() != 0) return 1;
     if (g_getenv("NIEVES_TEST_PERF") != NULL) {
         GtkApplication *application = gtk_application_new("dev.nieves.terminal.performance", G_APPLICATION_NON_UNIQUE);
         GError *error = NULL;
@@ -3180,6 +3507,7 @@ int main(void)
         g_object_unref(application);
         return 0;
     }
+    if (g_getenv("NIEVES_TEST_FLOATING_ONLY") != NULL) return test_floating_window();
     if (g_getenv("NIEVES_TEST_LAYOUT_ONLY") != NULL) return test_layout_slots() || test_layout_designs() || test_layout_ratios() || test_tab_indicators();
     if (g_getenv("NIEVES_TEST_CONFIG_ONLY") != NULL) return test_opacity_config();
     if (g_getenv("NIEVES_TEST_LINKS_ONLY") != NULL) return test_terminal_links();
@@ -3189,10 +3517,16 @@ int main(void)
     if (g_getenv("NIEVES_TEST_WALLPAPER_ONLY") != NULL) return test_wallpaper();
     if (g_getenv("NIEVES_TEST_PREFERENCES_ONLY") != NULL) return test_preferences_draft();
     if (g_getenv("NIEVES_TEST_TABS_ONLY") != NULL) return test_tab_sessions();
+#if defined(GDK_WINDOWING_X11)
+    if (g_getenv("NIEVES_TEST_CROSS_DRAG_ONLY") != NULL) return test_cross_window_drag();
+#endif
     if (g_getenv("NIEVES_TEST_RELOAD_ONLY") != NULL) return test_terminal_reload();
     if (g_getenv("NIEVES_TEST_IMAGES_ONLY") != NULL || g_getenv("NIEVES_TEST_IMAGE_SIZES_ONLY") != NULL)
         return test_real_image_commands();
     if (test_layout_slots() != 0 || test_layout_designs() != 0 || test_layout_ratios() != 0 || test_tab_indicators() != 0 || test_tab_sessions() != 0) return 1;
+#if defined(GDK_WINDOWING_X11)
+    if (test_cross_window_drag() != 0) return 1;
+#endif
     if (test_session_image_isolation() != 0) return 1;
     if (test_wallpaper() != 0) return 1;
     if (test_native_clipboard() != 0) return 1;

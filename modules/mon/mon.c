@@ -3855,7 +3855,7 @@ static char *render_frame(MonView *view, const Theme *theme, guint columns, guin
 
 int mon_run(int argc, char **argv, const Theme *theme)
 {
-    gboolean once = argc == 2 && strcmp(argv[1], "-1") == 0;
+    gboolean once = argc == 2 && (strcmp(argv[1], "-1") == 0 || strcmp(argv[1], "--once") == 0);
     gboolean summary = argc == 1 || once;
     gboolean cpu = summary || (argc == 2 && strcmp(argv[1], "cpu") == 0);
     gboolean memory = summary || (argc == 2 && strcmp(argv[1], "mm") == 0);
@@ -3873,6 +3873,10 @@ int mon_run(int argc, char **argv, const Theme *theme)
     size_t installed = 0;
     gboolean quit = FALSE;
     MonView view = {0};
+    if (argc == 3 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) && strcmp(argv[2], "-n") == 0) {
+        fputs("mon: opción retirada '-n' para la ayuda; usa 'mon --keys'\n", stderr);
+        return 2;
+    }
     if (structured_json_requested(argc, argv) && (argc != 2 || strcmp(argv[1], "--json") != 0))
         return structured_json_error("Invalid mon arguments", 2);
     if (argc == 2 && strcmp(argv[1], "--json") == 0) {
@@ -3897,9 +3901,8 @@ int mon_run(int argc, char **argv, const Theme *theme)
     }
     mon_language_load();
     if (proc) limit = G_MAXUINT;
-    if ((argc == 2 || (argc == 3 && strcmp(argv[2], "-n") == 0)) &&
-        (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
-        puts(argc == 3 ? MON_TEXT_NAVIGATION_HELP : MON_TEXT_HELP);
+    if (argc == 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "--keys") == 0)) {
+        puts(strcmp(argv[1], "--keys") == 0 ? MON_TEXT_NAVIGATION_HELP : MON_TEXT_HELP);
         return 0;
     }
     if ((!cpu && !memory && !gpu && !top && !net && !disk && !temp && !port) ||

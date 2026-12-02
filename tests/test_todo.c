@@ -72,7 +72,10 @@ static void test_scan_and_persistence(void)
     GPtrArray *items = g_ptr_array_new_with_free_func(todo_item_free);
     char *scan_args[] = {"todo", NULL};
     char *list_args[] = {"todo", "-l", NULL};
-    char *delete_args[] = {"todo", "-d", "1", NULL};
+    char *list_long_args[] = {"todo", "--list", NULL};
+    char *delete_args[] = {"todo", "-rm", "1", NULL};
+    char *delete_long_args[] = {"todo", "--remove", "1", NULL};
+    char *retired_args[] = {"todo", "-d", "1", NULL};
     g_assert_no_error(error);
     g_assert_cmpint(g_mkdir_with_parents(ignored, 0700), ==, 0);
     g_assert_true(g_file_set_contents(source, source_text, -1, &error));
@@ -90,6 +93,14 @@ static void test_scan_and_persistence(void)
     lock = g_strconcat(snapshot, ".lock", NULL);
     g_assert_true(todo_load(snapshot, items, &error));
     g_assert_cmpuint(items->len, ==, 6);
+    {
+        char *before = NULL, *after = NULL;
+        g_assert_true(g_file_get_contents(snapshot, &before, NULL, &error));
+        g_assert_cmpint(todo_run(3, retired_args, NULL), ==, 2);
+        g_assert_true(g_file_get_contents(snapshot, &after, NULL, &error));
+        g_assert_cmpstr(before, ==, after);
+        g_free(before); g_free(after);
+    }
     g_assert_cmpstr(((TodoItem *)g_ptr_array_index(items, 0))->type, ==, "TODO");
     g_assert_cmpstr(((TodoItem *)g_ptr_array_index(items, 1))->type, ==, "FIX");
     g_assert_cmpstr(((TodoItem *)g_ptr_array_index(items, 2))->type, ==, "ERROR");
@@ -163,8 +174,8 @@ static void test_scan_and_persistence(void)
         g_free(large_path); g_free(large_text);
         g_object_unref(launcher);
     }
-    g_assert_cmpint(todo_run(2, list_args, NULL), ==, 0);
-    g_assert_cmpint(todo_run(3, delete_args, NULL), ==, 0);
+    g_assert_cmpint(todo_run(2, list_long_args, NULL), ==, 0);
+    g_assert_cmpint(todo_run(3, delete_long_args, NULL), ==, 0);
     g_ptr_array_set_size(items, 0);
     g_assert_true(todo_load(snapshot, items, &error));
     g_assert_cmpuint(items->len, ==, 5);

@@ -17,12 +17,12 @@ GUI_SOURCES := src/gui.c src/fnote.c src/preferences.c src/submodules/init.c src
 SHELL_PACKAGES := gdk-pixbuf-2.0 gio-2.0 libsoup-3.0 json-glib-1.0
 SHELL_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(SHELL_PACKAGES) 2>/dev/null)
 SHELL_LIBS := $(shell $(PKG_CONFIG) --libs $(SHELL_PACKAGES) 2>/dev/null) -lm
-SHELL_SOURCES := src/main.c src/theme.c src/fnote.c src/shell/prompt.c src/shell/history.c src/shell/visits.c src/shell/input.c src/shell/commands.c src/shell/aliases.c modules/registry.c modules/fnote/fnote.c modules/icat/icat.c modules/icat/preview.c modules/icat/sixel.c modules/mon/mon.c modules/mon/json.c modules/ts/ts.c modules/todo/todo.c modules/wallpaper/wallpaper.c modules/req/req.c modules/req/core/http.c modules/req/core/rest.c modules/req/core/history.c
+SHELL_SOURCES := src/main.c src/theme.c src/fnote.c src/shell/prompt.c src/shell/history.c src/shell/visits.c src/shell/input.c src/shell/commands.c src/shell/aliases.c modules/registry.c modules/fnote/fnote.c modules/pinfo/pinfo.c modules/icat/icat.c modules/icat/preview.c modules/icat/sixel.c modules/mon/mon.c modules/mon/json.c modules/ts/ts.c modules/todo/todo.c modules/wallpaper/wallpaper.c modules/req/req.c modules/req/core/http.c modules/req/core/rest.c modules/req/core/history.c
 SHELL_OBJECTS := $(SHELL_SOURCES:%.c=$(BUILD_DIR)/%.o)
 
-TEST_TARGETS := test-image-overlay test-image-instance-isolation test-performance test-prompt test-mon test-fnote test-fnote-gui test-window-process test-req test-todo test-ts test-python
+TEST_TARGETS := test-image-overlay test-image-instance-isolation test-floating test-performance test-vte-glow-probe test-prompt test-mon test-fnote test-fnote-gui test-pinfo test-window-process test-req test-todo test-ts test-python test-catalog
 
-.PHONY: all gui shell install run run-shell $(TEST_TARGETS) asan clean
+.PHONY: all gui shell install run run-shell check $(TEST_TARGETS) asan clean
 
 $(TEST_TARGETS): export PYTHONDONTWRITEBYTECODE := 1
 $(TEST_TARGETS): export NIEVES_TEST_SHELL := $(abspath $(SHELL_TARGET))
@@ -35,10 +35,12 @@ all: gui shell
 install: all
 	install -d "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/build" "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/include/imgs"
 	install -d "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/lang/en"
+	install -d "$(DESTDIR)$(PREFIX)/share/nieves-terminal/pinfo"
 	install -d "$(DESTDIR)$(PREFIX)/bin" "$(DESTDIR)$(PREFIX)/share/applications" "$(DESTDIR)$(PREFIX)/share/pixmaps" "$(DESTDIR)$(PREFIX)/share/icons/hicolor/512x512/apps"
 	install -m 755 $(GUI_TARGET) $(SHELL_TARGET) "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/build/"
 	install -m 644 theme.conf "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/theme.conf"
 	install -m 644 lang/en/*.ini "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/lang/en/"
+	install -m 644 share/nieves-terminal/pinfo/*.ini "$(DESTDIR)$(PREFIX)/share/nieves-terminal/pinfo/"
 	install -m 644 include/imgs/nt.png "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/include/imgs/nt.png"
 	install -m 644 include/imgs/nt.png "$(DESTDIR)$(PREFIX)/share/pixmaps/nieves-terminal.png"
 	install -m 644 include/imgs/nt.png "$(DESTDIR)$(PREFIX)/share/icons/hicolor/512x512/apps/nieves-terminal.png"
@@ -71,7 +73,7 @@ $(BUILD_DIR)/%.o: %.c
 
 $(SHELL_OBJECTS): Makefile include/cmd.h include/theme.h include/shell/aliases.h include/shell/commands.h include/shell/history.h include/shell/visits.h include/shell/input.h include/shell/prompt.h
 $(BUILD_DIR)/src/main.o $(BUILD_DIR)/src/shell/commands.o $(BUILD_DIR)/modules/fnote/fnote.o $(BUILD_DIR)/modules/req/req.o $(BUILD_DIR)/modules/mon/mon.o $(BUILD_DIR)/modules/icat/icat.o $(BUILD_DIR)/modules/wallpaper/wallpaper.o: include/instance_ipc.h
-$(BUILD_DIR)/modules/mon/mon.o $(BUILD_DIR)/modules/todo/todo.o $(BUILD_DIR)/modules/req/req.o: include/structured_json.h
+$(BUILD_DIR)/modules/mon/mon.o $(BUILD_DIR)/modules/todo/todo.o $(BUILD_DIR)/modules/req/req.o $(BUILD_DIR)/modules/pinfo/pinfo.o: include/structured_json.h
 $(BUILD_DIR)/modules/icat/icat.o $(BUILD_DIR)/modules/icat/sixel.o: modules/icat/sixel.h
 $(BUILD_DIR)/modules/mon/mon.o: modules/mon/lang/en.h
 $(BUILD_DIR)/modules/mon/mon.o $(BUILD_DIR)/modules/mon/json.o: modules/mon/metrics.h
@@ -95,8 +97,18 @@ test-image-instance-isolation: $(BUILD_DIR)/test-image-overlay
 	@sh tests/test_image_isolation.sh existing; status=$$?; [ $$status -eq 0 ] || [ $$status -eq 77 ]
 	@sh tests/test_image_isolation.sh reload-existing; status=$$?; [ $$status -eq 0 ] || [ $$status -eq 77 ]
 
+test-floating: $(BUILD_DIR)/test-image-overlay
+	NIEVES_TEST_FLOATING_ONLY=1 sh tests/test_image_isolation.sh normal
+
 test-performance: $(BUILD_DIR)/test-image-overlay
 	NIEVES_TEST_PERF=1 ./$(BUILD_DIR)/test-image-overlay
+
+$(BUILD_DIR)/test-vte-glow-probe: tests/test_vte_glow_probe.c Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(GUI_CFLAGS) $< $(GUI_LIBS) -o $@
+
+test-vte-glow-probe: $(BUILD_DIR)/test-vte-glow-probe
+	./$(BUILD_DIR)/test-vte-glow-probe
 
 test-prompt: $(SHELL_TARGET)
 	$(CC) $(CFLAGS) $(SHELL_CFLAGS) tests/test_prompt.c src/shell/prompt.c src/theme.c $(SHELL_LIBS) -o $(BUILD_DIR)/test-prompt
@@ -114,6 +126,10 @@ test-fnote: $(SHELL_TARGET)
 test-fnote-gui: $(GUI_TARGET) $(SHELL_TARGET)
 	$(CC) $(CFLAGS) $(GUI_CFLAGS) tests/test_fnote_gui.c src/fnote.c src/submodules/init.c src/theme.c $(REQ_CORE) $(REQ_RESOURCE) $(GUI_LIBS) -o $(BUILD_DIR)/test-fnote-gui
 	./$(BUILD_DIR)/test-fnote-gui
+
+test-pinfo: $(SHELL_TARGET)
+	$(CC) $(CFLAGS) $(SHELL_CFLAGS) tests/test_pinfo.c modules/pinfo/pinfo.c $(SHELL_LIBS) -o $(BUILD_DIR)/test-pinfo
+	./$(BUILD_DIR)/test-pinfo
 
 test-window-process: $(GUI_TARGET) $(SHELL_TARGET)
 	sh tests/test_window_process.sh "$(abspath $(GUI_TARGET))"
@@ -133,6 +149,12 @@ test-ts: $(SHELL_TARGET)
 
 test-python: $(SHELL_TARGET)
 	$(PYTHON) -m unittest $(PYTHON_TESTS)
+
+test-catalog: $(SHELL_TARGET)
+	$(CC) $(CFLAGS) $(SHELL_CFLAGS) tests/test_catalog.c $(filter-out $(BUILD_DIR)/src/main.o,$(SHELL_OBJECTS)) $(SHELL_LIBS) -o $(BUILD_DIR)/test-catalog
+	./$(BUILD_DIR)/test-catalog
+
+check: test-catalog
 
 asan:
 		ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 $(MAKE) -k BUILD_DIR=build-asan CFLAGS="$(CFLAGS) -O1 -g -fsanitize=address -fno-omit-frame-pointer" test-prompt test-mon test-fnote test-req test-todo test-ts

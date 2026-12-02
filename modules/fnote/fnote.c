@@ -144,13 +144,31 @@ static int search_notes(GPtrArray *notes, const char *cwd, const char *query)
 
 static gboolean valid_note_name(const char *name)
 {
-    const char *cursor;
-    if (name == NULL || !g_utf8_validate(name, -1, NULL) || strlen(name) > 240 ||
-        strspn(name, " \t\r\n") == strlen(name) || strchr(name, '/') != NULL ||
-        strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return FALSE;
-    for (cursor = name; *cursor != '\0'; cursor = g_utf8_next_char(cursor))
-        if (g_unichar_iscntrl(g_utf8_get_char(cursor))) return FALSE;
-    return TRUE;
+    char *clean = fnote_sanitize_name(name);
+    gboolean valid = clean != NULL;
+    g_free(clean);
+    return valid;
+}
+
+static const char *find_note_by_name(GPtrArray *notes, const char *identifier, guint *matches)
+{
+    char *expected = fnote_sanitize_name(identifier);
+    const char *found = NULL;
+    if (matches != NULL) *matches = 0;
+    if (expected == NULL) return NULL;
+    for (guint index = 0; index < notes->len; index++) {
+        const char *path = g_ptr_array_index(notes, index);
+        char *name = fnote_note_name(path, NULL);
+        char *normalized = fnote_sanitize_name(name);
+        if (g_strcmp0(normalized, expected) == 0) {
+            if (found == NULL) found = path;
+            if (matches != NULL) (*matches)++;
+        }
+        g_free(normalized);
+        g_free(name);
+    }
+    g_free(expected);
+    return found;
 }
 
 static const char *find_note(GPtrArray *notes, const char *identifier)
@@ -163,45 +181,32 @@ static const char *find_note(GPtrArray *notes, const char *identifier)
     if (g_ascii_isdigit(identifier[0]) && *end == '\0')
         return errno == 0 && number > 0 && number <= notes->len ?
             g_ptr_array_index(notes, number - 1) : NULL;
-    if (!valid_note_name(identifier)) return NULL;
-    for (guint index = 0; index < notes->len; index++) {
-        const char *path = g_ptr_array_index(notes, index);
-        char *name = g_path_get_basename(path);
-        char *expected = g_str_has_suffix(identifier, ".md") ? g_strdup(identifier) : g_strconcat(identifier, ".md", NULL);
-        gboolean matches = strcmp(name, expected) == 0;
-        g_free(name);
-        g_free(expected);
-        if (matches) return path;
-    }
-    return NULL;
+    return find_note_by_name(notes, identifier, NULL);
 }
 
 static char *reserve_note(const char *directory, const char *title)
 {
-    char *name, *path;
-    int descriptor;
-    if (title != NULL) {
-        name = g_str_has_suffix(title, ".md") ? g_strdup(title) : g_strconcat(title, ".md", NULL);
-    } else {
-        GDateTime *now = g_date_time_new_now_local();
-        char *date = g_date_time_format(now, "%Y-%m-%d_%H-%M-%S");
-        char *id = g_uuid_string_random();
-        name = g_strdup_printf("%s-%s.md", date, id);
-        g_free(id);
-        g_free(date);
-        g_date_time_unref(now);
+    char *name = fnote_sanitize_name(title != NULL ? title : "nota"), *path = NULL;
+    gint64 timestamp = g_get_real_time() / 1000;
+    if (name == NULL) { errno = EINVAL; return NULL; }
+    for (guint attempt = 0; attempt < 10000; attempt++, timestamp++) {
+        char *filename = fnote_note_filename(name, timestamp);
+        int descriptor;
+        path = g_build_filename(directory, filename, NULL);
+        g_free(filename);
+        descriptor = g_open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (descriptor >= 0) { close(descriptor); break; }
+        if (errno != EEXIST) {
+            int saved_errno = errno;
+            fprintf(stderr, "fnote: no se pudo crear '%s': %s\n", path, g_strerror(saved_errno));
+            g_free(path);
+            path = NULL;
+            errno = saved_errno;
+            break;
+        }
+        g_clear_pointer(&path, g_free);
     }
-    path = g_build_filename(directory, name, NULL);
     g_free(name);
-    descriptor = g_open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
-    if (descriptor < 0) {
-        int saved_errno = errno;
-        if (saved_errno != EEXIST) fprintf(stderr, "fnote: no se pudo crear '%s': %s\n", path, g_strerror(saved_errno));
-        g_free(path);
-        errno = saved_errno;
-        return NULL;
-    }
-    close(descriptor);
     return path;
 }
 
@@ -221,12 +226,20 @@ static int create_named_note(const char *title, gboolean open_note)
     char *base = fnote_base_directory();
     char *directory = base != NULL ? fnote_project_directory(base, cwd) : NULL;
     char *path = NULL;
+    GPtrArray *notes = NULL;
+    guint versions = 0;
     GError *error = NULL;
     int result = 1;
     if (directory == NULL || g_mkdir_with_parents(directory, 0700) != 0) {
         fprintf(stderr, "fnote: no se pudo preparar el directorio de notas\n");
         goto done;
     }
+    notes = fnote_list(base, cwd, &error);
+    if (notes == NULL) {
+        fprintf(stderr, "fnote: %s\n", error != NULL ? error->message : "no se pudieron listar las notas");
+        goto done;
+    }
+    find_note_by_name(notes, title, &versions);
     path = reserve_note(directory, title);
     if (path == NULL) {
         if (errno == EEXIST) fprintf(stderr, "fnote: la nota ya existe\n");
@@ -238,9 +251,15 @@ static int create_named_note(const char *title, gboolean open_note)
         goto done;
     }
     fprintf(stderr, "fnote: nota guardada en %s\n", path);
+    if (versions > 0) {
+        char *name = fnote_sanitize_name(title);
+        fprintf(stderr, "nueva versión de %s (hay %u)\n", name, versions + 1);
+        g_free(name);
+    }
     if (!open_note || open_saved_note(cwd, path)) result = 0;
 done:
     g_clear_error(&error);
+    if (notes != NULL) g_ptr_array_unref(notes);
     g_free(path);
     g_free(directory);
     g_free(base);
@@ -349,21 +368,30 @@ static char *capture_output(const GString *raw, const GString *tail, gsize limit
 
 static char *capture_automatic_name(const char *command)
 {
-    GDateTime *now = g_date_time_new_now_local();
-    char *date = g_date_time_format(now, "%Y-%m-%d_%H-%M-%S");
     char *result;
-    if (command == NULL) result = g_strdup_printf("stdin-%s", date);
+    if (command == NULL) result = g_strdup("stdin");
     else {
         const char *start = command + strspn(command, " \t\r\n");
         gsize length = strcspn(start, " \t\r\n");
-        char *word = g_strndup(start, MIN(length, 80));
-        for (char *cursor = word; *cursor != '\0'; cursor++)
-            if (!g_ascii_isalnum(*cursor) && *cursor != '-' && *cursor != '_') *cursor = '-';
-        result = g_strdup_printf("run-%s-%s", *word != '\0' ? word : "comando", date);
+        char **arguments = NULL;
+        int count = 0;
+        char *word, *valid, *name;
+        if (g_shell_parse_argv(command, &count, &arguments, NULL) && count > 0)
+            word = g_path_get_basename(arguments[0]);
+        else word = g_strndup(start, length);
+        valid = g_utf8_make_valid(word, -1);
+        if (strlen(valid) > 80) {
+            char *end = valid + 80;
+            while (end > valid && (((unsigned char)*end & 0xc0) == 0x80)) end--;
+            *end = '\0';
+        }
+        name = fnote_sanitize_name(valid);
+        result = g_strdup_printf("run-%s", name != NULL ? name : "comando");
+        g_free(name);
+        g_free(valid);
         g_free(word);
+        g_strfreev(arguments);
     }
-    g_free(date);
-    g_date_time_unref(now);
     return result;
 }
 
@@ -389,6 +417,7 @@ static int capture_command(const char *command, const char *title, gboolean open
     char *base = fnote_base_directory();
     char *directory = base != NULL ? fnote_project_directory(base, cwd) : NULL;
     char *path = NULL, *metadata = NULL, *previous_text = NULL;
+    char *original_cwd = NULL;
     char *automatic_name = NULL;
     GString *raw = NULL, *tail = NULL;
     GError *error = NULL;
@@ -413,33 +442,25 @@ static int capture_command(const char *command, const char *title, gboolean open
         title = automatic_name;
     }
     if (title != NULL && (append || force)) {
-        char *name = g_str_has_suffix(title, ".md") ? g_strdup(title) : g_strconcat(title, ".md", NULL);
-        path = g_build_filename(directory, name, NULL);
-        g_free(name);
-        if (g_file_test(path, G_FILE_TEST_EXISTS)) {
+        GPtrArray *notes = fnote_list(base, cwd, &error);
+        const char *existing;
+        if (notes == NULL) {
+            fprintf(stderr, "fnote: %s\n", error != NULL ? error->message : "no se pudieron listar las notas");
+            goto done;
+        }
+        existing = find_note_by_name(notes, title, NULL);
+        if (existing != NULL) path = g_strdup(existing);
+        g_ptr_array_unref(notes);
+        if (path != NULL) {
             previous_text = fnote_read(path, cwd, &error);
             if (previous_text == NULL) {
                 fprintf(stderr, "fnote: %s\n", error != NULL ? error->message : "nota inválida");
                 goto done;
             }
-        } else {
-            g_free(path);
-            path = reserve_note(directory, title);
-        }
-    } else {
-        path = reserve_note(directory, title);
-        if (automatic_name != NULL) {
-            for (guint index = 1; path == NULL && errno == EEXIST && index < 10000; index++) {
-                char *candidate = g_strdup_printf("%s-%u", automatic_name, index);
-                path = reserve_note(directory, candidate);
-                g_free(candidate);
-            }
-        }
-        if (path == NULL && errno == EEXIST) {
-            fprintf(stderr, "fnote: la nota ya existe\n");
-            result = 2;
-        }
-    }
+            original_cwd = fnote_read_project(path, &error);
+            if (original_cwd == NULL) goto done;
+        } else path = reserve_note(directory, title);
+    } else path = reserve_note(directory, title);
     if (path == NULL) goto done;
     {
         GDateTime *now = g_date_time_new_now_local();
@@ -448,8 +469,7 @@ static int capture_command(const char *command, const char *title, gboolean open
         char *display_cwd = home != NULL && g_str_has_prefix(cwd, home) &&
             (cwd[strlen(home)] == '/' || cwd[strlen(home)] == '\0') ?
             g_strconcat("~", cwd + strlen(home), NULL) : g_strdup(cwd);
-        char *note_name = g_path_get_basename(path);
-        if (g_str_has_suffix(note_name, ".md")) note_name[strlen(note_name) - 3] = '\0';
+        char *note_name = fnote_note_name(path, NULL);
         metadata = g_strdup_printf("%s %s%s%s\n%s%s%s- inicio: %s · cwd: %s%s\n",
                        append && previous_text != NULL ? "##" : "#", note_name,
                        append && previous_text != NULL ? " · " : "",
@@ -473,7 +493,7 @@ static int capture_command(const char *command, const char *title, gboolean open
     capture_limit = FNOTE_MAX_BYTES - strlen(metadata) - 256;
     raw = g_string_sized_new(4096);
     tail = g_string_sized_new(4096);
-    if (!capture_snapshot(path, cwd, metadata, append ? previous_text : NULL, raw, tail, capture_limit, FALSE, 0, &error)) {
+    if (!capture_snapshot(path, original_cwd != NULL ? original_cwd : cwd, metadata, append ? previous_text : NULL, raw, tail, capture_limit, FALSE, 0, &error)) {
         fprintf(stderr, "fnote: %s\n", error != NULL ? error->message : "no se pudo guardar la nota");
         goto done;
     }
@@ -560,7 +580,7 @@ capture_streams:
             } else truncated = TRUE;
         }
         if (g_get_monotonic_time() - last_snapshot >= G_USEC_PER_SEC) {
-            if (!capture_snapshot(path, cwd, metadata, append ? previous_text : NULL, raw, tail, capture_limit, truncated, line_count, &error)) {
+            if (!capture_snapshot(path, original_cwd != NULL ? original_cwd : cwd, metadata, append ? previous_text : NULL, raw, tail, capture_limit, truncated, line_count, &error)) {
                 fprintf(stderr, "fnote: %s\n", error != NULL ? error->message : "no se pudo actualizar la nota");
                 g_clear_error(&error);
                 failed = TRUE;
@@ -596,7 +616,7 @@ capture_streams:
                                append && previous_text != NULL ? "\n\n" : "", metadata, ending,
                                "\n```text\n", captured, captured[0] != '\0' && captured[strlen(captured) - 1] != '\n' ? "\n" : "",
                                "```\n", NULL};
-        gboolean written = fnote_write_capture_parts(path, cwd, parts, result, &error);
+        gboolean written = fnote_write_capture_parts(path, original_cwd != NULL ? original_cwd : cwd, parts, result, &error);
         g_free(ending);
         g_free(duration);
         g_free(finish);
@@ -626,7 +646,7 @@ done:
                                captured[0] != '\0' && captured[strlen(captured) - 1] != '\n' ? "\n" : "",
                                "```\n", NULL};
         g_clear_error(&error);
-        if (!fnote_write_capture_parts(path, cwd, parts, 1, &error))
+        if (!fnote_write_capture_parts(path, original_cwd != NULL ? original_cwd : cwd, parts, 1, &error))
             fprintf(stderr, "fnote: no se pudo finalizar la nota: %s\n", error != NULL ? error->message : "error de escritura");
         g_free(captured);
     }
@@ -641,6 +661,7 @@ done:
     g_free(metadata);
     g_free(automatic_name);
     g_free(previous_text);
+    g_free(original_cwd);
     g_free(path);
     g_free(directory);
     g_free(base);
@@ -655,20 +676,21 @@ int fnote_run(int argc, char **argv, const Theme *theme)
     GError *error = NULL;
     const char *path = NULL;
     int result = 1;
-    gboolean listing = argc == 2 && strcmp(argv[1], "-l") == 0;
-    gboolean opening = argc == 3 && strcmp(argv[1], "-e") == 0;
-    gboolean inspecting = argc == 3 && strcmp(argv[1], "-i") == 0;
-    gboolean removing = (argc == 3 || (argc == 4 && strcmp(argv[3], "-y") == 0)) && strcmp(argv[1], "-rm") == 0;
+    gboolean listing = argc == 2 && (strcmp(argv[1], "-l") == 0 || strcmp(argv[1], "--list") == 0);
+    gboolean opening = argc == 3 && (strcmp(argv[1], "-e") == 0 || strcmp(argv[1], "--edit") == 0);
+    gboolean inspecting = argc == 3 && (strcmp(argv[1], "-i") == 0 || strcmp(argv[1], "--info") == 0);
+    gboolean removing = (argc == 3 || (argc == 4 && (strcmp(argv[3], "-y") == 0 || strcmp(argv[3], "--yes") == 0))) &&
+                        (strcmp(argv[1], "-rm") == 0 || strcmp(argv[1], "--remove") == 0);
     gboolean searching = argc == 3 && (strcmp(argv[1], "-f") == 0 || strcmp(argv[1], "--find") == 0);
     (void)theme;
     if (!isatty(STDIN_FILENO) && (argc == 1 ||
-        (argc >= 2 && (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "--open") == 0 ||
+        (argc >= 2 && (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "--create") == 0 || strcmp(argv[1], "--open") == 0 ||
                        strcmp(argv[1], "--append") == 0 || strcmp(argv[1], "--force") == 0)))) {
         const char *title = NULL;
         gboolean open_note = FALSE, append = FALSE, force = FALSE, is_run = FALSE, invalid = FALSE;
         for (int index = 1; index < argc; index++) {
             if (strcmp(argv[index], "--run") == 0) { is_run = TRUE; break; }
-            if (strcmp(argv[index], "-c") == 0 && title == NULL && index + 1 < argc) title = argv[++index];
+            if ((strcmp(argv[index], "-c") == 0 || strcmp(argv[index], "--create") == 0) && title == NULL && index + 1 < argc) title = argv[++index];
             else if (strcmp(argv[index], "--open") == 0 && !open_note) open_note = TRUE;
             else if (strcmp(argv[index], "--append") == 0 && !append) append = TRUE;
             else if (strcmp(argv[index], "--force") == 0 && !force) force = TRUE;
@@ -683,7 +705,7 @@ int fnote_run(int argc, char **argv, const Theme *theme)
             return capture_command(NULL, title, open_note, append, force, FALSE);
         }
     }
-    if (argc >= 2 && (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "--run") == 0 ||
+    if (argc >= 2 && (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "--create") == 0 || strcmp(argv[1], "--run") == 0 ||
                       strcmp(argv[1], "--capture") == 0)) {
         gboolean open_note = FALSE;
         gboolean append = FALSE, force = FALSE, quiet = FALSE;
@@ -713,7 +735,7 @@ int fnote_run(int argc, char **argv, const Theme *theme)
             if (index != argc) g_clear_pointer(&capture, g_free);
         } else {
             for (int index = 1; index < argc; index++) {
-                if (strcmp(argv[index], "-c") == 0 && title == NULL && index + 1 < argc)
+                if ((strcmp(argv[index], "-c") == 0 || strcmp(argv[index], "--create") == 0) && title == NULL && index + 1 < argc)
                     title = argv[++index];
                 else if (strcmp(argv[index], "--run") == 0 && capture == NULL && index + 1 < argc)
                     capture = g_strdup(argv[++index]);
@@ -748,6 +770,8 @@ int fnote_run(int argc, char **argv, const Theme *theme)
         puts("     COMANDO 2>&1 | fnote [-c NOMBRE] [--open] [--append | --force]");
         puts("  -e abre una nota; -i muestra su contenido; -rm elimina una nota");
         puts("  --open abre la captura; --append añade; --force reemplaza; -q silencia --run");
+        puts("  -c, --create; -e, --edit; -i, --info; -l, --list; -f, --find; -rm, --remove; -y, --yes; -q, --quiet");
+        puts("  --capture [--open] --command COMANDO | --capture [--open] -- ARGUMENTOS...");
         return 0;
     }
     if (argc != 1 && !listing && !opening && !inspecting && !removing && !searching) {
@@ -772,8 +796,25 @@ int fnote_run(int argc, char **argv, const Theme *theme)
             goto done;
         }
         if (listing) {
-            for (guint index = 0; index < notes->len; index++)
-                printf("%u  %s\n", index + 1, (char *)g_ptr_array_index(notes, index));
+            for (guint index = 0; index < notes->len; index++) {
+                const char *note_path = g_ptr_array_index(notes, index);
+                gint64 timestamp;
+                char *name = fnote_note_name(note_path, &timestamp);
+                GDateTime *date;
+                char *formatted, *seconds;
+                if (timestamp == 0) {
+                    struct stat file_status;
+                    if (g_stat(note_path, &file_status) == 0) timestamp = (gint64)file_status.st_mtime * 1000;
+                }
+                date = timestamp > 0 ? g_date_time_new_from_unix_local(timestamp / 1000) : NULL;
+                seconds = date != NULL ? g_date_time_format(date, "%Y-%m-%d %H:%M:%S") : NULL;
+                formatted = seconds != NULL ? g_strdup_printf("%s.%03" G_GINT64_FORMAT, seconds, timestamp % 1000) : g_strdup("fecha desconocida");
+                printf("%u  %s  %s\n", index + 1, name, formatted);
+                if (date != NULL) g_date_time_unref(date);
+                g_free(seconds);
+                g_free(formatted);
+                g_free(name);
+            }
             result = 0;
             goto done;
         }
@@ -795,10 +836,15 @@ int fnote_run(int argc, char **argv, const Theme *theme)
         if (removing) {
             if (argc != 4) {
                 char answer[32];
+                guint versions = 0;
+                char *end = NULL;
+                g_ascii_strtoull(argv[2], &end, 10);
+                if (!g_ascii_isdigit(argv[2][0]) || *end != '\0') find_note_by_name(notes, argv[2], &versions);
                 if (!isatty(STDIN_FILENO)) {
                     fprintf(stderr, "fnote: se necesita una terminal para confirmar; usa -y\n");
                     goto done;
                 }
+                if (versions > 1) fprintf(stderr, "Hay %u versiones; se eliminará la más reciente.\n", versions);
                 fprintf(stderr, "¿Eliminar '%s'? [s/N] ", path);
                 fflush(stderr);
                 if (fgets(answer, sizeof(answer), stdin) == NULL ||
