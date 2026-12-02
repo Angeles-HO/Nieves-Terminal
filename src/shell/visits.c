@@ -219,8 +219,10 @@ static int visit_choose(GPtrArray *paths)
     if (tcsetattr(STDIN_FILENO, TCSANOW, &mode) != 0) { perror("z"); return 1; }
     guint selected = 0;
     guint offset = 0;
+    guint selection = 0;
     int result = 0;
     g_autofree char *message = NULL;
+    g_autoptr(GString) number = g_string_new(NULL);
     fputs("\033[?1049h\033[?25l", stdout);
     for (;;) {
         struct winsize size = {0};
@@ -243,15 +245,39 @@ static int visit_choose(GPtrArray *paths)
             visit_print_line(row, columns, index == selected);
             fputs("\r\n", stdout);
         }
-        visit_print_line("↑/↓ seleccionar · Enter abrir · q/Esc salir", columns, FALSE);
+        g_autofree char *footer = number->len ?
+            g_strdup_printf("Número: %s · Enter ir · Backspace borrar · q/Esc salir", number->str) :
+            g_strdup("↑/↓ seleccionar · Enter abrir · número + Enter ir · q/Esc salir");
+        visit_print_line(footer, columns, FALSE);
         fflush(stdout);
         int key = visit_key(-1);
         if (key == '\r' || key == '\n') {
             g_clear_pointer(&message, g_free);
+            if (number->len) {
+                char *end;
+                errno = 0;
+                guint64 value = g_ascii_strtoull(number->str, &end, 10);
+                if (errno == ERANGE || *end != '\0' || value == 0 || value > paths->len) {
+                    message = g_strdup_printf("z: número fuera de la lista (1-%u)", paths->len);
+                    continue;
+                }
+                selection = (guint)value;
+                break;
+            }
             result = visit_open_folder(g_ptr_array_index(paths, selected), &message);
             continue;
         }
         if (key < 0 || key == 3 || key == 4 || key == 'q' || key == 'Q') break;
+        if (key >= '0' && key <= '9') {
+            g_string_append_c(number, (char)key);
+            g_clear_pointer(&message, g_free);
+            continue;
+        }
+        if ((key == 127 || key == 8) && number->len) {
+            g_string_truncate(number, number->len - 1);
+            g_clear_pointer(&message, g_free);
+            continue;
+        }
         if (key != 27) continue;
         int prefix = visit_key(100);
         if (prefix != '[' && prefix != 'O') break;
@@ -261,6 +287,7 @@ static int visit_choose(GPtrArray *paths)
     }
     fputs("\033[?25h\033[?1049l", stdout); fflush(stdout);
     if (tcsetattr(STDIN_FILENO, TCSANOW, &original) != 0) { perror("z"); return 1; }
+    if (selection) return visit_open_number(paths, selection);
     if (message != NULL) fprintf(stderr, "%s\n", message);
     return result;
 }

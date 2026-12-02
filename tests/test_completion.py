@@ -160,7 +160,7 @@ class CompletionTests(unittest.TestCase):
         self.assertNotIn(b"\x1b[?1049l", output)
         self.assertEqual(opened.read_text(encoding="utf-8").splitlines(),
                  [str(self.directory / "photos"), str(self.directory)])
-        self.assertIn(b"\x1b[?1049l", self.send(b"q"))
+        self.assertIn(b"\x1b[?1049l", self.send(b"1q"))
         output = self.send(b"z 2\r")
         self.assertNotIn(b"file-manager stdout", output)
         self.assertNotIn(b"file-manager stderr", output)
@@ -186,6 +186,36 @@ class CompletionTests(unittest.TestCase):
         self.assertIn(b"project-05", output)
         self.assertNotIn(b"project-00", output)
         self.send(b"\x1b")
+
+    def test_z_interactive_number_changes_directory(self):
+        visits = self.directory / ".local/state/nieves-terminal/directories"
+        visits.parent.mkdir(parents=True)
+        paths = [self.directory / f"project-{index:02}" for index in range(12)]
+        for path in paths:
+            path.mkdir()
+        visits.write_text("".join(f"{int(time.time())} {base64.b64encode(os.fsencode(path)).decode()}\n"
+                                  for path in paths), encoding="ascii")
+        self.send(b"z\r")
+        output = self.send(b"0\r")
+        self.assertIn("número fuera de la lista".encode(), output)
+        self.assertNotIn(b"\x1b[?1049l", output)
+        self.send(b"\x7f")
+        oversized = b"99999999999999999999999"
+        output = self.send(oversized + b"\r")
+        self.assertIn("número fuera de la lista".encode(), output)
+        self.assertNotIn(b"\x1b[?1049l", output)
+        self.send(b"\x7f" * len(oversized))
+        output = self.send(b"99\r")
+        self.assertIn("número fuera de la lista".encode(), output)
+        self.assertNotIn(b"\x1b[?1049l", output)
+        self.assertEqual(os.readlink(f"/proc/{self.process.pid}/cwd"), str(self.directory))
+        output = self.send(b"\x7f\x7f12")
+        self.assertIn("Número: 12".encode(), output)
+        output = self.send(b"\r")
+        self.assertIn(b"\x1b[?1049l", output)
+        self.assertEqual(os.readlink(f"/proc/{self.process.pid}/cwd"), str(paths[11]))
+        self.assertFalse((self.directory / "opened-directories").exists())
+        self.assertIn(base64.b64encode(os.fsencode(paths[11])), visits.read_bytes())
 
     def test_z_without_terminal_lists_without_opening(self):
         visits = self.directory / ".local/state/nieves-terminal/directories"
