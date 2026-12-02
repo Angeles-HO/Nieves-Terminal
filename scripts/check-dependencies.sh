@@ -24,7 +24,7 @@ package_for_module() {
         libsoup-3.0) printf '%s' libsoup-3.0-dev ;;
         json-glib-1.0) printf '%s' libjson-glib-dev ;;
         gtksourceview-5) printf '%s' libgtksourceview-5-dev ;;
-        glib-2.0|gobject-2.0|gio-2.0) printf '%s' libglib2.0-dev ;;
+        glib-2.0|gobject-2.0|gio-2.0|gio-unix-2.0) printf '%s' libglib2.0-dev ;;
         x11) printf '%s' libx11-dev ;;
         *) return 1 ;;
     esac

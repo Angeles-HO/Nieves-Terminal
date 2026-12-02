@@ -53,6 +53,14 @@ make run
 
 `make run` abre la ventana gráfica. `make shell` compila solo la shell de consola, disponible como `./build/nieves-shell`; `make run-shell` la ejecuta. `make clean` elimina los artefactos generados.
 
+Para reconstruir, comprobar e instalar Nieves en `~/.local` sin sobrescribir el tema instalado ni los perfiles, ejecuta:
+
+```sh
+./scripts/build-install.sh
+```
+
+El script instala el tema del proyecto solo si todavía no existe un tema instalado. Puedes elegir otro destino con `PREFIX=/ruta/absoluta ./scripts/build-install.sh`. Reinicia Nieves para cargar los ejecutables nuevos.
+
 Para instalar el ejecutable `nt`, su archivo de escritorio y el icono en `/usr/local`, ejecuta `sudo make install`. Puedes cambiar el destino con `PREFIX`, o preparar un árbol de paquetes sin privilegios con `make install DESTDIR=/ruta/temporal`. `preview` necesita `pdftoppm` de Poppler para los PDF.
 
 ## Uso y configuración

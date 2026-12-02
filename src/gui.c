@@ -247,6 +247,8 @@ typedef struct {
     socklen_t pending_sender_length;
     int pending_reply_fd_plus_one;
     guint pending_reply_timeout;
+    long clear_wait_pid;
+    unsigned long long clear_wait_sequence;
     gboolean marker_received;
     glong marker_row;
     glong marker_column;
@@ -1316,6 +1318,7 @@ static ssize_t send_image_reply(int fd, const void *data, size_t length, int fla
 
 static void release_pending_reply(ImageSession *session)
 {
+    session->clear_wait_pid = 0;
     g_clear_handle_id(&session->pending_reply_timeout, g_source_remove);
     if (session->pending_reply_fd_plus_one != 0) {
         close(session->pending_reply_fd_plus_one - 1);
@@ -1465,7 +1468,15 @@ static void on_terminal_title_changed(VteTerminal *terminal, gpointer user_data)
         return;
     }
     if (g_str_has_prefix(title, "NIEVES_CLEAR_")) {
+        gboolean sequenced = sscanf(title, "NIEVES_CLEAR_%ld_%llu%c", &pid, &sequence, &extra) == 2;
+        if (sequenced && pid > 0 && pid == session->clear_wait_pid && sequence == session->clear_wait_sequence &&
+            session->pending_reply_fd_plus_one) {
+            int confirmed = 1;
+            send(session->pending_reply_fd_plus_one - 1, &confirmed, sizeof(confirmed), MSG_NOSIGNAL);
+        }
         clear_terminal_images(session);
+        vte_terminal_get_cursor_position(terminal, NULL, &history_origin);
+        if (sequenced) { last_clear_pid = pid; last_clear_sequence = sequence; }
         return;
     }
     if (!g_str_has_prefix(title, "NIEVES_ICAT_")) {
@@ -2288,6 +2299,22 @@ static gboolean dispatch_image_request(gint fd, ImageSession *session, char *pat
                 app_apply_window_opacity(GTK_WINDOW(root), &state->theme);
                 rest_apply_window_theme(GTK_WINDOW(root), &state->theme);
                 gtk_window_set_default_size(GTK_WINDOW(root), state->theme.window_width, state->theme.window_height);
+            }
+        }
+        return G_SOURCE_CONTINUE;
+    }
+    if (sscanf(path, "SYNC_CLEAR_%ld_%llu%c", &clear_pid, &clear_sequence, &extra) == 2 && clear_pid > 0) {
+        if (last_clear_pid == clear_pid && last_clear_sequence == clear_sequence) {
+            int confirmed = 1;
+            send(fd, &confirmed, sizeof(confirmed), MSG_NOSIGNAL);
+        } else {
+            release_pending_reply(session);
+            int reply_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+            if (reply_fd >= 0) {
+                session->pending_reply_fd_plus_one = reply_fd + 1;
+                session->clear_wait_pid = clear_pid;
+                session->clear_wait_sequence = clear_sequence;
+                session->pending_reply_timeout = g_timeout_add_seconds(2, expire_pending_reply, session);
             }
         }
         return G_SOURCE_CONTINUE;

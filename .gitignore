@@ -6,6 +6,7 @@
 !Docs/implementaciones/
 !Docs/implementaciones/propuestas.md
 !Docs/implementaciones/text-glow.md
+!Docs/implementaciones/vte-single-shadow.patch
 !modules/
 !modules/mon/
 !modules/mon/mon.c
@@ -50,6 +51,8 @@
 !src/fnote.c
 !src/shell/
 !src/shell/visits.c
+!scripts/
+!scripts/build-install.sh
 !share/
 !share/nieves-terminal/
 !share/nieves-terminal/pinfo/

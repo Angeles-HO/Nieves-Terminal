@@ -325,7 +325,9 @@ static void test_process_ports(void)
         Process display = {.pid = "900", .command = "parent", .ports_detail =
             "tcp 0.0.0.0:3000 (child 901 child) · udp 127.0.0.1:53"};
         MonView detail_view = {.detailed = TRUE};
-        GPtrArray *details = process_details(&detail_view, &display, 80);
+        Theme palette = {0};
+        theme_load(&palette, "theme.conf");
+        GPtrArray *details = process_details(&detail_view, &display, &palette, 80);
         gboolean found = FALSE;
         for (guint index = 0; index + 2 < details->len; index++) {
             if (strstr(g_ptr_array_index(details, index), "ports") != NULL &&
@@ -335,14 +337,14 @@ static void test_process_ports(void)
         }
         g_assert_true(found);
         g_ptr_array_unref(details);
-        details = process_details(&detail_view, &display, 24);
+        details = process_details(&detail_view, &display, &palette, 24);
         for (guint index = 0; index < details->len; index++) {
             const char *line = g_ptr_array_index(details, index);
-            if (line[0] != '\033') g_assert_cmpuint(g_utf8_strlen(line, -1), <=, 24);
+            g_assert_cmpuint(visible_width(line), <=, 24);
         }
         g_ptr_array_unref(details);
         details = g_ptr_array_new_with_free_func(g_free);
-        add_wrapped_detail(details, "  udp 192.168.20.157:42629 (child 901 child)", 24);
+        add_wrapped_detail(details, "  udp 192.168.20.157:42629 (child 901 child)", 24, FALSE, NULL);
         g_assert_cmpuint(details->len, >=, 2);
         g_assert_nonnull(strstr(g_ptr_array_index(details, 1), "192.168.20.157:42629"));
         g_ptr_array_unref(details);
@@ -703,12 +705,19 @@ static void test_processes(void)
             add_mock_processes(lines, &view, &theme, 160, 10);
             g_assert_cmpstr(((Process *)g_ptr_array_index(view.ranked_processes, 0))->pid, ==, "10");
             g_assert_nonnull(strstr(g_ptr_array_index(lines, 1), "▶"));
-            g_assert_nonnull(strstr(g_ptr_array_index(lines, 2), "\033[1;36m"));
-            g_assert_nonnull(strstr(g_ptr_array_index(lines, 2), "ACTIONS"));
-            g_assert_nonnull(strstr(g_ptr_array_index(lines, 3), "/usr/bin/test --flag"));
-            g_assert_nonnull(strstr(g_ptr_array_index(lines, 4), "cwd"));
-            g_assert_nonnull(strstr(g_ptr_array_index(lines, 4), "/tmp/project folder"));
-            g_assert_nonnull(strstr(g_ptr_array_index(lines, 4), "/tmp/program"));
+            g_assert_nonnull(strstr(g_ptr_array_index(lines, 2), "PROCESS DETAILS · PID 10"));
+            g_assert_nonnull(strstr(g_ptr_array_index(lines, 3), "COMMAND"));
+            g_assert_nonnull(strstr(g_ptr_array_index(lines, 4), "/usr/bin/test"));
+            g_assert_nonnull(strstr(g_ptr_array_index(lines, 5), "--flag"));
+            g_assert_nonnull(strstr(g_ptr_array_index(lines, 6), "PROCESS METADATA"));
+            g_assert_nonnull(strstr(g_ptr_array_index(lines, 7), "/tmp/project folder"));
+            g_assert_true(g_str_has_prefix(g_ptr_array_index(lines, 2), "┊     PROCESS DETAILS"));
+            g_assert_true(g_str_has_prefix(g_ptr_array_index(lines, 3), "┊     COMMAND"));
+            g_assert_true(g_str_has_prefix(g_ptr_array_index(lines, 4), "┊     \033["));
+            g_assert_true(g_str_has_prefix(g_ptr_array_index(lines, 6), "┊ PROCESS METADATA"));
+            g_assert_true(g_str_has_prefix(g_ptr_array_index(lines, 7), "┊     \033["));
+            g_assert_true(g_str_has_suffix(g_ptr_array_index(lines, 7), "\033[0m"));
+            g_assert_nonnull(strstr(g_ptr_array_index(lines, 8), "/tmp/program"));
             selected->ticks += 100;
             g_ptr_array_set_size(lines, 0);
             add_mock_processes(lines, &view, &theme, 160, 10);
@@ -1266,7 +1275,9 @@ static void test_theme_and_tty(void)
     Theme loaded;
     char *config = g_build_filename(root, "colors.conf", NULL);
     g_assert_true(g_file_set_contents(config, "mon_label_color=blue\nmon_ok_color=cyan\n"
-                                     "mon_warn_color=magenta\nmon_crit_color=red\n", -1, NULL));
+                                     "mon_warn_color=magenta\nmon_crit_color=red\nmon_command_background=blue\n"
+                                     "mon_command_exe_color=white\nmon_command_option_color=cyan\nmon_command_value_color=yellow\n"
+                                     "mon_metadata_color=magenta\n", -1, NULL));
     theme_load(&loaded, config);
     g_assert_cmpstr(loaded.mon_label_color, ==, "blue");
     g_assert_cmpstr(loaded.mon_ok_color, ==, "cyan");
@@ -1276,6 +1287,34 @@ static void test_theme_and_tty(void)
     g_unsetenv("NIEVES_PROFILE");
     g_assert_cmpstr(loaded.mon_warn_color, ==, "magenta");
     g_assert_cmpstr(loaded.mon_crit_color, ==, "red");
+    g_assert_cmpstr(loaded.mon_command_background, ==, "blue");
+    g_assert_cmpstr(loaded.mon_command_exe_color, ==, "white");
+    g_assert_cmpstr(loaded.mon_command_option_color, ==, "cyan");
+    g_assert_cmpstr(loaded.mon_command_value_color, ==, "yellow");
+    g_assert_cmpstr(loaded.mon_metadata_color, ==, "magenta");
+    {
+        Process display = {.command_quoted = "'/path to/bin' '--lang=en-US-0123456789'"};
+        g_autoptr(GPtrArray) rows = g_ptr_array_new_with_free_func(g_free);
+        add_command_rows(rows, &display, &loaded, 24);
+        g_assert_cmpuint(rows->len, ==, 3);
+        g_assert_nonnull(strstr(g_ptr_array_index(rows, 0), "\033[37m/path to/bin"));
+        g_assert_nonnull(strstr(g_ptr_array_index(rows, 1), "\033[36m--lang\033[33m=en-US"));
+        for (guint index = 0; index < rows->len; index++) {
+            const char *row = g_ptr_array_index(rows, index);
+            g_assert_true(g_str_has_prefix(row, "┊     \033[44m"));
+            g_assert_true(g_str_has_suffix(row, "\033[0m"));
+            g_assert_cmpuint(visible_width(row), <=, 24);
+        }
+        g_ptr_array_set_size(rows, 0);
+        add_wrapped_detail(rows, "CWD      /long/path/with spaces", 16, TRUE, loaded.mon_metadata_color);
+        g_assert_cmpuint(rows->len, >, 1);
+        for (guint index = 0; index < rows->len; index++) {
+            const char *row = g_ptr_array_index(rows, index);
+            g_assert_true(g_str_has_prefix(row, "┊     \033[35m"));
+            g_assert_true(g_str_has_suffix(row, "\033[0m"));
+            g_assert_cmpuint(visible_width(row), <=, 16);
+        }
+    }
     master = posix_openpt(O_RDWR | O_NOCTTY);
     if (master < 0 || grantpt(master) != 0 || unlockpt(master) != 0) {
         if (master >= 0) close(master);
@@ -2202,7 +2241,7 @@ static void test_interactive_controls(void)
     g_free(text);
     g_assert_cmpint(write(master, "\r", 1), ==, 1);
     text = read_until(master, "interval", 3000000);
-    g_assert_nonnull(strstr(text, "Ctrl+T terminate"));
+    g_assert_nonnull(strstr(text, "PROCESS DETAILS"));
     g_free(text);
     g_assert_cmpint(write(master, "\024", 1), ==, 1);
     text = read_until(master, "interval", 3000000);

@@ -4,6 +4,7 @@
 #include "../src/preferences.c"
 
 #include <glib/gstdio.h>
+#include <cairo-pdf.h>
 #include <signal.h>
 #include <sys/resource.h>
 #if defined(__GLIBC__)
@@ -387,6 +388,82 @@ static gboolean wallpaper_window_test(const Theme *theme)
     return passed;
 }
 
+static gboolean wallpaper_transparency_test(const Theme *base)
+{
+    static const guint8 gif[] = {
+        'G','I','F','8','9','a', 1,0,1,0,0x80,0,0, 0,0,0, 255,0,0,
+        0x21,0xf9,4,0,5,0,0,0, 0x2c,0,0,0,0,1,0,1,0,0, 2,2,0x44,1,0, 0x3b
+    };
+    GtkWidget *window = gtk_window_new(), *overlay = gtk_overlay_new();
+    GtkWidget *picture = gtk_picture_new(), *terminal = vte_terminal_new();
+    ImageSession session = {.wallpaper = GTK_PICTURE(picture), .terminal = VTE_TERMINAL(terminal)};
+    Theme theme = *base;
+    GMainLoop *loop = g_main_loop_new(NULL, FALSE);
+    char *path = NULL;
+    int descriptor = g_file_open_tmp("nieves-transparency-XXXXXX.gif", &path, NULL);
+    gboolean passed = descriptor >= 0;
+    if (descriptor >= 0) close(descriptor);
+    if (passed) passed = g_file_set_contents(path, (const char *)gif, sizeof(gif), NULL);
+    theme.window_opacity = 50;
+    theme.tab_opacity = -1;
+    g_strlcpy(theme.terminal_background, "#000000", sizeof(theme.terminal_background));
+    gtk_widget_add_css_class(picture, "nieves-window-background");
+    gtk_overlay_set_child(GTK_OVERLAY(overlay), picture);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), terminal);
+    gtk_window_set_child(GTK_WINDOW(window), overlay);
+    g_object_set_data(G_OBJECT(window), "nieves-window-wallpaper", picture);
+    window_apply_background_css(GTK_WINDOW(window), &theme);
+    app_apply_window_opacity(GTK_WINDOW(window), &theme);
+    gtk_window_set_default_size(GTK_WINDOW(window), 480, 240);
+    gtk_window_present(GTK_WINDOW(window));
+    if (passed) passed = wallpaper_apply_static(&session, path, &theme) &&
+                         wallpaper_apply_static(&session, "", &theme);
+    vte_terminal_feed(VTE_TERMINAL(terminal), "\033[?25l\033[38;2;0;255;0mMMMMMMMM", -1);
+    g_timeout_add(200, stop_loop, loop);
+    g_main_loop_run(loop);
+    for (int explicit_opacity = 0; explicit_opacity <= 100 && passed; explicit_opacity += 100) {
+        GdkPaintable *paintable;
+        GtkSnapshot *snapshot;
+        GskRenderNode *node;
+        GdkTexture *texture;
+        guchar *pixels;
+        int width, height;
+        guint alpha;
+        gboolean opaque_text = FALSE;
+        if (explicit_opacity == 100) {
+            theme.tab_opacity = 100;
+            app_apply_terminal_theme(VTE_TERMINAL(terminal), &theme);
+            while (g_main_context_iteration(NULL, FALSE)) {}
+        }
+        paintable = gtk_widget_paintable_new(overlay);
+        snapshot = gtk_snapshot_new();
+        gdk_paintable_snapshot(paintable, GDK_SNAPSHOT(snapshot), gtk_widget_get_width(overlay), gtk_widget_get_height(overlay));
+        node = gtk_snapshot_free_to_node(snapshot);
+        texture = node != NULL ? gsk_renderer_render_texture(gtk_native_get_renderer(GTK_NATIVE(window)), node, NULL) : NULL;
+        if (texture == NULL) { if (node != NULL) gsk_render_node_unref(node); g_object_unref(paintable); passed = FALSE; break; }
+        width = gdk_texture_get_width(texture); height = gdk_texture_get_height(texture);
+        pixels = g_malloc((gsize)width * height * 4);
+        gdk_texture_download(texture, pixels, (gsize)width * 4);
+#if G_BYTE_ORDER == G_LITTLE_ENDIAN
+        alpha = pixels[((gsize)(height / 2) * width + width / 2) * 4 + 3];
+        for (gsize index = 0; index < (gsize)width * height; index++)
+            if (pixels[index * 4 + 1] > 245 && pixels[index * 4 + 3] > 245) opaque_text = TRUE;
+#else
+        alpha = pixels[((gsize)(height / 2) * width + width / 2) * 4];
+        for (gsize index = 0; index < (gsize)width * height; index++)
+            if (pixels[index * 4 + 2] > 245 && pixels[index * 4] > 245) opaque_text = TRUE;
+#endif
+        passed = opaque_text && (explicit_opacity == 0 ? alpha >= 120 && alpha <= 135 : alpha >= 250);
+        if (!passed) g_printerr("Transparencia tras quitar GIF: alpha=%u, texto opaco=%d, tab=%d\n", alpha, opaque_text, theme.tab_opacity);
+        g_free(pixels); g_object_unref(texture); gsk_render_node_unref(node); g_object_unref(paintable);
+    }
+    gtk_window_destroy(GTK_WINDOW(window));
+    if (path != NULL) g_remove(path);
+    g_free(path);
+    g_main_loop_unref(loop);
+    return passed;
+}
+
 static gboolean wallpaper_render_test(void)
 {
     static const char *const modes[] = {"fill", "fit", "center", "tile"};
@@ -645,7 +722,7 @@ static int test_wallpaper(void)
         gtk_picture_get_paintable(current.wallpaper) == NULL ||
         g_object_get_data(G_OBJECT(current.terminal), "nieves-wallpaper-active") == NULL) goto done;
     copied = g_strdup(state.theme.wallpaper_path);
-    if (!g_file_test(copied, G_FILE_TEST_IS_REGULAR) || !wallpaper_render_test() || !editor_opacity_pixels_test(&state.theme) || !wallpaper_window_test(&state.theme) ||
+    if (!g_file_test(copied, G_FILE_TEST_IS_REGULAR) || !wallpaper_render_test() || !editor_opacity_pixels_test(&state.theme) || !wallpaper_window_test(&state.theme) || !wallpaper_transparency_test(&state.theme) ||
         !wallpaper_animation_test(&state.theme) || !wallpaper_battery_test()) goto done;
     if (!wallpaper_pixels_visible(&current) ||
         send_wallpaper_test(&current, sender, "WALLPAPER_OPTION opacity 50") != 2 ||
@@ -2331,11 +2408,31 @@ static gboolean wait_for_image_test(ImageTest *test, int stage)
     return success;
 }
 
+static gboolean preview_pixel(GtkWidget *window, GtkWidget *overlay, GtkWidget *picture, guint32 expected)
+{
+    graphene_rect_t bounds;
+    if (!gtk_widget_get_visible(picture) || !gtk_widget_compute_bounds(picture, overlay, &bounds)) return FALSE;
+    GtkSnapshot *snapshot = gtk_snapshot_new();
+    gtk_widget_snapshot_child(window, overlay, snapshot);
+    GskRenderNode *node = gtk_snapshot_free_to_node(snapshot);
+    if (!node) return FALSE;
+    g_autoptr(GdkTexture) frame = gsk_renderer_render_texture(gtk_native_get_renderer(GTK_NATIVE(window)), node, NULL);
+    gsk_render_node_unref(node);
+    int width = gdk_texture_get_width(frame), height = gdk_texture_get_height(frame);
+    int column = MAX(0, (int)bounds.origin.x) + 5, row = MAX(0, (int)bounds.origin.y) + 5;
+    if (column >= width || row >= height) return FALSE;
+    g_autofree guint32 *pixels = g_new(guint32, (gsize)width * height);
+    gdk_texture_download(frame, (guchar *)pixels, (gsize)width * 4);
+    return (pixels[(gsize)row * width + column] & 0xffffff) == expected;
+}
+
 static int test_real_image_commands(void)
 {
     char *directory = g_dir_make_tmp("nieves-image-test-XXXXXX", NULL);
     char *first = g_build_filename(directory, "first.png", NULL);
     char *second = g_build_filename(directory, "second.png", NULL);
+    g_autofree char *pdf = g_build_filename(directory, "second.pdf", NULL);
+    g_autofree char *converter = g_find_program_in_path("pdftoppm");
     char *log_path = g_build_filename(directory, "log.txt", NULL);
     char *large_log_path = g_build_filename(directory, "large-log.txt", NULL);
     char *bashrc = g_build_filename(directory, ".bashrc_nt", NULL);
@@ -2370,6 +2467,12 @@ static int test_real_image_commands(void)
     if (!gdk_pixbuf_save(pixbuf, first, "png", NULL, NULL)) goto done;
     gdk_pixbuf_fill(pixbuf, 0x0000ffff);
     if (!gdk_pixbuf_save(pixbuf, second, "png", NULL, NULL)) goto done;
+    if (converter) {
+        cairo_surface_t *surface = cairo_pdf_surface_create(pdf, 60, 160);
+        cairo_t *context = cairo_create(surface);
+        cairo_set_source_rgb(context, 0, 0, 1);
+        cairo_paint(context); cairo_show_page(context); cairo_destroy(context); cairo_surface_destroy(surface);
+    }
     for (index = 1; index <= 8000; index++) g_string_append_printf(log, "log-line-%d\n", index);
     if (!g_file_set_contents(log_path, log->str, (gssize)log->len, NULL)) goto done;
     g_string_truncate(log, 0);
@@ -2469,7 +2572,7 @@ static int test_real_image_commands(void)
     vte_terminal_feed_child(test.terminal, "\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r\r", -1);
     if (!wait_for_image_test(&test, 3)) goto done;
     vte_terminal_get_cursor_position(test.terminal, &column, &initial_row);
-    vte_terminal_feed_child(test.terminal, "icat first.png\r", -1);
+    vte_terminal_feed_child(test.terminal, "preview first.png\r", -1);
     if (!wait_for_image_test(&test, 1)) goto done;
     image = terminal_images->data;
     {
@@ -2483,6 +2586,10 @@ static int test_real_image_commands(void)
                  vte_terminal_get_char_height(test.terminal) ||
             picture_bounds.origin.y - terminal_bounds.origin.y != (float)y) {
             g_printerr("La imagen no quedó alineada con la línea siguiente al comando\n");
+            goto done;
+        }
+        if (!preview_pixel(window, overlay, image->picture, 0xff0000)) {
+            g_printerr("preview reservó filas sin pintar la imagen\n");
             goto done;
         }
     }
@@ -2608,6 +2715,13 @@ static int test_real_image_commands(void)
         g_printerr("La limpieza de la ventana esperó al arranque de Bash\n");
         goto done;
     }
+    vte_terminal_feed_child(test.terminal, converter ? "preview second.pdf\r" : "preview second.png\r", -1);
+    if (!wait_for_image_test(&test, 1)) goto done;
+    image = terminal_images->data;
+    if (!preview_pixel(window, overlay, image->picture, 0x0000ff)) {
+        g_printerr("preview no pintó tras borrar el historial: marcador %ld, origen %ld\n", image->row, history_origin);
+        goto done;
+    }
     vte_terminal_set_scrollback_lines(test.terminal, 10000);
     started = g_get_monotonic_time();
     vte_terminal_feed_child(test.terminal,
@@ -2630,6 +2744,7 @@ static int test_real_image_commands(void)
     result = 0;
 done:
     if (result != 0) g_printerr("Falló la prueba integrada de icat y clear\n");
+    g_remove(pdf);
     if (test.spawned) {
         vte_terminal_feed_child(test.terminal, "exit\r", -1);
         if (!wait_for_image_test(&test, 4)) {

@@ -1371,22 +1371,32 @@ static void print_json(const char *root, GPtrArray *detections, GPtrArray *warni
 typedef enum { FRAMEWORK, FRONTEND, BACKEND, RUNTIME, BUILD, OTHER, ENVIRONMENT } ReportSection;
 typedef struct {
     ReportSection section;
-    char *label, *version;
+    char *label, *version, *status;
     GString *notes;
 } ReportRow;
 
 static void report_row_free(gpointer data)
 {
     ReportRow *row = data;
-    g_free(row->label); g_free(row->version); g_string_free(row->notes, TRUE); g_free(row);
+    g_free(row->label); g_free(row->version); g_free(row->status); g_string_free(row->notes, TRUE); g_free(row);
 }
 
-static ReportRow *report_row(GPtrArray *rows, ReportSection section, const char *label, const char *version)
+static ReportRow *report_row(GPtrArray *rows, ReportSection section, const char *label, const char *version, const char *status)
 {
+    g_autofree char *display_label = safe_text(label);
+    g_autofree char *display_version = safe_text(version == NULL ? "—" : *version ? version : "(sin valor)");
+    g_autofree char *display_status = g_ascii_strup(status, -1);
+    for (guint index = 0; index < rows->len; index++) {
+        ReportRow *existing = g_ptr_array_index(rows, index);
+        if (existing->section == section && !strcmp(existing->label, display_label) &&
+            !strcmp(existing->version, display_version) && !strcmp(existing->status, display_status))
+            return existing;
+    }
     ReportRow *row = g_new0(ReportRow, 1);
     row->section = section;
-    row->label = safe_text(label);
-    row->version = safe_text(version == NULL ? "—" : *version ? version : "(sin valor)");
+    row->label = g_steal_pointer(&display_label);
+    row->version = g_steal_pointer(&display_version);
+    row->status = g_steal_pointer(&display_status);
     row->notes = g_string_new(NULL);
     g_ptr_array_add(rows, row);
     return row;
@@ -1403,9 +1413,9 @@ static void report_evidence(ReportRow *row, const char *prefix, const char *path
 static ReportSection section_for(const char *id)
 {
     if (!strcmp(id,"jhipster")) return FRAMEWORK;
-    if (!strcmp(id,"node") || !strcmp(id,"react") || !strcmp(id,"angular")) return FRONTEND;
+    if (!strcmp(id,"react") || !strcmp(id,"angular")) return FRONTEND;
     if (!strcmp(id,"spring-boot")) return BACKEND;
-    if (!strcmp(id,"python")) return RUNTIME;
+    if (!strcmp(id,"python") || !strcmp(id,"node")) return RUNTIME;
     if (!strcmp(id,"java-gradle") || !strcmp(id,"c-make") || !strcmp(id,"java-maven")) return BUILD;
     if (!strcmp(id,"docker-compose")) return ENVIRONMENT;
     return OTHER;
@@ -1427,13 +1437,15 @@ static void collect_rows(GPtrArray *rows, PinfoDetection *det, const char *env, 
     g_autofree char *label = env ? g_strdup_printf("%s / %s", env, det->name) : NULL;
     ReportRow *first = NULL;
     if (!maven || det->declared_version || env || !(find_value(det,"maven.declared") || find_value(det,"maven.default") || find_value(det,"maven.wrapper")))
-        first = report_row(rows, section, label ? label : maven ? "Maven" : det->name, det->declared_version);
+        first = report_row(rows, section, label ? label : maven ? "Maven" : det->name, det->declared_version, "declared");
     ExtractedValue *primary = find_value(det,"java.declared"), *source = find_value(det,"java.source.declared"), *target = find_value(det,"java.target.declared");
     if (det->values) g_ptr_array_sort(det->values, compare_values);
     for (guint index = 0; det->values && index < det->values->len; index++) {
         ExtractedValue *value = g_ptr_array_index(det->values,index);
         ReportSection group = section;
-        const char *name = value->key;
+        const char *separator = strrchr(value->key, '.');
+        g_autofree char *value_name = g_strndup(value->key, separator - value->key);
+        const char *name = value_name;
         ExtractedValue *peer = NULL;
         if (value == primary) {
             gboolean from_source = g_str_has_suffix(value->selector,"source"), from_target = g_str_has_suffix(value->selector,"target");
@@ -1447,10 +1459,10 @@ static void collect_rows(GPtrArray *rows, PinfoDetection *det, const char *env, 
                 (!strcmp(primary->value,value->value) && (!source || !target || !strcmp(source->value,target->value))))) continue;
             name = value == source ? "Java source" : "Java target";
             group = BACKEND;
-        } else if (!strcmp(name,"maven.declared")) { name = "Maven declarado"; group = BUILD; }
-        else if (!strcmp(name,"maven.wrapper")) { name = "Maven Wrapper"; group = BUILD; }
-        else if (!strcmp(name,"maven.default")) { name = "Maven predeterminado"; group = BUILD; }
-        ReportRow *row = report_row(rows, env ? ENVIRONMENT : group, name, value->value);
+        } else if (!strcmp(value->key,"maven.declared")) { name = "Maven declarado"; group = BUILD; }
+        else if (!strcmp(value->key,"maven.wrapper")) { name = "Maven Wrapper"; group = BUILD; }
+        else if (!strcmp(value->key,"maven.default")) { name = "Maven predeterminado"; group = BUILD; }
+        ReportRow *row = report_row(rows, env ? ENVIRONMENT : group, name, value->value, separator + 1);
         if (!first) first = row;
         if (value->compatibility) {
             g_autofree char *range = safe_text(value->compatibility);
@@ -1509,21 +1521,23 @@ static void print_report(const char *root, GPtrArray *detections, guint warnings
         g_autofree char *display = safe_text(base), *path = safe_text(project);
         printf("%s╭─ PROJECT INFO%s  %s%s%s\n   %sROOT%s  %s/\n",heading,reset,title,display,reset,muted,reset,!strcmp(path,"/") ? "" : path);
         GPtrArray *rows = g_hash_table_lookup(projects,project);
-        int names = 0, versions = 0;
-        for (guint index=0; index<rows->len; index++) {
-            ReportRow *row = g_ptr_array_index(rows,index);
-            names=MAX(names,report_width(row->label)); versions=MAX(versions,report_width(row->version));
-        }
         gboolean stack = FALSE;
         for (guint group=0; group<G_N_ELEMENTS(sections); group++) {
             gboolean shown = FALSE;
+            int names = 0, versions = 0;
+            for (guint index=0; index<rows->len; index++) {
+                ReportRow *row = g_ptr_array_index(rows,index);
+                if (row->section != group) continue;
+                names=MIN(26,MAX(names,report_width(row->label)));
+                versions=MIN(20,MAX(versions,report_width(row->version)));
+            }
             for (guint index=0; index<rows->len; index++) {
                 ReportRow *row = g_ptr_array_index(rows,index);
                 if (row->section != group) continue;
                 if (!stack && group != ENVIRONMENT) { printf("\n%sSTACK DECLARADO%s\n",title,reset); stack=TRUE; }
                 if (!shown) { printf("\n%s%s%s\n",heading,sections[group],reset); shown=TRUE; }
-                printf("  %s%s%s%*s  %s%s%s%*s  %sDECLARED%s\n",name,row->label,reset,names-report_width(row->label),"",
-                       white,row->version,reset,versions-report_width(row->version),"",muted,reset);
+                  printf("  %s%s%s%*s  %s%s%s%*s  %s%s%s\n",name,row->label,reset,MAX(0,names-report_width(row->label)),"",
+                      white,row->version,reset,MAX(0,versions-report_width(row->version)),"",muted,row->status,reset);
                 if (row->notes->len) printf("%s%s%s",muted,row->notes->str,reset);
             }
         }

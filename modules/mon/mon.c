@@ -2436,17 +2436,27 @@ static void clear_process_selection(MonView *view)
     view->selected_ended = FALSE;
 }
 
-static void add_wrapped_detail(GPtrArray *details, const char *text, guint width)
+static GString *detail_line(guint indent, const char *color)
 {
     GString *line = g_string_new("┊ ");
-    guint occupied = 2;
+    for (guint index = 0; index < indent; index++) g_string_append_c(line, ' ');
+    if (color != NULL) g_string_append_printf(line, "\033[%sm", theme_ansi_code(color));
+    return line;
+}
+
+static void add_wrapped_detail(GPtrArray *details, const char *text, guint width, gboolean indented, const char *color)
+{
+    guint indent = indented && width >= 7 ? 4 : 0;
+    guint prefix = 2 + indent;
+    GString *line = detail_line(indent, color);
+    guint occupied = prefix;
     const char *position = text;
     width = MAX(width, 3U);
     while (*position) {
         gunichar character = g_utf8_get_char_validated(position, -1);
         const char *next;
         guint cells;
-        if (character == ' ' && occupied > 2) {
+        if (character == ' ' && occupied > prefix) {
             const char *word = position + 1;
             guint word_cells = 0;
             while (*word && *word != ' ') {
@@ -2460,10 +2470,11 @@ static void add_wrapped_detail(GPtrArray *details, const char *text, guint width
                     word = g_utf8_next_char(word);
                 }
             }
-            if (word_cells <= width - 2 && occupied + 1 + word_cells > width) {
+            if (word_cells <= width - prefix && occupied + 1 + word_cells > width) {
+                if (color != NULL) g_string_append(line, "\033[0m");
                 g_ptr_array_add(details, g_string_free(line, FALSE));
-                line = g_string_new("┊ ");
-                occupied = 2;
+                line = detail_line(indent, color);
+                occupied = prefix;
                 position++;
                 continue;
             }
@@ -2475,19 +2486,67 @@ static void add_wrapped_detail(GPtrArray *details, const char *text, guint width
         if (g_unichar_iscntrl(character)) character = ' ';
         cells = g_unichar_iszerowidth(character) || g_unichar_combining_class(character) ? 0 :
                 g_unichar_iswide(character) ? 2 : 1;
-        if (occupied + cells > width && occupied > 2) {
+        if (occupied + cells > width && occupied > prefix) {
+            if (color != NULL) g_string_append(line, "\033[0m");
             g_ptr_array_add(details, g_string_free(line, FALSE));
-            line = g_string_new("┊ ");
-            occupied = 2;
+            line = detail_line(indent, color);
+            occupied = prefix;
         }
         g_string_append_unichar(line, character);
         occupied += cells;
         position = next;
     }
+    if (color != NULL) g_string_append(line, "\033[0m");
     g_ptr_array_add(details, g_string_free(line, FALSE));
 }
 
-static GPtrArray *process_details(const MonView *view, const Process *process, guint width)
+static void add_command_rows(GPtrArray *details, const Process *process, const Theme *theme, guint width)
+{
+    g_auto(GStrv) args = NULL;
+    if (!process->command_quoted || !g_shell_parse_argv(process->command_quoted, NULL, &args, NULL)) {
+        args = g_new0(char *, 2);
+        args[0] = g_strdup(process->command);
+    }
+    const char *bg = theme_ansi_code(theme->mon_command_background);
+    g_autofree char *background = g_str_has_prefix(bg, "38;") ? g_strdup_printf("48%s", bg + 2) :
+        g_strdup_printf("%d", atoi(bg) == 0 ? 49 : atoi(bg) + 10);
+    guint indent = width >= 8 ? 4 : 0;
+    guint capacity = MAX(width, 4U) - 2 - indent, occupied = 0;
+    GString *line = detail_line(indent, NULL);
+    const char *last_color = NULL;
+    for (guint index = 0; args[index]; index++) {
+        g_autofree char *arg = g_utf8_make_valid(*args[index] ? args[index] : "''", -1);
+        for (char *pos = arg; *pos; pos = g_utf8_next_char(pos))
+            if (g_unichar_iscntrl(g_utf8_get_char(pos))) memset(pos, ' ', g_utf8_next_char(pos) - pos);
+        gboolean option = index && arg[0] == '-' && arg[1];
+        const char *equals = option ? strchr(arg, '=') : NULL;
+        gboolean separate = index == 1 || (occupied && occupied + 1 + visible_width(arg) > capacity);
+        for (const char *pos = arg; *pos; pos = g_utf8_next_char(pos)) {
+            gunichar character = g_utf8_get_char(pos);
+            guint cells = g_unichar_iszerowidth(character) ? 0 : g_unichar_iswide(character) ? 2 : 1;
+            if (occupied && (separate || occupied + cells > capacity)) {
+                g_string_append(line, "\033[0m");
+                g_ptr_array_add(details, g_string_free(line, FALSE));
+                line = detail_line(indent, NULL);
+                occupied = 0;
+                last_color = NULL;
+            }
+            separate = FALSE;
+            if (!last_color) g_string_append_printf(line, "\033[%sm", background);
+            if (occupied && pos == arg) { g_string_append_c(line, ' '); occupied++; }
+            const char *color = !index ? theme->mon_command_exe_color :
+                option && (!equals || pos < equals) ? theme->mon_command_option_color : theme->mon_command_value_color;
+            if (color != last_color) g_string_append_printf(line, "\033[%sm", theme_ansi_code(color));
+            last_color = color;
+            g_string_append_unichar(line, character);
+            occupied += cells;
+        }
+    }
+    g_string_append(line, "\033[0m");
+    g_ptr_array_add(details, g_string_free(line, FALSE));
+}
+
+static GPtrArray *process_details(const MonView *view, const Process *process, const Theme *theme, guint width)
 {
     GPtrArray *details = g_ptr_array_new_with_free_func(g_free);
     char *cwd_path = g_build_filename(MON_PROC_ROOT, process->pid, "cwd", NULL);
@@ -2499,14 +2558,10 @@ static GPtrArray *process_details(const MonView *view, const Process *process, g
     long ticks_per_second = sysconf(_SC_CLK_TCK);
     double uptime = uptime_text != NULL ? g_ascii_strtod(uptime_text, NULL) : -1;
     char started[64] = MON_TEXT_UNAVAILABLE;
-    char *metadata;
-    add_wrapped_detail(details, MON_TEXT_ACTIONS, width);
-    for (guint index = 0; index < details->len; index++) {
-        char *line = g_ptr_array_index(details, index);
-        g_ptr_array_index(details, index) = g_strdup_printf("\033[1;36m%s\033[0m", line);
-        g_free(line);
-    }
-    add_wrapped_detail(details, process->command, width);
+    g_autofree char *ident = g_strdup_printf("PROCESS DETAILS · PID %s", process->pid);
+    add_wrapped_detail(details, ident, width, TRUE, NULL);
+    add_wrapped_detail(details, "COMMAND", width, TRUE, NULL);
+    add_command_rows(details, process, theme, width);
     if (ticks_per_second > 0 && uptime >= 0 && isfinite(uptime)) {
         double age = uptime - (double)process->started / ticks_per_second;
         if (age >= 0 && age < (double)G_MAXINT64) {
@@ -2518,22 +2573,25 @@ static GPtrArray *process_details(const MonView *view, const Process *process, g
                          clock, (guint64)age / 3600, ((guint64)age / 60) % 60);
         }
     }
-    metadata = g_strdup_printf(MON_TEXT_PROCESS_METADATA, cwd != NULL ? cwd : MON_TEXT_UNAVAILABLE,
-                               exe != NULL ? exe : MON_TEXT_UNAVAILABLE, started);
-    add_wrapped_detail(details, metadata, width);
+    add_wrapped_detail(details, "PROCESS METADATA", width, FALSE, NULL);
+    const char *labels[] = {"CWD", "EXE", "STARTED", "OPEN","COPY", "PROCESS"};
+    const char *values[] = {cwd, exe, started, MON_TEXT_ACTION_OPEN, MON_TEXT_ACTION_COPY, MON_TEXT_ACTION_CONTROL};
+    for (guint field = 0; field < G_N_ELEMENTS(labels); field++) {
+        g_autofree char *metadata = g_strdup_printf("%-7s  %s", labels[field], values[field] ? values[field] : MON_TEXT_UNAVAILABLE);
+        add_wrapped_detail(details, metadata, width, TRUE, theme->mon_metadata_color);
+    }
     if (view->detailed) {
-        add_wrapped_detail(details, process->ports_denied ? "ports ?" : "ports", width);
+        add_wrapped_detail(details, process->ports_denied ? "ports ?" : "ports", width, TRUE, theme->mon_metadata_color);
         if (process->ports_detail != NULL && process->ports_detail[0] != '\0') {
             char **entries = g_strsplit(process->ports_detail, " · ", -1);
             for (guint index = 0; entries[index] != NULL; index++) {
                 char *entry = g_strconcat("  ", entries[index], NULL);
-                add_wrapped_detail(details, entry, width);
+                add_wrapped_detail(details, entry, width, TRUE, theme->mon_metadata_color);
                 g_free(entry);
             }
             g_strfreev(entries);
         }
     }
-    g_free(metadata);
     g_free(cwd); g_free(exe); g_free(cwd_path); g_free(exe_path);
     g_free(uptime_path); g_free(uptime_text);
     return details;
@@ -2679,7 +2737,7 @@ static void add_mock_processes(GPtrArray *lines, MonView *view, const Theme *the
         g_array_append_val(view->process_row_indices, index);
         if (view->expanded && view->selected_pid != NULL && process->started == view->selected_started &&
             strcmp(process->pid, view->selected_pid) == 0) {
-            GPtrArray *details = process_details(view, process, width);
+            GPtrArray *details = process_details(view, process, theme, width);
             view->detail_offset = MIN(view->detail_offset, details->len ? details->len - 1 : 0);
             for (guint detail = view->detail_offset; detail < details->len && view->process_row_indices->len < maximum; detail++) {
                 guint no_process = G_MAXUINT;

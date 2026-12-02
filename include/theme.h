@@ -51,6 +51,11 @@ typedef struct {
     int ls_bold;
     char module_color[THEME_COLOR_LENGTH];
     char mon_label_color[THEME_COLOR_LENGTH];
+    char mon_command_background[THEME_COLOR_LENGTH];
+    char mon_command_exe_color[THEME_COLOR_LENGTH];
+    char mon_command_option_color[THEME_COLOR_LENGTH];
+    char mon_command_value_color[THEME_COLOR_LENGTH];
+    char mon_metadata_color[THEME_COLOR_LENGTH];
     char mon_ok_color[THEME_COLOR_LENGTH];
     char mon_warn_color[THEME_COLOR_LENGTH];
     char mon_crit_color[THEME_COLOR_LENGTH];

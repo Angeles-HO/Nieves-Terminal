@@ -33,13 +33,31 @@ class CompletionTests(unittest.TestCase):
         for name in ("caf\u00e9", "caf\u00ea"):
             (self.directory / name).touch()
         (self.directory / "photos").mkdir()
+        applications = self.directory / ".local/share/applications"
+        applications.mkdir(parents=True)
+        manager = self.bin_directory / "file-manager"
+        manager.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$HOME/opened-directories"\n'
+                   'printf "file-manager stdout\\n"\nprintf "file-manager stderr\\n" >&2\n', encoding="utf-8")
+        manager.chmod(0o755)
+        (applications / "test-file-manager.desktop").write_text(
+            f"[Desktop Entry]\nType=Application\nName=Test File Manager\nExec={manager} %u\n"
+            "MimeType=inode/directory;\n", encoding="utf-8"
+        )
+        (applications / "mimeapps.list").write_text(
+            "[Default Applications]\ninode/directory=test-file-manager.desktop;\n", encoding="utf-8"
+        )
         (self.directory / ".nieves_history").write_text(
             "icat photo-secret.png\ndemo historical command\n", encoding="utf-8"
+        )
+        (self.directory / "theme.conf").write_text(
+            (ROOT / "theme.conf").read_text(encoding="utf-8").replace("git_show_dirty=true", "git_show_dirty=false"),
+            encoding="utf-8",
         )
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 200, 1600, 480))
         environment = os.environ.copy()
         environment.pop("XDG_CONFIG_HOME", None)
+        environment.pop("XDG_DATA_HOME", None)
         environment.pop("XDG_STATE_HOME", None)
         environment.pop("NIEVES_PROFILE", None)
         environment.update(HOME=str(self.directory), PATH=str(self.bin_directory), EDITOR="/bin/true")
@@ -111,6 +129,91 @@ class CompletionTests(unittest.TestCase):
         self.assertIn(os.fsencode(spaced), output)
         output = ANSI.sub(b"", self.send(b"/bin/pwd\r"))
         self.assertIn(os.fsencode(spaced), output)
+
+    def test_z_interactive_arrows_enter_and_escape(self):
+        self.send(b"cd photos\r")
+        self.send(b"cd ..\r")
+        output = self.send(b"z\r")
+        self.assertIn(b"1/2", output)
+        self.assertIn(b"\x1b[7m> 1  " + os.fsencode(self.directory), output)
+        self.assertIn(b"  2  " + os.fsencode(self.directory / "photos"), output)
+        output = self.send(b"\x1b[B")
+        self.assertIn(b"2/2", output)
+        self.assertIn(b"\x1b[7m> 2  " + os.fsencode(self.directory / "photos"), output)
+        self.assertIn(b"1/2", self.send(b"\x1b[A"))
+        self.send(b"\x1b")
+        self.assertEqual(os.readlink(f"/proc/{self.process.pid}/cwd"), str(self.directory))
+        visits = self.directory / ".local/state/nieves-terminal/directories"
+        history_before = visits.read_bytes()
+        self.send(b"z --interactive\r")
+        output = self.send(b"\x1b[B\r")
+        self.assertNotIn(b"file-manager stdout", output)
+        self.assertNotIn(b"file-manager stderr", output)
+        self.assertNotIn(b"\x1b[?1049l", output)
+        self.assertIn(b"2/2", output)
+        self.assertEqual(os.readlink(f"/proc/{self.process.pid}/cwd"), str(self.directory))
+        self.assertEqual(visits.read_bytes(), history_before)
+        opened = self.directory / "opened-directories"
+        self.assertEqual(opened.read_text(encoding="utf-8").splitlines(), [str(self.directory / "photos")])
+        self.assertIn(b"1/2", self.send(b"\x1b[A"))
+        output = self.send(b"\r")
+        self.assertNotIn(b"\x1b[?1049l", output)
+        self.assertEqual(opened.read_text(encoding="utf-8").splitlines(),
+                 [str(self.directory / "photos"), str(self.directory)])
+        self.assertIn(b"\x1b[?1049l", self.send(b"q"))
+        output = self.send(b"z 2\r")
+        self.assertNotIn(b"file-manager stdout", output)
+        self.assertNotIn(b"file-manager stderr", output)
+        self.assertEqual(os.readlink(f"/proc/{self.process.pid}/cwd"), str(self.directory / "photos"))
+        self.assertEqual(opened.read_text(encoding="utf-8").splitlines(),
+                 [str(self.directory / "photos"), str(self.directory)])
+        self.assertIn("número fuera de la lista".encode(), self.send(b"z 99\r"))
+
+    def test_z_interactive_scrolls_within_terminal(self):
+        visits = self.directory / ".local/state/nieves-terminal/directories"
+        visits.parent.mkdir(parents=True)
+        paths = [self.directory / f"project-{index:02}" for index in range(12)]
+        visits.write_text("".join(f"{int(time.time())} {base64.b64encode(os.fsencode(path)).decode()}\n"
+                                  for path in paths), encoding="ascii")
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", 6, 80, 0, 0))
+        output = self.send(b"z\r")
+        self.assertIn(b"project-00", output)
+        self.assertNotIn(b"project-04", output)
+        for _ in range(5):
+            output = self.send(b"\x1b[B")
+        self.assertIn(b"6/12", output)
+        self.assertIn(b"\x1b[7m> 6", output)
+        self.assertIn(b"project-05", output)
+        self.assertNotIn(b"project-00", output)
+        self.send(b"\x1b")
+
+    def test_z_without_terminal_lists_without_opening(self):
+        visits = self.directory / ".local/state/nieves-terminal/directories"
+        visits.parent.mkdir(parents=True)
+        encoded = base64.b64encode(os.fsencode(self.directory / "photos")).decode()
+        visits.write_text(f"{int(time.time())} {encoded}\n", encoding="ascii")
+        environment = os.environ.copy()
+        for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "NIEVES_PROFILE"):
+            environment.pop(name, None)
+        environment.update(HOME=str(self.directory), PATH=str(self.bin_directory))
+        result = subprocess.run([str(ROOT / "build/nieves-shell")], cwd=self.directory,
+                                env=environment, input=b"z\n", capture_output=True, timeout=5, check=True)
+        self.assertIn(os.fsencode(self.directory / "photos"), result.stdout)
+        self.assertFalse((self.directory / "opened-directories").exists())
+
+    def test_z_reports_unavailable_file_manager(self):
+        visits = self.directory / ".local/state/nieves-terminal/directories"
+        visits.parent.mkdir(parents=True)
+        encoded = base64.b64encode(os.fsencode(self.directory / "photos")).decode()
+        visits.write_text(f"{int(time.time())} {encoded}\n", encoding="ascii")
+        (self.bin_directory / "file-manager").unlink()
+        self.send(b"z\r")
+        output = self.send(b"\r")
+        self.assertIn(b"z: no hay un administrador de archivos predeterminado disponible", output)
+        self.assertNotIn(b"\x1b[?1049l", output)
+        output = self.send(b"q")
+        self.assertIn(b"\x1b]133;D;1\x07", output)
+        self.assertEqual(os.readlink(f"/proc/{self.process.pid}/cwd"), str(self.directory))
 
     def test_cd_option_terminator(self):
         target = self.directory / "-l"
@@ -186,7 +289,7 @@ class CompletionTests(unittest.TestCase):
         visits.write_text(expired + recent + expired, encoding="ascii")
         self.assertIn(b"\x1b]133;D;0\x07", self.send(b"z -h\r"))
         self.assertEqual(visits.read_text(encoding="ascii"), expired + recent + expired)
-        output = ANSI.sub(b"", self.send(b"z\r"))
+        output = ANSI.sub(b"", self.send(b"z -l\r"))
         self.assertEqual(visits.read_text(encoding="ascii"), recent)
         self.assertIn(b"1  (1 visita)  " + os.fsencode(target), output)
         self.assertIn(b"\x1b]133;D;0\x07", self.send(b"z 1\r"))
@@ -777,7 +880,7 @@ class CompletionTests(unittest.TestCase):
         self.assertIn(b"/bin/echo PASTE_EXECUTED", ANSI.sub(b"", output))
         self.assertNotIn(b"\x1b[?2004l", output)
         output = self.send(b"\r")
-        self.assertIn(b"\x1b[?2004lPASTE_EXECUTED\r\n", output)
+        self.assertIn(b"\x1b[?2004lPASTE_EXECUTED\r\n", ANSI.sub(b"", output))
 
     def test_multiline_paste_becomes_one_editable_line(self):
         self.send(b"/bin/echo tail\x1b[D\x1b[D\x1b[D\x1b[D")
@@ -785,29 +888,31 @@ class CompletionTests(unittest.TestCase):
         self.assertIn(b"/bin/echo hello world againtail", ANSI.sub(b"", output))
         self.assertNotIn(b"\x1b[?2004l", output)
         output = self.send(b"\r")
-        self.assertIn(b"\x1b[?2004lhello world againtail\r\n", output)
+        self.assertIn(b"\x1b[?2004lhello world againtail\r\n", ANSI.sub(b"", output))
 
     def test_pasted_control_characters_do_not_interrupt(self):
         output = self.send(b"\x1b[200~/bin/echo safe\x03text\n\x1b[201~")
         self.assertNotIn(b"^C", output)
         self.assertIn(b"/bin/echo safetext", ANSI.sub(b"", output))
         output = self.send(b"\r")
-        self.assertIn(b"\x1b[?2004lsafetext\r\n", output)
+        self.assertIn(b"\x1b[?2004lsafetext\r\n", ANSI.sub(b"", output))
 
     def test_clear_notifies_graphical_image_layer_only_on_success(self):
         (self.bin_directory / "clear").symlink_to("/usr/bin/true")
         environment = os.environ.copy()
         environment.pop("XDG_CONFIG_HOME", None)
         environment.update(HOME=str(self.directory), PATH=str(self.bin_directory),
-                           NIEVES_IMAGE_SOCKET="/tmp/nieves-test.sock")
+                           NIEVES_APP_SOCKET=str(self.directory / "missing-instance.sock"),
+                           NIEVES_TAB_ID="00000000-0000-0000-0000-000000000001")
         master, slave = pty.openpty()
         try:
             process = subprocess.Popen(
                 [str(ROOT / "build/nieves-shell")], cwd=self.directory,
                 env=environment, stdin=subprocess.PIPE, stdout=slave, stderr=slave,
             )
-            process.communicate(b"clear\n")
+            process.communicate(b"clear\n", timeout=3)
             self.assertEqual(process.returncode, 0)
+            self.assertTrue(select.select([master], [], [], 1)[0], "clear no emitió el marcador gráfico")
             self.assertIn(b"\x1b]2;NIEVES_CLEAR_", os.read(master, 65536))
             (self.bin_directory / "clear").unlink()
             (self.bin_directory / "clear").symlink_to("/usr/bin/false")
@@ -816,18 +921,19 @@ class CompletionTests(unittest.TestCase):
                 env=environment, stdin=subprocess.PIPE, stdout=slave,
                 stderr=subprocess.DEVNULL,
             )
-            process.communicate(b"clear\n")
-            self.assertEqual(process.returncode, 0)
+            process.communicate(b"clear\n", timeout=3)
+            self.assertEqual(process.returncode, 1)
             self.assertFalse(select.select([master], [], [], 0.1)[0])
             (self.bin_directory / "clear").unlink()
             (self.bin_directory / "clear").symlink_to("/usr/bin/true")
-            environment.pop("NIEVES_IMAGE_SOCKET")
+            environment.pop("NIEVES_APP_SOCKET")
+            environment.pop("NIEVES_TAB_ID")
             process = subprocess.Popen(
                 [str(ROOT / "build/nieves-shell")], cwd=self.directory,
                 env=environment, stdin=subprocess.PIPE, stdout=slave,
                 stderr=subprocess.DEVNULL,
             )
-            process.communicate(b"clear\n")
+            process.communicate(b"clear\n", timeout=3)
             self.assertEqual(process.returncode, 0)
             self.assertFalse(select.select([master], [], [], 0.1)[0])
         finally:
@@ -1022,7 +1128,10 @@ class LsColorTests(unittest.TestCase):
         target = self.directory / "other.conf"
         target.write_text("sin cambios", encoding="utf-8")
         (config / "aliases.conf").symlink_to(target)
-        result = self.run_shell('alias -c prueba "/bin/echo no"')
+        result = subprocess.run([str(ROOT / "build/nieves-shell")], cwd=self.directory,
+                    env=self.environment, input='alias -c prueba "/bin/echo no"\n',
+                    text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
         self.assertIn("no es un archivo regular", result.stderr)
         self.assertEqual(target.read_text(encoding="utf-8"), "sin cambios")
         (config / "aliases.conf").unlink()
@@ -1303,7 +1412,7 @@ class LsColorTests(unittest.TestCase):
 
     def test_long_lines_are_skipped_without_affecting_following_options(self):
         (self.directory / "theme.conf").write_text(
-            "#" + "x" * 600 + "\nls_directory_color=green\n", encoding="utf-8"
+            "#" + "x" * 5000 + "\nls_directory_color=green\n", encoding="utf-8"
         )
         result = self.run_shell("/usr/bin/printenv LS_COLORS")
         self.assertIn("theme.conf:1: línea demasiado larga", result.stderr)

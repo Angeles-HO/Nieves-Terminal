@@ -86,7 +86,9 @@ Los comandos que interactúan con la ventana de Nieves usan `NIEVES_APP_SOCKET` 
 
 ## z
 
-La shell registra los cambios de directorio interactivos exitosos hechos con `cd ruta` y los saltos exitosos con `z`, junto con la fecha. `z` o `z -l` lista el historial ordenado por frecuencia, indicando por separado el número de entrada y las visitas. `z 1h` o `z -l 1h` filtra la última hora; también admite minutos (`m`), días (`d`) o semanas (`w`), aunque solo se conservan las últimas 24 horas.
+La shell registra los cambios de directorio interactivos exitosos hechos con `cd ruta` y los saltos exitosos con `z`, junto con la fecha. `z -l` lista el historial ordenado por frecuencia, indicando por separado el número de entrada y las visitas. `z 1h` o `z -l 1h` filtra la última hora; también admite minutos (`m`), días (`d`) o semanas (`w`), aunque solo se conservan las últimas 24 horas.
+
+En una terminal, `z` sin argumentos muestra el selector de directorios: ↑ y ↓ recorren la lista, Enter abre el seleccionado en el administrador de archivos sin cerrar el selector ni cambiar la ruta de la terminal, y `q` o Esc salen. `z número` cambia la ruta de la terminal al directorio indicado en la última lista, sin abrir el administrador de archivos. Si la entrada o la salida no son una terminal, `z` muestra la lista sin esperar teclas. `z --interactive` sigue disponible para solicitar explícitamente el selector.
 
 `z 1` cambia al primer directorio de la última lista mostrada, incluso si era una lista filtrada, siempre que tenga alguna visita vigente. Antes de mostrar una lista, el número se aplica al historial completo. `z texto` cambia al directorio existente más frecuente que coincida de forma difusa; usa `z -- 123` para buscar texto numérico o `z -- -texto` para texto que empiece por `-`. El salto todavía usa frecuencia, no una puntuación de frecency. Consulta `z -h` o `z --help` para ver la ayuda.
 
@@ -126,7 +128,7 @@ Los alias de Nieves son independientes de los de Bash y se guardan en la configu
 
 Detecta JHipster, Maven, Gradle, Node.js, React, Angular, Spring Boot en Maven, Python, Make/CMake y Docker Compose mediante reglas INI. Agrupa los resultados por directorio de proyecto y muestra las versiones encontradas sin ejecutar scripts del proyecto.
 
-El informe de texto identifica cada proyecto por nombre y raíz relativa. Muestra solo las categorías con hallazgos; las declaraciones dentro de `.devcontainer` pertenecen al entorno de desarrollo del proyecto padre. Las columnas indican componente, versión y estado. `DECLARED` significa que hay evidencia en un manifiesto, no que la herramienta esté instalada; `—` indica que no se extrajo una versión. El requisito de JDK es un rango derivado, no una prueba del entorno.
+El informe de texto identifica cada proyecto por nombre y raíz relativa. Muestra solo las categorías con hallazgos; Node.js y Python aparecen en runtime, y las declaraciones dentro de `.devcontainer` pertenecen al entorno de desarrollo del proyecto padre. Agrupa las filas con el mismo componente, versión y tipo; `-v` conserva todas sus evidencias. Las columnas indican componente, versión y tipo: `DECLARED` corresponde a una declaración, `DEFAULT` a un valor predeterminado, `WRAPPER` a un wrapper y `EFFECTIVE` a un valor marcado así por la regla. Ninguno verifica la herramienta instalada; `—` indica que no se extrajo una versión. El requisito de JDK es un rango derivado, no una prueba del entorno.
 
 La validación de dependencias permanece en `PENDING`. Los estados `DETECTED` (encontrado en el entorno), `VALID` (compatibilidad comprobada) y `MISSING` (ausencia comprobada) se reservan para verificaciones reales; no se infieren de archivos. El resumen cuenta detecciones, no archivos únicos: un mismo manifiesto puede declarar varias tecnologías. La paleta Obsidian Mono solo se usa en una terminal con color y se desactiva con `NO_COLOR`. Para automatización, usar `--json`; para ubicar la declaración, `-v`.
 

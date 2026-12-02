@@ -338,6 +338,11 @@ void theme_load(Theme *theme, const char *path)
     theme->ls_bold = 0;
     snprintf(theme->module_color, sizeof(theme->module_color), "%s", "cyan");
     snprintf(theme->mon_label_color, sizeof(theme->mon_label_color), "%s", "cyan");
+    set_color(theme->mon_command_background, "#24282E");
+    set_color(theme->mon_command_exe_color, "#FFFFFF");
+    set_color(theme->mon_command_option_color, "#9FAFC4");
+    set_color(theme->mon_command_value_color, "#D3D7DD");
+    set_color(theme->mon_metadata_color, "#D3D7DD");
     snprintf(theme->mon_ok_color, sizeof(theme->mon_ok_color), "%s", "green");
     snprintf(theme->mon_warn_color, sizeof(theme->mon_warn_color), "%s", "yellow");
     snprintf(theme->mon_crit_color, sizeof(theme->mon_crit_color), "%s", "red");
@@ -567,6 +572,16 @@ void theme_load(Theme *theme, const char *path)
             set_color(theme->module_color, value);
         } else if (strcmp(key, "mon_label_color") == 0) {
             set_color(theme->mon_label_color, value);
+        } else if (strcmp(key, "mon_command_background") == 0) {
+            set_color(theme->mon_command_background, value);
+        } else if (strcmp(key, "mon_command_exe_color") == 0) {
+            set_color(theme->mon_command_exe_color, value);
+        } else if (strcmp(key, "mon_command_option_color") == 0) {
+            set_color(theme->mon_command_option_color, value);
+        } else if (strcmp(key, "mon_command_value_color") == 0) {
+            set_color(theme->mon_command_value_color, value);
+        } else if (strcmp(key, "mon_metadata_color") == 0) {
+            set_color(theme->mon_metadata_color, value);
         } else if (strcmp(key, "mon_ok_color") == 0) {
             set_color(theme->mon_ok_color, value);
         } else if (strcmp(key, "mon_warn_color") == 0) {
@@ -692,6 +707,8 @@ static int write_profile(const Theme *theme, const char *name, int replace)
                 "ls_broken_symlink_color=%s\nls_executable_color=%s\n"
                 "ls_archive_color=%s\nls_old_color=%s\nls_font_weight=%s\n"
                 "module_color=%s\nmon_label_color=%s\nmon_ok_color=%s\nmon_warn_color=%s\nmon_crit_color=%s\n"
+                "mon_command_background=%s\nmon_command_exe_color=%s\nmon_command_option_color=%s\nmon_command_value_color=%s\n"
+                "mon_metadata_color=%s\n"
                 "normal_text_color=%s\nterminal_background=%s\n"
                 "normal_text_font_family=%s\nnormal_text_font_weight=%s\n"
                 "normal_text_font_size=%d\nsection_font_height=%d\nwindow_width=%d\nwindow_height=%d\n"
@@ -710,7 +727,10 @@ static int write_profile(const Theme *theme, const char *name, int replace)
                 theme->ls_broken_symlink_color, theme->ls_executable_color,
                 theme->ls_archive_color, theme->ls_old_color, theme->ls_bold ? "bold" : "normal",
                 theme->module_color, theme->mon_label_color, theme->mon_ok_color,
-                theme->mon_warn_color, theme->mon_crit_color, theme->terminal_foreground, theme->terminal_background,
+                theme->mon_warn_color, theme->mon_crit_color, theme->mon_command_background,
+                theme->mon_command_exe_color, theme->mon_command_option_color, theme->mon_command_value_color,
+                theme->mon_metadata_color,
+                theme->terminal_foreground, theme->terminal_background,
                 theme->font_family, theme->font_bold ? "bold" : "normal",
                 theme->font_size, theme->section_font_height, theme->window_width, theme->window_height,
                 theme->window_opacity);
