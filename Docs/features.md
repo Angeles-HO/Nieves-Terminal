@@ -242,6 +242,8 @@ Esta alternativa no carga las funciones ni variables definidas exclusivamente en
 
 ## Módulos
 
-Los comandos internos `icat`, `alias` y `mon` están registrados en [modules/registry.c](../modules/registry.c). El registro relaciona cada nombre con su función y su descripción para `help` y el autocompletado. `icat` se implementa en [modules/icat/icat.c](../modules/icat/icat.c), `alias` en [src/shell/aliases.c](../src/shell/aliases.c) y `mon` en [modules/mon/mon.c](../modules/mon/mon.c).
+Los comandos internos `icat`, `preview`, `alias`, `mon`, `killport`, `fnote`, `pinfo`, `req`, `ts`, `todo` y `wallpaper` están registrados en [modules/registry.c](../modules/registry.c). El registro relaciona cada nombre con su función y su descripción para `help` y el autocompletado. `icat` se implementa en [modules/icat/icat.c](../modules/icat/icat.c), `alias` en [src/shell/aliases.c](../src/shell/aliases.c) y `mon` en [modules/mon/mon.c](../modules/mon/mon.c).
 
 El registro y las fuentes se compilan junto con la shell mediante el [Makefile](../Makefile); no hay carga dinámica ni instalación de módulos en tiempo de ejecución. Para añadir un comando interno hay que implementar su función, declararla en [include/cmd.h](../include/cmd.h), registrarla y añadir su fuente al Makefile cuando corresponda.
+
+La shell también despacha `nex` e `iav`, implementados en Python en [modules/fm](../modules/fm) y [modules/iav](../modules/iav). Nex inicia `iav` como proceso embebido para reproducir medios; en una ventana de Nieves, los fotogramas se entregan a la GUI mediante el socket privado de la pestaña. Sus opciones y controles se describen en [Comandos](commands.md#iav).

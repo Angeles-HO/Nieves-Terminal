@@ -95,9 +95,21 @@ make test-core
 
 Este target ejecuta las suites de consola, PTY, red local, Nex, `iav` y catálogo. Necesita Linux con `/proc` visible, sockets Unix y loopback IPv4 disponibles; los fallos no se convierten automáticamente en omisiones. La prueba opcional de 100000 archivos se activa con `NEX_TEST_SCALE=1 make test-fm`.
 
+Antes de una versión importante, mide la prueba de escala por separado:
+
+```sh
+NEX_TEST_SCALE=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/time -v /usr/bin/python3 -m unittest -v tests.test_fm.NexTests.test_large_directory
+```
+
+Referencia del 3 de diciembre de 2026: 6,08 s y 62720 KiB de RSS máximo, Linux 7.0.0-44 x86_64, Python 3.12.3 y archivos temporales en ext4; commit base `737878f` con cambios locales sin commit. Se ejecutaron pruebas gráficas al mismo tiempo, por lo que es una referencia bajo carga concurrente. La medición incluye creación y limpieza de archivos; el RSS de `time` no representa la suma simultánea de memoria de todos los procesos.
+
+Para ejecutar suites individuales o gráficas:
+
 ```sh
 make test-prompt
 make test-mon
+make test-iav
+make test-fm
 make test-image-overlay
 make test-fnote
 make test-fnote-gui
@@ -107,7 +119,7 @@ make asan
 
 `make asan` compila en `build-asan` y ejecuta las pruebas C y de shell con AddressSanitizer y LeakSanitizer; no incluye las pruebas gráficas.
 
-La prueba gráfica requiere una pantalla disponible; sin ella puede omitirse. Para ejecutar específicamente el ciclo de vida de pestañas con Xvfb instalado:
+Las pruebas gráficas requieren una pantalla disponible. `test-fnote-gui` y `test-fm-gui` muestran `SKIP` si no hay pantalla; una omisión no equivale a una prueba aprobada. Para ejecutar específicamente el ciclo de vida de pestañas con Xvfb y D-Bus instalados:
 
 ```sh
 G_DEBUG=fatal-criticals NIEVES_TEST_TABS_ONLY=1 xvfb-run -a make test-image-overlay

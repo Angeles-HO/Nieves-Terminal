@@ -51,22 +51,22 @@ Las formas retiradas devuelven el código 2 e indican su sustitución, sin aplic
 
 Para reemplazar un alias existente con `alias -c`, añade `--force`.
 
-## Propuestas para implementar
+## Funciones implementadas
 
 ### Monitoreo
 
-- [`mon port`](#mon) - puertos, proceso dueño y tráfico TCP aproximado por puerto; contadores UDP no disponibles [x]
-- [`mon net`](#mon) - interfaces, ancho de banda, conexiones TCP establecidas y errores [x]
-- [`mon disk`](#mon) - I/O por disco, uso, inodos y latencia [x]
-- [`mon temp`](#mon) - sensores, temperatura, batería y ventiladores [x]
+- [`mon port`](#mon) - puertos, proceso dueño y tráfico TCP aproximado por puerto; contadores UDP no disponibles
+- [`mon net`](#mon) - interfaces, ancho de banda, conexiones TCP establecidas y errores
+- [`mon disk`](#mon) - I/O por disco, uso, inodos y latencia
+- [`mon temp`](#mon) - sensores, temperatura, batería y ventiladores
 
 ### Seguridad y protección
 
-- [`killport`](#killport) - envía SIGTERM al dueño identificable de un puerto, con confirmación [x]
+- [`killport`](#killport) - envía SIGTERM al dueño identificable de un puerto, con confirmación
 
 ### Comandos existentes
 
-- [`alias -e`](#alias) - edita el comando de un alias en `$EDITOR` [x]
+- [`alias -e`](#alias) - edita el comando de un alias en `$EDITOR`
 
 ## Comandos básicos
 
