@@ -147,4 +147,4 @@ Ejecuta tres rondas en una aplicación: dos ventanas con cuatro grupos cada una,
 
 ## Licencia
 
-El proyecto indica que usa la licencia MIT, pero actualmente no incluye un archivo LICENSE en la raíz del repositorio.
+El código del proyecto se distribuye bajo la [licencia MIT](LICENSE). Las fuentes de iconos incluidas tienen sus propias [licencias](share/nieves-terminal/fonts/LICENSES/).
