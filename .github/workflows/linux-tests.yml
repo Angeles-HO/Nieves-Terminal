@@ -1,0 +1,34 @@
+name: Linux tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      XDG_CONFIG_HOME: ${{ runner.temp }}/nieves-config
+      GTK_A11Y: none
+      GIO_USE_VFS: local
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgtk-4-dev libvte-2.91-gtk4-dev libgtksourceview-5-dev libgdk-pixbuf-2.0-dev libglib2.0-dev libpcre2-dev libsoup-3.0-dev libjson-glib-dev libfontconfig1-dev libx11-dev python3-gi python3-cairo gir1.2-gtk-4.0 gir1.2-gdkpixbuf-2.0 gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-tools ffmpeg poppler-utils fontconfig fonts-dejavu-core xvfb xauth dbus
+      - name: Check dependencies
+        run: ./scripts/check-dependencies.sh
+      - name: Build
+        run: make all
+      - name: Test console and local sockets
+        run: make test-core
+      - name: Test graphical integration
+        env:
+          G_DEBUG: fatal-criticals
+          GDK_BACKEND: x11
+        run: |
+          make build/test-fnote-gui
+          xvfb-run -a ./build/test-fnote-gui

@@ -90,6 +90,12 @@ Al guardar archivos abiertos, el editor compara el contenido en disco con la ver
 Desde la raíz del proyecto:
 
 ```sh
+make test-core
+```
+
+Este target ejecuta las suites de consola, PTY, red local, Nex, `iav` y catálogo. Necesita Linux con `/proc` visible, sockets Unix y loopback IPv4 disponibles; los fallos no se convierten automáticamente en omisiones. La prueba opcional de 100000 archivos se activa con `NEX_TEST_SCALE=1 make test-fm`.
+
+```sh
 make test-prompt
 make test-mon
 make test-image-overlay

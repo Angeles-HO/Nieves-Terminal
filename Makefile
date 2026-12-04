@@ -22,7 +22,7 @@ SHELL_OBJECTS := $(SHELL_SOURCES:%.c=$(BUILD_DIR)/%.o)
 
 TEST_TARGETS := test-image-overlay test-image-instance-isolation test-floating test-performance test-vte-glow-probe test-prompt test-mon test-fnote test-fnote-gui test-fm test-fm-gui test-iav test-pinfo test-window-process test-req test-todo test-ts test-python test-catalog
 
-.PHONY: all gui shell install run run-shell check $(TEST_TARGETS) asan clean
+.PHONY: all gui shell install run run-shell check test-core $(TEST_TARGETS) asan clean
 
 $(TEST_TARGETS): export PYTHONDONTWRITEBYTECODE := 1
 $(TEST_TARGETS): export NIEVES_TEST_SHELL := $(abspath $(SHELL_TARGET))
@@ -55,10 +55,10 @@ install-fm:
 	install -m 644 share/nieves-terminal/fonts/*.ttf "$(DESTDIR)$(PREFIX)/share/nieves-terminal/fonts/"
 	install -m 644 share/nieves-terminal/fonts/LICENSES/* "$(DESTDIR)$(PREFIX)/share/nieves-terminal/fonts/LICENSES/"
 	install -d "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/modules/fm" "$(DESTDIR)$(PREFIX)/share/nieves-terminal/fm" "$(DESTDIR)$(PREFIX)/bin"
-	install -m 755 modules/fm/fm "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/modules/fm/"
-	install -m 644 modules/fm/*.py "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/modules/fm/"
 	install -d "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/modules/iav"
 	install -m 644 modules/iav/*.py "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/modules/iav/"
+	install -m 755 modules/fm/fm "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/modules/fm/"
+	install -m 644 modules/fm/*.py "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/modules/fm/"
 	install -m 644 share/nieves-terminal/fm/icons.ini "$(DESTDIR)$(PREFIX)/share/nieves-terminal/fm/"
 	ln -sfn ../lib/nieves-terminal/modules/fm/fm "$(DESTDIR)$(PREFIX)/bin/nex"
 	@if test "$$(readlink -- "$(DESTDIR)$(PREFIX)/bin/fm")" = ../lib/nieves-terminal/modules/fm/fm; then rm -- "$(DESTDIR)$(PREFIX)/bin/fm"; fi
@@ -181,6 +181,8 @@ test-catalog: $(SHELL_TARGET)
 	./$(BUILD_DIR)/test-catalog
 
 check: test-catalog
+
+test-core: test-prompt test-mon test-fnote test-pinfo test-req test-todo test-ts test-python test-fm test-iav test-catalog
 
 asan:
 		ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 $(MAKE) -k BUILD_DIR=build-asan CFLAGS="$(CFLAGS) -O1 -g -fsanitize=address -fno-omit-frame-pointer" test-prompt test-mon test-fnote test-req test-todo test-ts
