@@ -10,11 +10,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      XDG_CONFIG_HOME: ${{ runner.temp }}/nieves-config
       GTK_A11Y: none
       GIO_USE_VFS: local
     steps:
       - uses: actions/checkout@v4
+      - name: Isolate configuration
+        run: echo "XDG_CONFIG_HOME=$RUNNER_TEMP/nieves-config" >> "$GITHUB_ENV"
       - name: Install dependencies
         run: |
           sudo apt-get update
