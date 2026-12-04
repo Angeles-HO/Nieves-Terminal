@@ -319,6 +319,7 @@ struct Note {
     gboolean editor_preview;
     char *file_etag;
     char *note_etag;
+    char *file_checksum;
     GFileMonitor *capture_monitor;
     gboolean capture_loading;
     gboolean capturing;
@@ -1683,7 +1684,7 @@ static gboolean editor_highlight_allowed(gsize length, gsize longest)
 
 typedef struct {
     GtkWidget *caller;
-    char *path, *text, *etag, *cwd, *preview_error;
+    char *path, *text, *etag, *checksum, *cwd, *preview_error;
     guint64 line;
     gsize length, longest, max_bytes, max_line;
     gboolean is_note, is_rest, new_file, preview, fallback, prefer_external;
@@ -1697,6 +1698,7 @@ static void editor_load_free(gpointer data)
     g_free(load->path);
     g_free(load->text);
     g_free(load->etag);
+    g_free(load->checksum);
     g_free(load->cwd);
     g_free(load->preview_error);
     g_free(load);
@@ -1740,6 +1742,7 @@ static gboolean editor_read_snapshot(EditorLoad *load)
     if (load->longest > load->max_line) goto done;
     load->text[load->length] = '\0';
     load->etag = g_strdup(g_file_info_get_etag(info));
+    load->checksum = g_compute_checksum_for_data(G_CHECKSUM_SHA256, (const guchar *)load->text, load->length);
     valid = TRUE;
 done:
     close(descriptor);
@@ -1810,6 +1813,7 @@ static void editor_analyze(GTask *task, gpointer source, gpointer data, GCancell
     if (!valid && !load->preview && fnote_editor_analyze(load->path, &load->analysis, NULL)) {
         g_clear_pointer(&load->text, g_free);
         g_clear_pointer(&load->etag, g_free);
+        g_clear_pointer(&load->checksum, g_free);
         load->preview = load->fallback = TRUE;
         load->is_note = FALSE;
         load->is_rest = FALSE;
@@ -1897,6 +1901,7 @@ static void editor_analyzed(GObject *source, GAsyncResult *result, gpointer data
     note->editor_preview = load->preview;
     if (load->is_note || load->is_rest) note->note_etag = g_strdup(load->etag);
     else if (!load->preview) note->file_etag = g_strdup(load->etag);
+    note->file_checksum = g_strdup(load->checksum);
     note->new_file = load->new_file;
     note->editor_loading = note->capture_loading = TRUE;
     gtk_text_view_set_editable(GTK_TEXT_VIEW(note->view), FALSE);
@@ -3692,6 +3697,7 @@ static void note_free(Note *note)
     g_free(note->path);
     g_free(note->file_etag);
     g_free(note->note_etag);
+    g_free(note->file_checksum);
     g_free(note->planned_path);
     g_free(note->draft);
     g_free(note->lock_path);
@@ -3916,6 +3922,29 @@ static gboolean note_capture_begin(Note *note)
     return TRUE;
 }
 
+static gboolean note_check_contents(Note *note, GFile *file, GError **error)
+{
+    g_autoptr(GFileInputStream) stream = g_file_read(file, NULL, error);
+    g_autoptr(GChecksum) checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    guchar buffer[65536];
+    gsize total = 0;
+    gssize count;
+    if (!stream) return FALSE;
+    while ((count = g_input_stream_read(G_INPUT_STREAM(stream), buffer, sizeof(buffer), NULL, error)) > 0) {
+        total += count;
+        if (total > EDITOR_HARD_MAX_BYTES) break;
+        g_checksum_update(checksum, buffer, count);
+    }
+    if (count < 0) return FALSE;
+    if (total > EDITOR_HARD_MAX_BYTES || !note->file_checksum ||
+        g_strcmp0(g_checksum_get_string(checksum), note->file_checksum) != 0) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG,
+                            "El archivo cambió en disco. Tus cambios siguen en el editor; compara ambas versiones antes de guardar.");
+        return FALSE;
+    }
+    return TRUE;
+}
+
 static gboolean note_save(Note *note, GError **error)
 {
     char *path, *text, *directory;
@@ -3936,10 +3965,13 @@ static gboolean note_save(Note *note, GError **error)
             g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "El archivo ya no está en disco");
             return FALSE;
         }
+        if (!note_check_contents(note, file, error)) return FALSE;
         if (!g_file_replace_contents(file, contents, strlen(contents), note->note_etag, FALSE,
                                      G_FILE_CREATE_NONE, &new_etag, NULL, error)) return FALSE;
         g_free(note->note_etag);
         note->note_etag = new_etag;
+        g_free(note->file_checksum);
+        note->file_checksum = g_compute_checksum_for_string(G_CHECKSUM_SHA256, contents, -1);
         note->dirty = FALSE;
         gtk_text_buffer_set_modified(note->buffer, FALSE);
         note_discard_draft(note);
@@ -3954,10 +3986,13 @@ static gboolean note_save(Note *note, GError **error)
             g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "El archivo ya no está en disco");
             return FALSE;
         }
+        if (!note_check_contents(note, file, error)) return FALSE;
         if (!g_file_replace_contents(file, contents, strlen(contents), note->file_etag, FALSE,
                                      G_FILE_CREATE_NONE, &new_etag, NULL, error)) return FALSE;
         g_free(note->file_etag);
         note->file_etag = new_etag;
+        g_free(note->file_checksum);
+        note->file_checksum = g_compute_checksum_for_string(G_CHECKSUM_SHA256, contents, -1);
         note->dirty = FALSE;
         gtk_text_buffer_set_modified(note->buffer, FALSE);
         note_title(note);
@@ -4006,6 +4041,15 @@ static gboolean note_save(Note *note, GError **error)
     result = note->is_rest ? g_file_set_contents_full(path, text, -1,
         G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE, 0600, error)
         : fnote_write(path, note->cwd, text, error);
+    if (result) {
+        g_autofree char *contents = note->is_rest ? g_strdup(text) : g_strdup_printf("<!-- fnote: %s -->\n%s", note->cwd, text);
+        g_autoptr(GFile) file = g_file_new_for_path(path);
+        g_autoptr(GFileInfo) info = g_file_query_info(file, G_FILE_ATTRIBUTE_ETAG_VALUE, G_FILE_QUERY_INFO_NONE, NULL, NULL);
+        g_free(note->note_etag);
+        note->note_etag = g_strdup(info && g_file_info_get_etag(info) ? g_file_info_get_etag(info) : "");
+        g_free(note->file_checksum);
+        note->file_checksum = g_compute_checksum_for_string(G_CHECKSUM_SHA256, contents, -1);
+    }
     g_free(text);
     if (!result && reserved >= 0) g_unlink(path);
     if (result) {

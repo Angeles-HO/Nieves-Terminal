@@ -83,6 +83,8 @@ Para editar peticiones HTTP, ejecuta `req -e [archivo.rest]` dentro de Nieves o 
 
 El editor intenta ocultar los valores conocidos de `.env` y `$processEnv`, pero no puede identificar todas sus posibles transformaciones ni secretos escritos directamente: revisa las respuestas y el curl antes de compartirlos. Las dependencias entre peticiones todavía deben ejecutarse manualmente.
 
+Al guardar archivos abiertos, el editor compara el contenido en disco con la versión cargada y comprueba su ETag. Si detecta un cambio, mantiene el archivo externo y el texto en el editor para que se comparen. Esta comprobación no es atómica con la escritura: una modificación simultánea entre ambas todavía podría perderse. Evita editar el mismo archivo desde varios programas a la vez y conserva copias independientes.
+
 ## Pruebas
 
 Desde la raíz del proyecto:

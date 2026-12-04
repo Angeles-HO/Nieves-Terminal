@@ -1795,16 +1795,39 @@ static void test_fm_editor(void)
     }
     g_assert_false(note->editor_loading);
     g_assert_cmpint(gtk_text_view_get_wrap_mode(GTK_TEXT_VIEW(note->view)), ==, GTK_WRAP_CHAR);
-    gtk_text_buffer_set_text(note->buffer, "", -1);
-    g_assert_true(note_needs_confirmation(note));
     g_autoptr(GError) error = NULL;
-    g_assert_true(note_save(note, &error));
-    g_assert_true(g_file_set_contents(path, "external edit", -1, NULL));
-    gtk_text_buffer_set_text(note->buffer, "local edit", -1);
-    g_assert_false(note_save(note, &error));
-    g_autofree char *text = NULL;
-    g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
-    g_assert_cmpstr(text, ==, "external edit");
+    for (guint index = 0; index < 100; index++) {
+        gtk_text_buffer_set_text(note->buffer, "", -1);
+        g_assert_true(note_needs_confirmation(note));
+        g_assert_true(note_save(note, &error));
+        struct stat saved_stat;
+        g_assert_cmpint(g_stat(path, &saved_stat), ==, 0);
+        if (index == 0) {
+            char *external_argv[] = { "/bin/sh", "-c", "printf 'external edit' > \"$1\"", "external-editor", path, NULL };
+            int status;
+            g_assert_true(g_spawn_sync(NULL, external_argv, NULL, 0, NULL, NULL, NULL, NULL, &status, &error));
+            g_assert_true(g_spawn_check_wait_status(status, &error));
+        } else g_assert_true(g_file_set_contents(path, "external edit", -1, NULL));
+        struct timespec times[] = { saved_stat.st_atim, saved_stat.st_mtim };
+        g_assert_cmpint(utimensat(AT_FDCWD, path, times, 0), ==, 0);
+        g_autoptr(GFile) file = g_file_new_for_path(path);
+        g_autoptr(GFileInfo) info = g_file_query_info(file, G_FILE_ATTRIBUTE_ETAG_VALUE, G_FILE_QUERY_INFO_NONE, NULL, &error);
+        g_assert_no_error(error);
+        g_assert_cmpstr(g_file_info_get_etag(info), ==, note->file_etag);
+        gtk_text_buffer_set_text(note->buffer, "local edit", -1);
+        g_assert_false(note_save(note, &error));
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG);
+        g_assert_true(note_needs_confirmation(note));
+        g_autofree char *local = note_text(note);
+        g_assert_cmpstr(local, ==, "local edit");
+        g_autofree char *text = NULL;
+        g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+        g_assert_cmpstr(text, ==, "external edit");
+        g_clear_error(&error);
+        g_assert_true(g_file_set_contents(path, "", -1, NULL));
+        g_assert_cmpint(utimensat(AT_FDCWD, path, times, 0), ==, 0);
+        g_assert_true(note_save(note, &error));
+    }
     g_assert_true(add_note_tab(window, root, NULL, NULL, NULL, -1));
     group = active_notebook(window);
     page = gtk_notebook_get_nth_page(group, gtk_notebook_get_current_page(group));
@@ -1974,6 +1997,14 @@ static void test_rest_async_file(void)
     g_autofree char *created = NULL;
     g_assert_true(g_file_get_contents(new_path, &created, NULL, NULL));
     g_assert_cmpstr(created, ==, rest_template);
+    g_assert_true(g_file_set_contents(new_path, "external new", -1, NULL));
+    gtk_text_buffer_set_text(note->buffer, "local new", -1);
+    g_clear_error(&error);
+    g_assert_false(note_save(note, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG);
+    g_clear_pointer(&created, g_free);
+    g_assert_true(g_file_get_contents(new_path, &created, NULL, NULL));
+    g_assert_cmpstr(created, ==, "external new");
     gtk_window_destroy(window);
     g_object_unref(window);
     g_remove(path); g_remove(new_path); g_rmdir(root);
