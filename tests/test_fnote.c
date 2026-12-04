@@ -461,7 +461,10 @@ static void test_command_external(void)
     char *old_config = g_strdup(g_getenv("XDG_CONFIG_HOME"));
     char *old_cache = g_strdup(g_getenv("XDG_CACHE_HOME"));
     char *old_editor = g_strdup(g_getenv("EDITOR"));
+    char *old_visual = g_strdup(g_getenv("VISUAL"));
     char *old_socket = g_strdup(g_getenv("NIEVES_IMAGE_SOCKET"));
+    char *old_app_socket = g_strdup(g_getenv("NIEVES_APP_SOCKET"));
+    char *old_tab = g_strdup(g_getenv("NIEVES_TAB_ID"));
     char *new_args[] = {"fnote", NULL};
     char *list_args[] = {"fnote", "--list", NULL};
     char *open_args[] = {"fnote", "-e", "1", NULL};
@@ -480,8 +483,11 @@ static void test_command_external(void)
     g_assert_no_error(error);
     g_setenv("XDG_CONFIG_HOME", root, TRUE);
     g_setenv("XDG_CACHE_HOME", root, TRUE);
-    g_setenv("EDITOR", "true", TRUE);
+    g_setenv("EDITOR", "/bin/true", TRUE);
+    g_setenv("VISUAL", "/bin/true", TRUE);
     g_unsetenv("NIEVES_IMAGE_SOCKET");
+    g_unsetenv("NIEVES_APP_SOCKET");
+    g_unsetenv("NIEVES_TAB_ID");
     base = fnote_base_directory();
     g_assert_cmpstr(base, ==, notes_base);
     g_assert_true(fnote_open_in_tab());
@@ -497,7 +503,18 @@ static void test_command_external(void)
     g_assert_cmpint(fnote_run(3, open_args, NULL), ==, 0);
     g_assert_cmpint(fnote_run(3, open_name, NULL), ==, 0);
     g_assert_cmpint(fnote_run(3, inspect_name, NULL), ==, 0);
-    g_assert_cmpint(fnote_run(1, new_args, NULL), ==, 0);
+    {
+        int master, slave, original = dup(STDIN_FILENO);
+        g_assert_cmpint(original, >=, 0);
+        g_assert_cmpint(openpty(&master, &slave, NULL, NULL, NULL), ==, 0);
+        g_assert_cmpint(dup2(slave, STDIN_FILENO), >=, 0);
+        int result = fnote_run(1, new_args, NULL);
+        g_assert_cmpint(dup2(original, STDIN_FILENO), >=, 0);
+        close(original);
+        close(slave);
+        close(master);
+        g_assert_cmpint(result, ==, 0);
+    }
     draft_dir = g_build_filename(root, "nieves-terminal", "fnote", NULL);
     dir = g_dir_open(draft_dir, 0, &error);
     g_assert_no_error(error);
@@ -529,11 +546,17 @@ static void test_command_external(void)
     if (old_config != NULL) g_setenv("XDG_CONFIG_HOME", old_config, TRUE); else g_unsetenv("XDG_CONFIG_HOME");
     if (old_cache != NULL) g_setenv("XDG_CACHE_HOME", old_cache, TRUE); else g_unsetenv("XDG_CACHE_HOME");
     if (old_editor != NULL) g_setenv("EDITOR", old_editor, TRUE); else g_unsetenv("EDITOR");
+    if (old_visual != NULL) g_setenv("VISUAL", old_visual, TRUE); else g_unsetenv("VISUAL");
     if (old_socket != NULL) g_setenv("NIEVES_IMAGE_SOCKET", old_socket, TRUE); else g_unsetenv("NIEVES_IMAGE_SOCKET");
+    if (old_app_socket != NULL) g_setenv("NIEVES_APP_SOCKET", old_app_socket, TRUE); else g_unsetenv("NIEVES_APP_SOCKET");
+    if (old_tab != NULL) g_setenv("NIEVES_TAB_ID", old_tab, TRUE); else g_unsetenv("NIEVES_TAB_ID");
     g_free(old_config);
     g_free(old_cache);
     g_free(old_editor);
+    g_free(old_visual);
     g_free(old_socket);
+    g_free(old_app_socket);
+    g_free(old_tab);
     g_free(draft_path);
     g_free(draft_dir);
     g_free(note_path);
@@ -1077,7 +1100,8 @@ static void test_editor_external_limits(void)
         g_autofree char *config_dir = g_build_filename(root, "nieves-terminal", NULL);
         g_autofree char *config_path = g_build_filename(config_dir, "nieves.conf", NULL);
         g_autofree char *base = g_build_filename(root, "notes", NULL);
-        g_autofree char *directory = g_build_filename(base, g_path_get_basename(root), NULL);
+        g_autofree char *basename = g_path_get_basename(root);
+        g_autofree char *directory = g_build_filename(base, basename, NULL);
         g_autofree char *path = g_build_filename(directory, "sample-1234567890123.md", NULL);
         g_autofree char *script = g_build_filename(root, "editor script.sh", NULL);
         g_autofree char *marker = g_build_filename(root, "result", NULL);

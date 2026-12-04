@@ -406,6 +406,9 @@ class CompletionTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("pdftoppm"), "Poppler no está instalado")
     def test_preview_renders_pdf(self):
         (self.bin_directory / "pdftoppm").symlink_to(shutil.which("pdftoppm"))
+        bash = shutil.which("bash")
+        if bash:
+            (self.bin_directory / "bash").symlink_to(bash)
         objects = [
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",

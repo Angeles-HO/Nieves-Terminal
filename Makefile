@@ -148,10 +148,10 @@ test-iav: $(SHELL_TARGET)
 $(BUILD_DIR)/test-fnote-gui: tests/test_fnote_gui.c $(GUI_TARGET) $(SHELL_TARGET)
 	$(CC) $(CFLAGS) $(GUI_CFLAGS) tests/test_fnote_gui.c src/fnote.c src/submodules/init.c src/theme.c $(REQ_CORE) $(REQ_RESOURCE) $(GUI_LIBS) -o $(BUILD_DIR)/test-fnote-gui
 test-fnote-gui: $(BUILD_DIR)/test-fnote-gui
-	./$(BUILD_DIR)/test-fnote-gui
+	@./$(BUILD_DIR)/test-fnote-gui; status=$$?; if [ $$status -eq 77 ]; then printf '%s\n' 'SKIP test-fnote-gui: no hay pantalla disponible'; else exit $$status; fi
 
 test-fm-gui: $(BUILD_DIR)/test-fnote-gui
-	./$(BUILD_DIR)/test-fnote-gui -p /fm/gui
+	@./$(BUILD_DIR)/test-fnote-gui -p /fm/gui; status=$$?; if [ $$status -eq 77 ]; then printf '%s\n' 'SKIP test-fm-gui: no hay pantalla disponible'; else exit $$status; fi
 
 test-pinfo: $(SHELL_TARGET)
 	$(CC) $(CFLAGS) $(SHELL_CFLAGS) tests/test_pinfo.c modules/pinfo/pinfo.c $(SHELL_LIBS) -o $(BUILD_DIR)/test-pinfo
