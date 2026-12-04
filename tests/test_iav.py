@@ -125,15 +125,16 @@ class ControlsTests(unittest.TestCase):
                 self.assertEqual(len(timeline), width)
                 self.assertLessEqual(len(buttons), width)
                 self.assertEqual(buttons[slice(*spans['pause'])], '❚❚')
-                self.assertTrue(timeline.startswith('00:42 '))
-                self.assertTrue(timeline.endswith(' 02:31'))
+                padding = min(5, max(0, (width - 31) // 2))
+                self.assertTrue(timeline.startswith(' ' * padding + '⁰⁰:⁴² '))
+                self.assertTrue(timeline.endswith(' ⁰²:³¹' + ' ' * padding))
                 self.assertIn('●', timeline[slice(*spans['seek'])])
                 self.assertIn('next', disabled)
                 if width == 100:
                     self.assertEqual([name for name in spans if name != 'seek'][:6],
                                      ['back10', 'back5', 'pause', 'forward5', 'forward10', 'next'])
-                    self.assertIn('«10  ‹5  ❚❚  5›  10»  ▶|', buttons)
-                    self.assertEqual(spans['mute'][1], width)
+                    self.assertIn('«¹⁰  ‹⁵  ❚❚  ⁵›  ¹⁰»  ▶|', buttons)
+                    self.assertEqual(spans['mute'][1], width - padding)
                 if width == 31: self.assertNotIn('back10', spans)
         text, spans, disabled = controls_module.classic_bar(100, 0, 100, 80, True, nerd=True,
                                                            show_previous=True, has_previous=True, has_next=True)
@@ -400,26 +401,26 @@ class DiscoverTests(unittest.TestCase):
         self.addCleanup(lambda: process.kill() if process.poll() is None else None)
         output = b''
         deadline = time.monotonic() + 8
-        while b'vol 80' not in output and time.monotonic() < deadline:
+        while 'vol ⁸⁰'.encode() not in output and time.monotonic() < deadline:
             if select.select([master], [], [], .1)[0]:
                 output += os.read(master, 8192)
-        self.assertIn(b'vol 80', output)
+        self.assertIn('vol ⁸⁰'.encode(), output)
         self.assertIn(b'\x1b[?1002h', output)
         _, spans, _ = controls_module.classic_bar(79, 0, 1, 80, False)
         mute_column = spans['mute'][0] + 1
         os.write(master, f'\x1b[22;10R\x1b[<0;{mute_column};22M'.encode())
         deadline = time.monotonic() + 5
-        while b'mudo 80' not in output and time.monotonic() < deadline:
+        while 'mudo ⁸⁰'.encode() not in output and time.monotonic() < deadline:
             if select.select([master], [], [], .1)[0]:
                 output += os.read(master, 8192)
-        self.assertIn(b'mudo 80', output)
+        self.assertIn('mudo ⁸⁰'.encode(), output)
         os.write(master, b'm')
         os.write(master, b'\x1b[22;10R\x1b[<65;10;22M')
         deadline = time.monotonic() + 5
-        while b'vol 75' not in output and time.monotonic() < deadline:
+        while 'vol ⁷⁵'.encode() not in output and time.monotonic() < deadline:
             if select.select([master], [], [], .1)[0]:
                 output += os.read(master, 8192)
-        self.assertIn(b'vol 75', output)
+        self.assertIn('vol ⁷⁵'.encode(), output)
         os.write(master, b'f')
         deadline = time.monotonic() + 5
         while b'pantalla completa no disponible' not in output and time.monotonic() < deadline:
@@ -454,16 +455,16 @@ class DiscoverTests(unittest.TestCase):
             while needle not in output and time.monotonic() < deadline:
                 if select.select([master], [], [], .1)[0]: output += os.read(master, 16384)
             self.assertIn(needle, output)
-        wait_for(b'vol 100')
+        wait_for('vol ¹⁰⁰'.encode())
         os.write(master, b'n')
         wait_for(b'song1.data')
-        wait_for(b'vol 100')
+        wait_for('vol ¹⁰⁰'.encode())
         os.write(master, b'n')
         wait_for(b'song2.data')
-        wait_for(b'vol 100')
+        wait_for('vol ¹⁰⁰'.encode())
         os.write(master, b'N')
         wait_for(b'song10.data')
-        wait_for(b'vol 100')
+        wait_for('vol ¹⁰⁰'.encode())
         os.write(master, b'q')
         self.assertEqual(process.wait(timeout=5), 0)
 
@@ -546,10 +547,10 @@ class DiscoverTests(unittest.TestCase):
         self.addCleanup(lambda: process.kill() if process.poll() is None else None)
         output = b''
         deadline = time.monotonic() + 8
-        while b'vol 100' not in output and time.monotonic() < deadline:
+        while 'vol ¹⁰⁰'.encode() not in output and time.monotonic() < deadline:
             if select.select([master], [], [], .1)[0]:
                 output += os.read(master, 8192)
-        self.assertIn(b'vol 100', output)
+        self.assertIn('vol ¹⁰⁰'.encode(), output)
         process.terminate()
         self.assertEqual(process.wait(timeout=5), 130)
         self.assertEqual(termios.tcgetattr(slave), original)

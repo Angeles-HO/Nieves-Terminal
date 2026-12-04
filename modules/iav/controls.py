@@ -10,18 +10,22 @@ def clock(seconds):
 
 def classic_bar(width, position, duration, volume, paused, muted=False, nerd=False,
                 show_previous=False, has_previous=False, has_next=False):
+    padding = min(5, max(0, (width - 31) // 2))
+    width -= 2 * padding
+    small_digits = str.maketrans('0123456789', '⁰¹²³⁴⁵⁶⁷⁸⁹')
     icons = ({'play':'\uf04b', 'pause':'\uf04c', 'previous':'\uf048', 'next':'\uf051',
               'back5':'\uf04a5', 'forward5':'5\uf04e', 'back10':'\uf04a10', 'forward10':'10\uf04e',
               'volume':'\uf028', 'mute':'\uf026'} if nerd else
              {'play':'▶', 'pause':'❚❚', 'previous':'|◀', 'next':'▶|',
               'back5':'‹5', 'forward5':'5›', 'back10':'«10', 'forward10':'10»',
               'volume':'vol', 'mute':'mudo'})
+    icons = {name: icon.translate(small_digits) for name, icon in icons.items()}
     buttons = [('back10', icons['back10']), ('back5', icons['back5']),
                ('pause', icons['play' if paused else 'pause']), ('forward5', icons['forward5']),
                ('forward10', icons['forward10']), ('next', icons['next'])]
     if show_previous: buttons.insert(0, ('previous', icons['previous']))
-    elapsed, total = clock(position), clock(duration)
-    volume_text = f'{icons["mute" if muted else "volume"]} {round(volume)} %'
+    elapsed, total = clock(position).translate(small_digits), clock(duration).translate(small_digits)
+    volume_text = f'{icons["mute" if muted else "volume"]} {round(volume)} %'.translate(small_digits)
     def minimum():
         return sum(len(text) for _, text in buttons) + 2 * (len(buttons) - 1) + (2 + len(volume_text) if volume_text else 0)
     for remove in (('back10', 'forward10'), ('back5', 'forward5'), ('previous',), ('next',)):
@@ -45,7 +49,8 @@ def classic_bar(width, position, duration, volume, paused, muted=False, nerd=Fal
         spans['mute'] = (len(controls), len(controls) + len(volume_text))
         controls += volume_text
     disabled = {name for name, available in (('previous', has_previous), ('next', has_next)) if not available}
-    return timeline + '\n' + controls, spans, disabled
+    spans = {name: (start + padding, end + padding) for name, (start, end) in spans.items()}
+    return ' ' * padding + timeline + ' ' * padding + '\n' + ' ' * padding + controls + ' ' * padding, spans, disabled
 
 
 def matching_neighbors(paths, index, media_type, probe, canceled=lambda: False):

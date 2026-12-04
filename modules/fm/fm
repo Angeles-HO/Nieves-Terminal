@@ -611,10 +611,10 @@ class Browser:
                 self.write(row, start+1, fragment, width)
                 if (self.media_process and line_index == len(lines) - 1 and
                         not self.navigation.wrap and self.navigation.x == 0):
-                    for name in getattr(self, 'media_disabled', ()):
-                        if name in self.media_spans:
-                            low, high = self.media_spans[name]
-                            self.write(row, start+1+low, line[low:high], high-low, curses.A_DIM)
+                    for name, (low, high) in getattr(self, 'media_spans', {}).items():
+                        if name != 'seek':
+                            attr = curses.A_DIM if name in self.media_disabled else curses.A_BOLD
+                            self.write(row, start+1+low, line[low:high], high-low, attr)
                 if self.item and self.item.path.suffix.lower() == '.json' and line_index >= len(meta) and not self.navigation.wrap and self.navigation.x == 0:
                     for token in JSON_TOKEN.finditer(fragment):
                         value = token.group()

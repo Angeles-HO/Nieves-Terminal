@@ -287,8 +287,8 @@ class NexTests(unittest.TestCase):
         browser.media_event({'type':'status', 'position':10, 'paused':False, 'volume':80, 'muted':False, 'loop':False})
         row = 1 + browser.height
         self.assertEqual(len(browser.lines), browser.height)
-        self.assertTrue(browser.lines[-2].startswith('00:10 '))
-        self.assertTrue(browser.lines[-2].endswith(' 02:00'))
+        self.assertTrue(browser.lines[-2].startswith('     ⁰⁰:¹⁰ '))
+        self.assertTrue(browser.lines[-2].endswith(' ⁰²:⁰⁰     '))
         self.assertIn('❚❚', browser.lines[-1])
         with patch.object(browser, 'media_command', return_value=True) as command, \
              patch.object(browser, 'navigate_media') as navigate:
@@ -364,10 +364,10 @@ class NexTests(unittest.TestCase):
             browser.handle(curses.KEY_DOWN)
             browser.handle('m')
             deadline = time.monotonic() + 5
-            while 'mudo 95 %' not in browser.media_status and time.monotonic() < deadline:
+            while 'mudo ⁹⁵ %' not in browser.media_status and time.monotonic() < deadline:
                 browser.tick()
                 threading.Event().wait(.02)
-            self.assertIn('mudo 95 %', browser.media_status)
+            self.assertIn('mudo ⁹⁵ %', browser.media_status)
             browser.handle('\x1b')
             self.assertIsNotNone(process.poll())
             browser.pending_preview = None
