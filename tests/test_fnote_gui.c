@@ -5,6 +5,7 @@
 #include "../src/preferences.c"
 #include <poll.h>
 #include <pty.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 
 typedef struct {
@@ -2274,13 +2275,17 @@ static void test_fm_editor_latency(gconstpointer data)
     g_remove(path); g_rmdir(root);
 }
 
-static void test_fm_editor_from_terminal(gconstpointer data)
+static void test_fm_external_editor_from_terminal(gconstpointer data)
 {
     g_autofree char *root = g_dir_make_tmp("nieves-fm-live-XXXXXX", NULL);
     g_autofree char *folder = g_build_filename(root, "project", NULL);
     g_autofree char *path = g_build_filename(folder, "example.c", NULL);
     g_autofree char *runtime = g_build_filename(root, "runtime", NULL);
     g_autofree char *socket_dir = g_build_filename(runtime, "nieves", NULL);
+    g_autofree char *config_dir = g_build_filename(root, "nieves-terminal", NULL);
+    g_autofree char *config_path = g_build_filename(config_dir, "nieves.conf", NULL);
+    g_autofree char *script = g_build_filename(root, "editor.sh", NULL);
+    g_autofree char *marker = g_build_filename(root, "result", NULL);
     g_autofree char *cwd = g_get_current_dir();
     g_autofree char *program = g_build_filename(cwd, "modules", "fm", "fm", NULL);
     gsize length = GPOINTER_TO_UINT(data);
@@ -2295,6 +2300,14 @@ static void test_fm_editor_from_terminal(gconstpointer data)
     g_assert_cmpint(g_mkdir(folder, 0700), ==, 0);
     g_assert_cmpint(g_mkdir(runtime, 0700), ==, 0);
     g_assert_true(g_file_set_contents(path, long_line ? long_line : "first\nsecond\n", -1, NULL));
+    if (length) {
+        g_autofree char *quoted_script = g_shell_quote(script);
+        g_autofree char *quoted_marker = g_shell_quote(marker);
+        g_autofree char *config = g_strdup_printf("editor_command=/bin/sh %s {file} {line} %s\n", quoted_script, quoted_marker);
+        g_assert_cmpint(g_mkdir(config_dir, 0700), ==, 0);
+        g_assert_true(g_file_set_contents(script, "printf '%s\n%s\n' \"$1\" \"$2\" > \"$3\"\n", -1, NULL));
+        g_assert_true(g_file_set_contents(config_path, config, -1, NULL));
+    }
     g_assert_true(setup_instance_socket(runtime));
     theme_load(&preferences.theme, "theme.conf");
     g_object_set_data(G_OBJECT(window), "preferences-state", &preferences);
@@ -2310,7 +2323,10 @@ static void test_fm_editor_from_terminal(gconstpointer data)
     environment = g_environ_setenv(environment, "NIEVES_APP_SOCKET", instance_socket_path, TRUE);
     environment = g_environ_setenv(environment, "NIEVES_TAB_ID", terminal->tab_id, TRUE);
     environment = g_environ_setenv(environment, "XDG_CONFIG_HOME", root, TRUE);
+    environment = g_environ_setenv(environment, "NIEVES_PROFILE", "default", TRUE);
     environment = g_environ_setenv(environment, "TERM", "xterm-256color", TRUE);
+    environment = g_environ_unsetenv(environment, "VISUAL");
+    environment = g_environ_unsetenv(environment, "EDITOR");
     gtk_window_set_default_size(window, 1100, 800);
     gtk_window_present(window);
     vte_terminal_spawn_async(terminal->terminal, VTE_PTY_DEFAULT, folder, command, environment,
@@ -2319,41 +2335,21 @@ static void test_fm_editor_from_terminal(gconstpointer data)
     g_strfreev(environment);
     g_assert_true(test_terminal_text_matches(terminal->terminal, "example.c", TRUE, 10));
     vte_terminal_feed_child(terminal->terminal, "je", 2);
-    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
-    while (window_tab_count(window) < 2 && g_get_monotonic_time() < deadline) {
-        while (g_main_context_iteration(NULL, FALSE));
-        poll(NULL, 0, 10);
-    }
-    g_assert_cmpuint(window_tab_count(window), ==, 2);
-    GtkNotebook *group = active_notebook(window);
-    GtkWidget *page = gtk_notebook_get_nth_page(group, gtk_notebook_get_current_page(group));
-    ImageSession *editor = g_object_get_data(G_OBJECT(page), "nieves-session");
-    g_assert_nonnull(editor);
-    g_assert_nonnull(editor->note);
-    while (editor->note->editor_loading && g_get_monotonic_time() < deadline) {
-        while (g_main_context_iteration(NULL, FALSE));
-        poll(NULL, 0, 10);
-    }
-    g_assert_false(editor->note->editor_loading);
-    g_assert_cmpint(gtk_source_buffer_get_highlight_syntax(GTK_SOURCE_BUFFER(editor->note->buffer)), ==, length == 0);
-    g_assert_cmpstr(editor->note->path, ==, path);
-    g_assert_cmpint(gtk_text_view_get_wrap_mode(GTK_TEXT_VIEW(editor->note->view)), ==, GTK_WRAP_CHAR);
-    g_assert_cmpint(gtk_text_buffer_get_char_count(editor->note->buffer), ==, length ? (int)length : 13);
-    GtkTextIter end;
-    gtk_text_buffer_get_end_iter(editor->note->buffer, &end);
-    gtk_text_buffer_insert(editor->note->buffer, &end, "!", 1);
     if (length) {
-        g_assert_cmpint(gtk_text_buffer_get_char_count(editor->note->buffer), ==, length);
-        gtk_text_buffer_get_end_iter(editor->note->buffer, &end);
-        gtk_text_buffer_insert(editor->note->buffer, &end, "\n!", 2);
+        deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+        while (!g_file_test(marker, G_FILE_TEST_EXISTS) && g_get_monotonic_time() < deadline) {
+            while (g_main_context_iteration(NULL, FALSE));
+            poll(NULL, 0, 10);
+        }
+        g_autofree char *output = NULL;
+        g_autofree char *expected = g_strdup_printf("%s\n1\n", path);
+        g_assert_true(g_file_get_contents(marker, &output, NULL, NULL));
+        g_assert_cmpstr(output, ==, expected);
+    } else {
+        g_assert_true(test_terminal_text_matches(terminal->terminal, "Vista previa: configura", TRUE, 5));
+        g_assert_true(test_terminal_text_matches(terminal->terminal, "second", TRUE, 5));
     }
-    g_autoptr(GError) error = NULL;
-    g_assert_true(note_save(editor->note, &error));
-    g_autofree char *saved = NULL;
-    gsize saved_length = 0;
-    g_assert_true(g_file_get_contents(path, &saved, &saved_length, NULL));
-    g_assert_cmpuint(saved_length, ==, (length ? length + 2 : 14));
-    g_assert_cmpint(saved[saved_length - 1], ==, '!');
+    g_assert_cmpuint(window_tab_count(window), ==, 1);
     g_assert_cmpint(kill(terminal->child_pid, 0), ==, 0);
     test_layout_frame();
     vte_terminal_feed_child(terminal->terminal, "/example\r", -1);
@@ -2362,6 +2358,7 @@ static void test_fm_editor_from_terminal(gconstpointer data)
     gtk_window_destroy(window);
     g_object_unref(window);
     close_instance_socket();
+    if (length) { g_remove(marker); g_remove(script); g_remove(config_path); g_rmdir(config_dir); }
     g_remove(path); g_rmdir(folder); g_rmdir(socket_dir); g_rmdir(runtime); g_rmdir(root);
 }
 
@@ -2384,6 +2381,323 @@ static void test_fm_picture(void)
     fm_clear_picture(&session);
     g_assert_null(gtk_widget_get_first_child(GTK_WIDGET(session.layer)));
     fclose(pixels); g_object_unref(session.layer); g_object_unref(session.terminal);
+}
+
+static void test_fm_image_preview_from_terminal(void)
+{
+    g_autofree char *root = g_dir_make_tmp("nieves-fm-images-XXXXXX", NULL);
+    g_autofree char *folder = g_build_filename(root, "WhatsApp Unknown 2026-10-18 at 10.10.19", NULL);
+    g_autofree char *runtime = g_build_filename(root, "runtime", NULL);
+    g_autofree char *socket_dir = g_build_filename(runtime, "nieves", NULL);
+    g_autofree char *jpeg = g_build_filename(folder, "WhatsApp Image 2026-10-18 at 10.09.19 (1).jpeg", NULL);
+    g_autofree char *png = g_build_filename(folder, "imagen_con espacios - 10. x.png", NULL);
+    g_autofree char *cwd = g_get_current_dir();
+    g_autofree char *program = g_build_filename(cwd, "modules", "fm", "fm", NULL);
+    char *command[] = {program, folder, NULL};
+    char **environment = g_get_environ();
+    GtkWindow *window = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
+    GtkNotebook *group = create_tab_group(window);
+    ImageSession *session = g_new0(ImageSession, 1);
+    GtkWidget *overlay = gtk_overlay_new();
+    g_autoptr(GdkPixbuf) source = gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, 576, 1280);
+    const char *fixture = g_getenv("NIEVES_TEST_FM_IMAGE");
+    gdk_pixbuf_fill(source, 0xd02020ff);
+    g_assert_cmpint(g_mkdir(folder, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir(runtime, 0700), ==, 0);
+    if (fixture && *fixture) {
+        g_autofree char *bytes = NULL;
+        gsize length = 0;
+        g_assert_true(g_file_get_contents(fixture, &bytes, &length, NULL));
+        g_assert_true(g_file_set_contents(jpeg, bytes, length, NULL));
+    } else g_assert_true(gdk_pixbuf_save(source, jpeg, "jpeg", NULL, NULL));
+    g_assert_true(gdk_pixbuf_save(source, png, "png", NULL, NULL));
+    gtk_window_set_child(window, GTK_WIDGET(group));
+    session->window = window;
+    session->notebook = group;
+    session->page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    session->layer = GTK_FIXED(gtk_fixed_new());
+    session->terminal = VTE_TERMINAL(g_object_ref_sink(vte_terminal_new()));
+    session->focus_widget = GTK_WIDGET(session->terminal);
+    gtk_widget_set_size_request(GTK_WIDGET(session->terminal), 1100, 700);
+    gtk_overlay_set_child(GTK_OVERLAY(overlay), GTK_WIDGET(session->terminal));
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), GTK_WIDGET(session->layer));
+    gtk_box_append(GTK_BOX(session->page), overlay);
+    g_object_set_data_full(G_OBJECT(session->page), "nieves-session", session, free_image_session);
+    gtk_notebook_append_page(group, session->page, create_tab_label(session));
+    g_assert_true(setup_instance_socket(runtime));
+    g_assert_true(setup_image_socket(session));
+    environment = g_environ_setenv(environment, "NIEVES_APP_SOCKET", instance_socket_path, TRUE);
+    environment = g_environ_setenv(environment, "NIEVES_TAB_ID", session->tab_id, TRUE);
+    environment = g_environ_setenv(environment, "TERM", "xterm-256color", TRUE);
+    gtk_window_set_default_size(window, 1100, 750);
+    gtk_window_present(window);
+    vte_terminal_spawn_async(session->terminal, VTE_PTY_DEFAULT, folder, command, environment,
+                             G_SPAWN_DEFAULT, NULL, NULL, NULL, -1, NULL,
+                             on_spawn_complete, g_object_ref(session->page));
+    g_strfreev(environment);
+    g_assert_true(test_terminal_text_matches(session->terminal, "imagen_con espacios", TRUE, 10));
+    vte_terminal_feed_child(session->terminal, "j", 1);
+    gint64 deadline = g_get_monotonic_time() + 8 * G_USEC_PER_SEC;
+    while (g_get_monotonic_time() < deadline &&
+           (!session->fm_picture || !gtk_widget_get_mapped(session->fm_picture))) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_nonnull(session->fm_picture);
+    g_assert_true(gtk_widget_get_mapped(session->fm_picture));
+    g_assert_cmpint(gtk_widget_get_width(session->fm_picture), >, 0);
+    g_assert_cmpint(gtk_widget_get_height(session->fm_picture), >, 0);
+    test_layout_frame();
+    if (!fixture || !*fixture) {
+        int width = gtk_widget_get_width(overlay), height = gtk_widget_get_height(overlay);
+        g_autoptr(GdkPaintable) view = gtk_widget_paintable_new(overlay);
+        GtkSnapshot *snapshot = gtk_snapshot_new();
+        gdk_paintable_snapshot(view, GDK_SNAPSHOT(snapshot), width, height);
+        g_autoptr(GskRenderNode) node = gtk_snapshot_free_to_node(snapshot);
+        g_assert_nonnull(node);
+        g_autoptr(GdkTexture) rendered = gsk_renderer_render_texture(gtk_native_get_renderer(GTK_NATIVE(window)), node, NULL);
+        gsize stride = (gsize)gdk_texture_get_width(rendered) * 4;
+        g_autofree guchar *pixels = g_malloc(stride * gdk_texture_get_height(rendered));
+        gdk_texture_download(rendered, pixels, stride);
+        guint red_pixels = 0;
+        for (gsize offset = 0; offset < stride * gdk_texture_get_height(rendered); offset += 4)
+            if (pixels[offset + 2] > 150 && pixels[offset + 1] < 100 && pixels[offset] < 100) red_pixels++;
+        g_assert_cmpuint(red_pixels, >, 1000);
+    }
+    GdkPaintable *first = g_object_ref(gtk_picture_get_paintable(GTK_PICTURE(session->fm_picture)));
+    g_assert_nonnull(first);
+    vte_terminal_feed_child(session->terminal, "j", 1);
+    deadline = g_get_monotonic_time() + 8 * G_USEC_PER_SEC;
+    while (g_get_monotonic_time() < deadline && (!session->fm_picture ||
+           gtk_picture_get_paintable(GTK_PICTURE(session->fm_picture)) == first)) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_nonnull(session->fm_picture);
+    g_assert_nonnull(gtk_picture_get_paintable(GTK_PICTURE(session->fm_picture)));
+    g_assert_true(gtk_picture_get_paintable(GTK_PICTURE(session->fm_picture)) != first);
+    deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+    while (!gtk_widget_get_mapped(session->fm_picture) && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_true(gtk_widget_get_mapped(session->fm_picture));
+    g_assert_cmpint(gtk_widget_get_width(session->fm_picture), >, 0);
+    g_assert_cmpint(gtk_widget_get_height(session->fm_picture), >, 0);
+    g_object_unref(first);
+    gtk_window_destroy(window);
+    g_object_unref(window);
+    close_instance_socket();
+    g_remove(jpeg); g_remove(png); g_rmdir(folder); g_rmdir(socket_dir); g_rmdir(runtime); g_rmdir(root);
+}
+
+static void test_iav_shared_frames(void)
+{
+    ImageSession session = {0};
+    session.terminal = VTE_TERMINAL(g_object_ref_sink(vte_terminal_new()));
+    session.layer = GTK_FIXED(g_object_ref_sink(gtk_fixed_new()));
+    int descriptor = memfd_create("test-iav", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    const guint8 red[] = {255, 0, 0, 255};
+    g_assert_cmpint(descriptor, >=, 0);
+    g_assert_cmpint(ftruncate(descriptor, 12), ==, 0);
+    g_assert_cmpint(pwrite(descriptor, red, sizeof(red), 4), ==, sizeof(red));
+    g_assert_false(iav_attach_image(&session, descriptor, 1, 1, getpid(), 0, 0));
+    g_assert_false(iav_attach_preview(&session, descriptor, 1, 1, 2, 2, 3, 3, getpid()));
+    g_assert_cmpint(fcntl(descriptor, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL), ==, 0);
+    g_assert_true(iav_attach_image(&session, descriptor, 1, 1, getpid(), 0, 0));
+    g_assert_false(iav_update_image(&session, 3, getpid()));
+    g_assert_false(iav_update_image(&session, 1, getpid() + 1));
+    g_assert_true(iav_update_image(&session, 1, getpid()));
+    GdkTexture *texture = GDK_TEXTURE(gtk_picture_get_paintable(GTK_PICTURE(session.iav_image->picture)));
+    guint32 pixel = 0;
+    gdk_texture_download(texture, (guchar *)&pixel, sizeof(pixel));
+    g_assert_cmphex(pixel, ==, 0xffff0000);
+    clear_terminal_images(&session);
+    g_assert_false(iav_attach_preview(&session, descriptor, 1, 1, 4096, 2, 3, 3, getpid()));
+    g_assert_true(iav_attach_preview(&session, descriptor, 1, 1, 2, 2, 3, 3, getpid()));
+    g_assert_true(iav_update_image(&session, 1, getpid()));
+    texture = GDK_TEXTURE(gtk_picture_get_paintable(GTK_PICTURE(session.fm_picture)));
+    gdk_texture_download(texture, (guchar *)&pixel, sizeof(pixel));
+    g_assert_cmphex(pixel, ==, 0xffff0000);
+    fm_clear_picture(&session);
+    g_assert_cmpint(session.iav_fd_plus_one, ==, 0);
+    close(descriptor);
+    g_object_unref(session.layer);
+    g_object_unref(session.terminal);
+}
+
+static void test_iav_terminal_isolation(void)
+{
+    g_autofree char *root = g_dir_make_tmp("nieves-iav-live-XXXXXX", NULL);
+    g_autofree char *socket_dir = g_build_filename(root, "nieves", NULL);
+    g_autofree char *cwd = g_get_current_dir();
+    g_autofree char *module = g_build_filename(cwd, "modules", "iav", NULL);
+    g_autofree char *escaped = g_strescape(module, NULL);
+    g_autofree char *code = g_strdup_printf(
+        "import sys,time;sys.path.insert(0,\"%s\");from transport import NativeVideo;"
+        "video=NativeVideo(1,1);video.frame(bytes([255,0,0,255]));time.sleep(30)", escaped);
+    char *command[] = {"/usr/bin/python3", "-B", "-c", code, NULL};
+    char **environment = g_get_environ();
+    GtkWindow *window = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
+    GtkNotebook *group = create_tab_group(window);
+    ImageSession *session = g_new0(ImageSession, 1);
+    gtk_window_set_child(window, GTK_WIDGET(group));
+    session->window = window;
+    session->notebook = group;
+    session->page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    session->layer = GTK_FIXED(gtk_fixed_new());
+    session->terminal = VTE_TERMINAL(g_object_ref_sink(vte_terminal_new()));
+    session->focus_widget = GTK_WIDGET(session->terminal);
+    gtk_widget_set_hexpand(GTK_WIDGET(session->layer), TRUE);
+    gtk_widget_set_vexpand(GTK_WIDGET(session->layer), TRUE);
+    gtk_widget_set_size_request(GTK_WIDGET(session->terminal), 600, 400);
+    gtk_fixed_put(session->layer, GTK_WIDGET(session->terminal), 0, 0);
+    gtk_box_append(GTK_BOX(session->page), GTK_WIDGET(session->layer));
+    g_object_set_data_full(G_OBJECT(session->page), "nieves-session", session, free_image_session);
+    gtk_notebook_append_page(group, session->page, create_tab_label(session));
+    g_signal_connect(session->terminal, "window-title-changed", G_CALLBACK(on_terminal_title_changed), session);
+    g_assert_true(setup_instance_socket(root));
+    g_assert_true(setup_image_socket(session));
+    environment = g_environ_setenv(environment, "NIEVES_APP_SOCKET", instance_socket_path, TRUE);
+    environment = g_environ_setenv(environment, "NIEVES_TAB_ID", session->tab_id, TRUE);
+    gtk_window_set_default_size(window, 800, 600);
+    gtk_window_present(window);
+    vte_terminal_spawn_async(session->terminal, VTE_PTY_DEFAULT, cwd, command, environment,
+                             G_SPAWN_DEFAULT, NULL, NULL, NULL, -1, NULL,
+                             on_spawn_complete, g_object_ref(session->page));
+    g_strfreev(environment);
+    gint64 deadline = g_get_monotonic_time() + 8 * G_USEC_PER_SEC;
+    while (g_get_monotonic_time() < deadline &&
+           (!session->iav_image || !gtk_picture_get_paintable(GTK_PICTURE(session->iav_image->picture)))) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_nonnull(session->iav_image);
+    GdkTexture *texture = GDK_TEXTURE(gtk_picture_get_paintable(GTK_PICTURE(session->iav_image->picture)));
+    g_assert_nonnull(texture);
+    guint32 pixel = 0;
+    gdk_texture_download(texture, (guchar *)&pixel, sizeof(pixel));
+    g_assert_cmphex(pixel, ==, 0xffff0000);
+    g_assert_cmpint(kill(session->child_pid, SIGKILL), ==, 0);
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (session->iav_fd_plus_one && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_cmpint(session->iav_fd_plus_one, ==, 0);
+    g_assert_cmpuint(g_list_length(session->images), ==, 1);
+    TerminalImage *image = session->images->data;
+    g_assert_nonnull(gtk_picture_get_paintable(GTK_PICTURE(image->picture)));
+    gtk_window_destroy(window);
+    g_object_unref(window);
+    close_instance_socket();
+    g_rmdir(socket_dir);
+    g_rmdir(root);
+}
+
+static void test_nex_iav_playback(void)
+{
+    g_autofree char *root = g_dir_make_tmp("nieves-nex-iav-XXXXXX", NULL);
+    g_autofree char *folder = g_build_filename(root, "project", NULL);
+    g_autofree char *runtime = g_build_filename(root, "runtime", NULL);
+    g_autofree char *socket_dir = g_build_filename(runtime, "nieves", NULL);
+    g_autofree char *video = g_build_filename(folder, "video.webm", NULL);
+    g_autofree char *location = g_strdup_printf("location=%s", video);
+    g_autofree char *cwd = g_get_current_dir();
+    g_autofree char *program = g_build_filename(cwd, "modules", "fm", "fm", NULL);
+    char *pipeline[] = {"gst-launch-1.0", "-q", "videotestsrc", "pattern=ball", "num-buffers=120", "!",
+                        "video/x-raw,width=160,height=120,framerate=10/1", "!", "vp8enc", "!",
+                        "webmmux", "!", "filesink", location, NULL};
+    char *command[] = {program, folder, NULL};
+    char **environment = g_get_environ();
+    GtkWindow *window = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
+    GtkNotebook *group = create_tab_group(window);
+    ImageSession *session = g_new0(ImageSession, 1);
+    int status;
+    g_assert_cmpint(g_mkdir(folder, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir(runtime, 0700), ==, 0);
+    g_assert_true(g_spawn_sync(NULL, pipeline, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL, &status, NULL));
+    g_assert_true(g_spawn_check_wait_status(status, NULL));
+    gtk_window_set_child(window, GTK_WIDGET(group));
+    session->window = window;
+    session->notebook = group;
+    session->page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    session->layer = GTK_FIXED(gtk_fixed_new());
+    session->terminal = VTE_TERMINAL(g_object_ref_sink(vte_terminal_new()));
+    session->focus_widget = GTK_WIDGET(session->terminal);
+    gtk_widget_set_size_request(GTK_WIDGET(session->terminal), 1100, 700);
+    gtk_fixed_put(session->layer, GTK_WIDGET(session->terminal), 0, 0);
+    gtk_box_append(GTK_BOX(session->page), GTK_WIDGET(session->layer));
+    g_object_set_data_full(G_OBJECT(session->page), "nieves-session", session, free_image_session);
+    gtk_notebook_append_page(group, session->page, create_tab_label(session));
+    g_assert_true(setup_instance_socket(runtime));
+    g_assert_true(setup_image_socket(session));
+    environment = g_environ_setenv(environment, "NIEVES_APP_SOCKET", instance_socket_path, TRUE);
+    environment = g_environ_setenv(environment, "NIEVES_TAB_ID", session->tab_id, TRUE);
+    environment = g_environ_setenv(environment, "TERM", "xterm-256color", TRUE);
+    environment = g_environ_setenv(environment, "NIEVES_IAV_TEST_SINK", "fakesink", TRUE);
+    gtk_window_set_default_size(window, 1100, 750);
+    gtk_window_present(window);
+    vte_terminal_spawn_async(session->terminal, VTE_PTY_DEFAULT, folder, command, environment,
+                             G_SPAWN_DEFAULT, NULL, NULL, NULL, -1, NULL,
+                             on_spawn_complete, g_object_ref(session->page));
+    g_strfreev(environment);
+    g_assert_true(test_terminal_text_matches(session->terminal, "video.webm", TRUE, 10));
+    vte_terminal_feed_child(session->terminal, "j", 1);
+    g_assert_true(test_terminal_text_matches(session->terminal, "espacio para reproducir", TRUE, 10));
+    g_assert_cmpint(session->iav_fd_plus_one, ==, 0);
+    vte_terminal_feed_child(session->terminal, "\t ", 2);
+    gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+    while (g_get_monotonic_time() < deadline &&
+           (!session->iav_preview || !session->fm_picture ||
+            !gtk_picture_get_paintable(GTK_PICTURE(session->fm_picture)))) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_true(session->iav_preview);
+    g_assert_nonnull(session->fm_picture);
+    g_assert_nonnull(gtk_picture_get_paintable(GTK_PICTURE(session->fm_picture)));
+    g_assert_true(test_terminal_text_matches(session->terminal, "vol 100 %", TRUE, 5));
+    g_assert_true(test_terminal_text_matches(session->terminal, "❚❚", TRUE, 5));
+    GtkWidget *other_page = gtk_label_new("Otra pestaña");
+    gtk_notebook_append_page(group, other_page, gtk_label_new("Otra"));
+    gtk_notebook_set_current_page(group, 1);
+    deadline = g_get_monotonic_time() + 300 * 1000;
+    while (g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    GdkPaintable *hidden_frame = g_object_ref(gtk_picture_get_paintable(GTK_PICTURE(session->fm_picture)));
+    deadline = g_get_monotonic_time() + 400 * 1000;
+    while (g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_true(hidden_frame == gtk_picture_get_paintable(GTK_PICTURE(session->fm_picture)));
+    gtk_notebook_set_current_page(group, 0);
+    deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+    while (hidden_frame == gtk_picture_get_paintable(GTK_PICTURE(session->fm_picture)) &&
+           g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_true(hidden_frame != gtk_picture_get_paintable(GTK_PICTURE(session->fm_picture)));
+    g_object_unref(hidden_frame);
+    vte_terminal_feed_child(session->terminal, " ", 1);
+    g_assert_true(test_terminal_text_matches(session->terminal, "❚❚", FALSE, 5));
+    vte_terminal_feed_child(session->terminal, "\033OC", 3);
+    g_assert_true(test_terminal_text_matches(session->terminal, "0:05", TRUE, 5));
+    vte_terminal_feed_child(session->terminal, "\033", 1);
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (session->iav_fd_plus_one && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE));
+        poll(NULL, 0, 10);
+    }
+    g_assert_cmpint(session->iav_fd_plus_one, ==, 0);
+    gtk_window_destroy(window);
+    g_object_unref(window);
+    close_instance_socket();
+    g_remove(video); g_rmdir(folder); g_rmdir(socket_dir); g_rmdir(runtime); g_rmdir(root);
 }
 
 static void test_nex_font_fallback(void)
@@ -2436,9 +2750,13 @@ int main(int argc, char **argv)
     g_test_add_data_func("/fm/gui/editor-many-lines", GINT_TO_POINTER(1), test_fm_editor_latency);
     g_test_add_data_func("/fm/gui/editor-max-lines", GINT_TO_POINTER(2), test_fm_editor_latency);
     g_test_add_data_func("/fm/gui/editor-highlight-latency", GINT_TO_POINTER(3), test_fm_editor_latency);
-    g_test_add_data_func("/fm/gui/editor-from-terminal", GINT_TO_POINTER(0), test_fm_editor_from_terminal);
-    g_test_add_data_func("/fm/gui/editor-long-line", GUINT_TO_POINTER(5000), test_fm_editor_from_terminal);
+    g_test_add_data_func("/fm/gui/preview-from-terminal", GINT_TO_POINTER(0), test_fm_external_editor_from_terminal);
+    g_test_add_data_func("/fm/gui/external-editor-long-line", GUINT_TO_POINTER(5000), test_fm_external_editor_from_terminal);
     g_test_add_func("/fm/gui/picture", test_fm_picture);
+    g_test_add_func("/fm/gui/image-preview-from-terminal", test_fm_image_preview_from_terminal);
+    g_test_add_func("/iav/gui/shared-frames", test_iav_shared_frames);
+    g_test_add_func("/iav/gui/terminal-isolation", test_iav_terminal_isolation);
+    g_test_add_func("/iav/gui/nex-playback", test_nex_iav_playback);
     g_test_add_func("/fm/gui/font-fallback", test_nex_font_fallback);
     g_test_add_func("/fnote/gui/editor", test_note_editor);
     g_test_add_func("/req/gui/editor", test_rest_editor);

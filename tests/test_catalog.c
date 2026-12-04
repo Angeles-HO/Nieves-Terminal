@@ -56,6 +56,29 @@ static gboolean contains_reserved_row(const char *text, const ReservedOption *op
     return found;
 }
 
+static gboolean has_command_documentation(const char *documentation, const char *name)
+{
+    static const char *grouped[] = {"cd", "exit", "help", "reload", "nt"};
+    char *heading = g_strdup_printf("## %s", name);
+    char **lines = g_strsplit(documentation, "\n", -1);
+    gboolean found = FALSE;
+    for (guint index = 0; lines[index] != NULL && !found; index++) {
+        size_t length = strlen(heading);
+        if (g_str_has_prefix(lines[index], heading) && (lines[index][length] == '\0' || lines[index][length] == ' '))
+            found = TRUE;
+    }
+    for (size_t index = 0; index < G_N_ELEMENTS(grouped) && !found; index++) {
+        if (strcmp(name, grouped[index]) == 0) {
+            char *token = g_strdup_printf("`%s`", name);
+            found = strstr(documentation, token) != NULL;
+            g_free(token);
+        }
+    }
+    g_strfreev(lines);
+    g_free(heading);
+    return found;
+}
+
 static gint compare_names(gconstpointer left, gconstpointer right)
 {
     return g_strcmp0(*(char * const *)left, *(char * const *)right);
@@ -264,6 +287,20 @@ int main(void)
     for (size_t index = 0; index < G_N_ELEMENTS(reserved); index++) {
         if (!contains_reserved_row(documentation, &reserved[index]))
             g_error("Falta la fila de documentación: %s", reserved[index].long_name);
+    }
+    {
+        GKeyFile *help = g_key_file_new();
+        char *text;
+        g_assert_true(g_key_file_load_from_file(help, "lang/en/help.ini", G_KEY_FILE_NONE, NULL));
+        text = g_key_file_get_string(help, "help", "text", NULL);
+        g_assert_nonnull(text);
+        for (size_t command = 0; command < registry_completion_count(); command++) {
+            const char *name = registry_completion_name(command);
+            if (!has_command_documentation(documentation, name)) g_error("Falta documentación para %s", name);
+            if (!contains_option(text, name)) g_error("Falta %s en la lista de help", name);
+        }
+        g_free(text);
+        g_key_file_unref(help);
     }
     g_free(documentation);
     for (size_t index = 0; index < count; index++) {

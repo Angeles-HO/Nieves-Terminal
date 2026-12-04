@@ -1,6 +1,7 @@
 import array
 import codecs
 import curses
+import json
 import os
 import re
 import shlex
@@ -10,6 +11,7 @@ import stat
 import struct
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from urllib.parse import unquote_to_bytes, urlsplit
 
@@ -296,6 +298,90 @@ def watch(path, changed):
     except GLib.Error: return None
 
 
+def media_process(arguments, token, timeout):
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(['/usr/bin/python3', '-B', *arguments], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        try:
+            while not token.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('tiempo de espera agotado')
+                try:
+                    output, error = process.communicate(timeout=min(.05, remaining))
+                    if process.returncode:
+                        raise ValueError(error.decode('utf-8', 'replace').strip() or 'no se pudo inspeccionar el medio')
+                    return output
+                except subprocess.TimeoutExpired:
+                    pass
+            raise ValueError('vista previa cancelada')
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
+
+def media_preview(path, token, width, height):
+    module = ROOT / 'modules/iav'
+    data = json.loads(media_process([str(module / 'info.py'), str(path), '--json'], token, 3))
+    tags = data['tags']
+    lines = [safe(tags.get('title') or path.name)]
+    lines.extend(safe(tags[name]) for name in ('artist', 'album', 'year') if name in tags)
+    if data['duration'] is not None:
+        seconds = int(data['duration'])
+        lines.append(f'{seconds // 60}:{seconds % 60:02d}')
+    lines.extend(safe(stream['codec']) for stream in data['audio'] + data['video'])
+    media_lines = lines[:]
+    picture = None
+    if data['video'] and height > len(lines):
+        native = bool(os.environ.get('NIEVES_APP_SOCKET') and os.environ.get('NIEVES_TAB_ID'))
+        image_width = width * 9 if native else width
+        image_height = (height - len(lines)) * (18 if native else 2)
+        png = media_process([str(module / 'iav.py'), '--poster', str(path), str(min(2048, max(1, image_width))),
+                             str(min(2048, max(1, image_height)))], token, 3)
+        loader = GdkPixbuf.PixbufLoader.new_with_type('png')
+        loader.write(png)
+        loader.close()
+        picture = loader.get_pixbuf()
+        if picture and not picture.get_has_alpha():
+            picture = picture.add_alpha(False, 0, 0, 0)
+        if picture and not native:
+            lines.extend(picture_blocks(picture))
+            picture = None
+    return {'lines': lines, 'picture': picture, 'media': data, 'media_lines': media_lines}
+
+
+def picture_blocks(pix):
+    data, stride, channels = pix.get_pixels(), pix.get_rowstride(), pix.get_n_channels()
+    shades = ' ░▒▓█'
+    rows = []
+    for row in range(0, pix.get_height(), 2):
+        line = []
+        for col in range(pix.get_width()):
+            pixel = row * stride + col * channels
+            red, green, blue = data[pixel:pixel + 3]
+            line.append(shades[round((.2126 * red + .7152 * green + .0722 * blue) * 4 / 255)])
+        rows.append(''.join(line))
+    return rows
+
+
+def content_mime(data):
+    content_type, uncertain = Gio.content_type_guess(None, data)
+    mime = Gio.content_type_get_mime_type(content_type) or ''
+    if uncertain or mime == 'application/octet-stream':
+        try:
+            gi.require_version('Gst', '1.0')
+            gi.require_version('GstBase', '1.0')
+            from gi.repository import Gst, GstBase
+            Gst.init(None)
+            caps, probability = GstBase.type_find_helper_for_data(None, data)
+            if caps and not caps.is_any() and caps.get_size() and probability >= Gst.TypeFindProbability.POSSIBLE:
+                mime = caps.get_structure(0).get_name()
+        except (ImportError, ValueError, GLib.Error):
+            pass
+    return mime
+
+
 def preview(item, rules, token, width, height, icons='unicode'):
     path = item.path
     if item.kind == 'link':
@@ -304,7 +390,17 @@ def preview(item, rules, token, width, height, icons='unicode'):
             content = preview(entry(path.resolve(strict=True), rules),rules,token,width,height,icons)
             return ['→ ' + safe(item.target), *content] if isinstance(content,list) else content
         except (RuntimeError,OSError) as error: return [safe(error)]
-    if item.kind not in ('image','pdf'): return read_preview(item,rules,token,icons)
+    image = item.kind == 'image'
+    if not item.directory and stat.S_ISREG(item.info.st_mode):
+        try:
+            with path.open('rb') as source:
+                mime = content_mime(source.read(4096))
+            image = image or mime.startswith('image/')
+            if mime.startswith(('audio/', 'video/')) or mime in ('application/ogg', 'application/x-matroska'):
+                return media_preview(path, token, width, height)
+        except (OSError, ValueError, TimeoutError, GLib.Error) as error:
+            return [safe(error)]
+    if not image and item.kind != 'pdf': return read_preview(item,rules,token,icons)
     try:
         with tempfile.TemporaryDirectory() as temporary:
             if item.kind == 'pdf':
@@ -324,17 +420,7 @@ def preview(item, rules, token, width, height, icons='unicode'):
             if native:
                 if not pix.get_has_alpha(): pix = pix.add_alpha(False,0,0,0)
                 return pix
-            data, stride, channels = pix.get_pixels(), pix.get_rowstride(), pix.get_n_channels()
-            shades = ' ░▒▓█'
-            rows = []
-            for row in range(0,pix.get_height(),2):
-                line = []
-                for col in range(pix.get_width()):
-                    pixel = row*stride + col*channels
-                    red, green, blue = data[pixel:pixel+3]
-                    line.append(shades[round((.2126*red+.7152*green+.0722*blue)*4/255)])
-                rows.append(''.join(line))
-            return rows
+            return picture_blocks(pix)
     except (GLib.Error,OSError,ValueError) as error: return [safe(error),*details(item)]
 
 

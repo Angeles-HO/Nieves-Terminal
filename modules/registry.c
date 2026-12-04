@@ -17,7 +17,7 @@ static const InternalCommand commands[] = {
     {"todo", "Buscar tareas del proyecto", todo_run},
     {"wallpaper", "Cambiar el fondo de la pestaña", wallpaper_run}
 };
-static const char *shell_commands[] = {"cd", "exit", "help", "profile", "reload", "nt", "z", "nex"};
+static const char *shell_commands[] = {"cd", "exit", "help", "profile", "reload", "nt", "z", "nex", "iav"};
 
 #define HELP(command) {command, "-h", "--help", 1, 0, "text"}
 #define OPTION(command, short_name, long_name, reserved, destructive) \
@@ -28,6 +28,11 @@ static const CommandOption options[] = {
     HELP("z"), OPTION("z", "-l", "--list", 1, 0),
     HELP("nex"), OPTION("nex", NULL, "--pick", 0, 0), OPTION("nex", NULL, "--hidden", 0, 0),
     OPTION("nex", NULL, "--no-preview", 0, 0),
+    HELP("iav"), OPTION("iav", "-i", "--info", 1, 0), OPTION("iav", "-w", "--width", 0, 0),
+    OPTION("iav", "-H", "--height", 0, 0), OPTION("iav", NULL, "--start", 0, 0),
+    OPTION("iav", NULL, "--volume", 0, 0), OPTION("iav", NULL, "--mute", 0, 0),
+    OPTION("iav", NULL, "--loop", 0, 0), OPTION("iav", NULL, "--no-video", 0, 0),
+    OPTION("iav", NULL, "--json", 1, 0),
     HELP("profile"), OPTION("profile", "-l", "--list", 1, 0),
     OPTION("profile", "-c", "--create", 1, 0), OPTION("profile", "-e", "--edit", 1, 0),
     OPTION("profile", "-rm", "--remove", 1, 0), OPTION("profile", "-p", "--pick", 0, 0),

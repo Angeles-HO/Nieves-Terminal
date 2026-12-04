@@ -61,6 +61,33 @@ static int run_fm(char **arguments)
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
+static int run_iav(int argument_count, char **arguments, const Theme *theme)
+{
+    g_autofree char *exe = g_file_read_link("/proc/self/exe", NULL);
+    if (!exe) return 1;
+    g_autofree char *build = g_path_get_dirname(exe);
+    g_autofree char *root = g_path_get_dirname(build);
+    g_autofree char *script = g_build_filename(root, "modules", "iav", "iav.py", NULL);
+    g_auto(GStrv) args = g_new0(char *, argument_count + 3);
+    args[0] = g_strdup("/usr/bin/python3");
+    args[1] = g_strdup("-B");
+    args[2] = g_strdup(script);
+    for (int index = 1; index < argument_count; index++) args[index + 2] = g_strdup(arguments[index]);
+    g_auto(GStrv) environment = g_get_environ();
+    if (theme) {
+        environment = g_environ_setenv(environment, "NIEVES_IAV_PROGRESS_COLOR", theme_ansi_code(theme->prompt_color), TRUE);
+        environment = g_environ_setenv(environment, "NIEVES_IAV_TEXT_COLOR", theme_ansi_code(theme->terminal_foreground), TRUE);
+    }
+    g_autoptr(GError) error = NULL;
+    int status;
+    if (!g_spawn_sync(NULL, args, environment, G_SPAWN_CHILD_INHERITS_STDIN, NULL, NULL,
+                      NULL, NULL, &status, &error)) {
+        fprintf(stderr, "iav: %s\n", error->message);
+        return 1;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
+}
+
 static void ls_color_overrides(const Theme *theme, char *buffer, size_t capacity)
 {
     const struct {
@@ -628,6 +655,8 @@ int shell_command_execute(char *line, Theme *theme, int *exit_status, int *term_
         *exit_status = shell_visit_run(argument_count, arguments);
     } else if (strcmp(arguments[0], "nex") == 0) {
         *exit_status = run_fm(arguments);
+    } else if (strcmp(arguments[0], "iav") == 0) {
+        *exit_status = run_iav(argument_count, arguments, theme);
     } else {
         const char *image_socket = getenv("NIEVES_IMAGE_SOCKET");
         int image_hidden = strcmp(arguments[0], "mon") == 0 && isatty(STDOUT_FILENO) &&

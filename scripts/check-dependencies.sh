@@ -72,6 +72,24 @@ if ! /usr/bin/python3 -c 'import curses, gi; gi.require_version("GdkPixbuf", "2.
     suggest_package python3-gi
     suggest_package gir1.2-gdkpixbuf-2.0
 fi
+if ! /usr/bin/python3 -c 'import gi; gi.require_version("Gst", "1.0"); gi.require_version("GstApp", "1.0"); gi.require_version("GstPbutils", "1.0"); from gi.repository import Gst, GstApp, GstPbutils' 2>/dev/null; then
+    missing+=('iav necesita PyGObject y los bindings de GStreamer')
+    suggest_package python3-gi
+    suggest_package gir1.2-gstreamer-1.0
+    suggest_package gir1.2-gst-plugins-base-1.0
+elif ! /usr/bin/python3 -c 'import gi; gi.require_version("Gst", "1.0"); from gi.repository import Gst; Gst.init(None); assert all(Gst.ElementFactory.find(name) for name in ("playbin3", "appsink", "videoconvert", "videoscale", "videorate", "autoaudiosink", "matroskademux", "vp8dec"))' 2>/dev/null; then
+    missing+=('iav necesita los plugins base y good de GStreamer')
+    suggest_package gstreamer1.0-plugins-base
+    suggest_package gstreamer1.0-plugins-good
+fi
+if ! /usr/bin/python3 -c 'import cairo; import gi; gi.require_version("Gdk", "4.0"); from gi.repository import Gdk' 2>/dev/null; then
+    missing+=('iav necesita pycairo y los bindings de GDK 4')
+    suggest_package python3-cairo
+    suggest_package gir1.2-gtk-4.0
+fi
+if ! /usr/bin/python3 -c 'import gi; gi.require_version("Gst", "1.0"); from gi.repository import Gst; Gst.init(None); assert Gst.ElementFactory.find("avdec_h264")' 2>/dev/null; then
+    printf '%s\n' 'Opcional para H.264 y otros codecs: gstreamer1.0-libav'
+fi
 if find tests -type f -name '*.py' -print -quit 2>/dev/null | grep -q . &&
     ! command -v python3 >/dev/null 2>&1; then
     missing+=('python3 no está disponible para las pruebas')

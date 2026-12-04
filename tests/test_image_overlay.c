@@ -3485,18 +3485,29 @@ static int test_multitasking_performance(GtkApplication *application, guint64 *c
     for (guint index = 0; index < 2; index++) {
         GtkTextIter start, end;
         GtkTextBuffer *buffer;
-        char *response, *note_directory, *note_path, *capture;
+        char *response, *prefix, *capture = NULL;
+        GPtrArray *notes;
         if (rest_notes[index]->response_view == NULL) goto done;
         buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(rest_notes[index]->response_view));
         gtk_text_buffer_get_bounds(buffer, &start, &end);
         response = gtk_text_buffer_get_text(buffer, &start, &end, FALSE);
         if (strstr(response, "performance-ok") == NULL) { g_free(response); goto done; }
         g_free(response);
-        note_directory = fnote_project_directory(directory, directory);
-        note_path = g_strdup_printf("%s/capture-%u.md", note_directory, index == 0 ? 2 : 6);
-        capture = fnote_read(note_path, directory, &error);
-        g_free(note_directory);
-        g_free(note_path);
+        notes = fnote_list(directory, directory, &error);
+        if (notes == NULL) goto done;
+        prefix = g_strdup_printf("capture-%u-", index == 0 ? 2 : 6);
+        for (guint item = 0; item < notes->len; item++) {
+            const char *path = g_ptr_array_index(notes, item);
+            char *name = g_path_get_basename(path);
+            gboolean matches = g_str_has_prefix(name, prefix);
+            g_free(name);
+            if (matches) {
+                capture = fnote_read(path, directory, &error);
+                break;
+            }
+        }
+        g_free(prefix);
+        g_ptr_array_unref(notes);
         if (capture == NULL) goto done;
         if (strstr(capture, "8000\n") == NULL) { g_free(capture); goto done; }
         g_free(capture);

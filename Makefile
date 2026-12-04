@@ -20,7 +20,7 @@ SHELL_LIBS := $(shell $(PKG_CONFIG) --libs $(SHELL_PACKAGES) 2>/dev/null) -lm
 SHELL_SOURCES := src/main.c src/theme.c src/fnote.c src/shell/prompt.c src/shell/history.c src/shell/visits.c src/shell/input.c src/shell/commands.c src/shell/aliases.c modules/registry.c modules/fnote/fnote.c modules/pinfo/pinfo.c modules/icat/icat.c modules/icat/preview.c modules/icat/sixel.c modules/mon/mon.c modules/mon/json.c modules/ts/ts.c modules/todo/todo.c modules/wallpaper/wallpaper.c modules/req/req.c modules/req/core/http.c modules/req/core/rest.c modules/req/core/history.c
 SHELL_OBJECTS := $(SHELL_SOURCES:%.c=$(BUILD_DIR)/%.o)
 
-TEST_TARGETS := test-image-overlay test-image-instance-isolation test-floating test-performance test-vte-glow-probe test-prompt test-mon test-fnote test-fnote-gui test-pinfo test-window-process test-req test-todo test-ts test-python test-catalog
+TEST_TARGETS := test-image-overlay test-image-instance-isolation test-floating test-performance test-vte-glow-probe test-prompt test-mon test-fnote test-fnote-gui test-fm test-fm-gui test-iav test-pinfo test-window-process test-req test-todo test-ts test-python test-catalog
 
 .PHONY: all gui shell install run run-shell check $(TEST_TARGETS) asan clean
 
@@ -57,6 +57,8 @@ install-fm:
 	install -d "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/modules/fm" "$(DESTDIR)$(PREFIX)/share/nieves-terminal/fm" "$(DESTDIR)$(PREFIX)/bin"
 	install -m 755 modules/fm/fm "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/modules/fm/"
 	install -m 644 modules/fm/*.py "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/modules/fm/"
+	install -d "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/modules/iav"
+	install -m 644 modules/iav/*.py "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/modules/iav/"
 	install -m 644 share/nieves-terminal/fm/icons.ini "$(DESTDIR)$(PREFIX)/share/nieves-terminal/fm/"
 	ln -sfn ../lib/nieves-terminal/modules/fm/fm "$(DESTDIR)$(PREFIX)/bin/nex"
 	@if test "$$(readlink -- "$(DESTDIR)$(PREFIX)/bin/fm")" = ../lib/nieves-terminal/modules/fm/fm; then rm -- "$(DESTDIR)$(PREFIX)/bin/fm"; fi
@@ -137,9 +139,11 @@ test-fnote: $(SHELL_TARGET)
 	$(CC) $(CFLAGS) $(SHELL_CFLAGS) tests/test_fnote.c src/fnote.c modules/fnote/fnote.c modules/registry.c $(SHELL_LIBS) -o $(BUILD_DIR)/test-fnote
 	./$(BUILD_DIR)/test-fnote
 
-.PHONY: test-fm test-fm-gui
 test-fm: $(SHELL_TARGET)
-	PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest tests.test_fm
+	PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest -v tests.test_fm
+
+test-iav: $(SHELL_TARGET)
+	PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest tests.test_iav
 
 $(BUILD_DIR)/test-fnote-gui: tests/test_fnote_gui.c $(GUI_TARGET) $(SHELL_TARGET)
 	$(CC) $(CFLAGS) $(GUI_CFLAGS) tests/test_fnote_gui.c src/fnote.c src/submodules/init.c src/theme.c $(REQ_CORE) $(REQ_RESOURCE) $(GUI_LIBS) -o $(BUILD_DIR)/test-fnote-gui

@@ -2,6 +2,7 @@
 import argparse
 import base64
 import curses
+import json
 import locale
 import os
 import queue
@@ -14,8 +15,10 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from model import date_text, details, entry, extension, icon_prefix, load_rules, owner, safe, size_text, sort_entries
-from desktop import JSON_TOKEN, EditorNotConfigured, PreviewNavigation, actions, applications, bookmarks, cell_slice, cell_width, clip, colors, double_click_ms, icon_set, key_release_ms, launch_application, native_mouse_reporting, preview, request, scrollbar, settings, show_picture, watch, wrapped_lines
+from model import ROOT, date_text, details, entry, extension, icon_prefix, load_rules, owner, safe, size_text, sort_entries
+from desktop import JSON_TOKEN, EditorNotConfigured, PreviewNavigation, actions, applications, bookmarks, cell_slice, cell_width, clip, colors, content_mime, double_click_ms, icon_set, key_release_ms, launch_application, media_process, native_mouse_reporting, picture_blocks, preview, request, scrollbar, settings, show_picture, watch, wrapped_lines
+sys.path.insert(0, str(ROOT / 'modules/iav'))
+from controls import classic_bar, matching_neighbors
 
 
 KEYS = ['↑↓ / j k   Mover', 'Enter / →   Entrar o previsualizar', '← / Retroceso   Subir',
@@ -23,6 +26,7 @@ KEYS = ['↑↓ / j k   Mover', 'Enter / →   Entrar o previsualizar', '← / R
         '/   Filtrar   ·   .   Ocultos', 'p   Vista previa   ·   i   Metadatos',
         's   Orden   ·   r   Recargar', 'o   Gestor   ·   x   Aplicación',
         'e / E   Editor externo', 't   Pestaña   ·   y   Copiar ruta',
+        'Multimedia: espacio / k pausa · ← → ±5 s · j l ±10 s · ↑ ↓ volumen · m silencio',
         'q   Salir en esta carpeta   ·   Q   Salir sin cambiar',
         'Shift+arrastrar   Seleccionar texto en VTE']
 
@@ -77,6 +81,17 @@ class Browser:
         self.pending_preview = None
         self.deadline = None
         self.picture = False
+        self.media = None
+        self.media_process = None
+        self.media_token = None
+        self.media_native = False
+        self.media_lines = []
+        self.media_frame = []
+        self.media_status = ''
+        self.media_autostart = None
+        self.media_neighbors = None
+        self.media_pending_direction = None
+        self.media_dragging = False
         self.hits = []
         self.result = None
         self.done = False
@@ -94,6 +109,11 @@ class Browser:
 
     def load(self, path, select=None, history=True):
         path = Path(os.path.abspath(path))
+        self.stop_media()
+        self.clear_picture()
+        self.media = None
+        self.reading.set()
+        self.pending_preview = self.deadline = None
         self.scanning.set()
         token = self.scanning = threading.Event()
         self.loading = True
@@ -192,7 +212,10 @@ class Browser:
             self.list_rows.append((index, item))
 
     def schedule(self):
+        self.stop_media()
+        self.media_autostart = None
         self.clear_picture()
+        self.media = None
         self.reading.set()
         self.reading = threading.Event()
         self.lines, self.scroll = [], 0
@@ -207,7 +230,153 @@ class Browser:
             except (OSError,ValueError): pass
             self.picture = False
 
+    def stop_media(self):
+        process, self.media_process = self.media_process, None
+        if self.media_token:
+            self.media_token.set()
+            self.media_token = None
+        if process:
+            if process.poll() is None:
+                try:
+                    process.stdin.write(b'stop\n'); process.stdin.flush()
+                    process.wait(timeout=.3)
+                except (OSError, subprocess.TimeoutExpired):
+                    process.terminate()
+                    try: process.wait(timeout=.7)
+                    except subprocess.TimeoutExpired:
+                        process.kill(); process.wait()
+            process.stdin.close()
+            if self.media_native:
+                try: request('FM_CLEAR')
+                except (OSError, ValueError): pass
+                self.picture = False
+        self.media_native = False
+        self.media_dragging = False
+
+    def media_command(self, command):
+        if self.media_process and self.media_process.poll() is None:
+            self.media_process.stdin.write((command + '\n').encode())
+            self.media_process.stdin.flush()
+            return True
+        return False
+
+    def start_media(self):
+        if not self.item or not self.media: return
+        self.stop_media()
+        self.clear_picture()
+        self.reading.set()
+        self.reading = threading.Event()
+        self.pending_preview = self.deadline = None
+        self.media_frame = []
+        self.media_status = 'Abriendo...'
+        offset = len(details(self.item)) if self.metadata else 0
+        image_row = 2 + offset + len(self.media_lines)
+        image_rows = self.height - offset - len(self.media_lines) - 2
+        if self.media['video'] and image_rows < 1:
+            self.notify('Sin espacio para el video'); return
+        native = bool(os.environ.get('NIEVES_APP_SOCKET') and os.environ.get('NIEVES_TAB_ID'))
+        width = min(2048, max(1, self.preview_width * (9 if native else 1)))
+        height = min(2048, max(1, image_rows * (18 if native else 2)))
+        arguments = ['/usr/bin/python3', '-B', str(ROOT / 'modules/iav/iav.py'), '--embedded',
+                     str(self.item.path), str(width), str(height)]
+        if native and self.media['video']:
+            arguments += [str(self.preview_start + 1), str(image_row), str(self.preview_width), str(image_rows)]
+        process = subprocess.Popen(arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.media_process, self.media_native = process, native and bool(self.media['video'])
+        token = self.media_token = threading.Event()
+        self.media_neighbors = None
+        self.media_pending_direction = None
+        paths = [item.path if not item.directory else None for item in self.visible]
+        media_type = 'video' if self.media['video'] else 'audio'
+        index = self.index
+        def find_neighbors():
+            def probe(path):
+                if path is None or token.is_set(): return None
+                try:
+                    with path.open('rb') as source: mime = content_mime(source.read(4096))
+                    if not (mime.startswith(('audio/', 'video/')) or mime in ('application/ogg', 'application/x-matroska')):
+                        return None
+                    info = json.loads(media_process([str(ROOT / 'modules/iav/info.py'), str(path), '--json'], token, 3))
+                    return 'video' if info['video'] else 'audio' if info['audio'] else None
+                except (OSError, ValueError, TimeoutError, KeyError): return None
+            neighbors = matching_neighbors(paths, index, media_type, probe, token.is_set)
+            if not token.is_set(): self.events.put((token, 'media_neighbors', neighbors))
+        threading.Thread(target=find_neighbors, daemon=True).start()
+        frame_pending = self.media_frame_pending = threading.Event()
+        def read():
+            finished = False
+            try:
+                with process.stdout:
+                    for line in process.stdout:
+                        if token.is_set(): break
+                        event = json.loads(line)
+                        if event.get('type') == 'frame':
+                            if frame_pending.is_set(): continue
+                            frame_pending.set()
+                        finished |= event.get('type') in ('end', 'error')
+                        self.events.put((token, 'media', event))
+                if not token.is_set() and not finished:
+                    self.events.put((token, 'media', {'type':'error', 'message':'el reproductor terminó inesperadamente'}))
+            except (OSError, ValueError):
+                if not token.is_set(): self.events.put((token, 'media', {'type':'error', 'message':'error del reproductor'}))
+        threading.Thread(target=read, daemon=True).start()
+        self.update_media_lines()
+
+    def update_media_lines(self):
+        offset = len(details(self.item)) if self.metadata and self.item else 0
+        available = max(0, self.height - offset - len(self.media_lines) - 2)
+        frame = self.media_frame[:available]
+        status = self.media_status.split('\n', 1)
+        self.lines = self.media_lines + frame + [''] * (available - len(frame)) + (status + [''])[:2]
+
+    def navigate_media(self, direction):
+        if self.media_neighbors is None:
+            self.media_pending_direction = direction
+            return
+        index = self.media_neighbors[0 if direction < 0 else 1]
+        if index is None or not 0 <= index < len(self.visible): return
+        self.index = index
+        self.wanted = self.item.name
+        path = self.item.path
+        self.schedule()
+        self.media_autostart = path
+
+    def media_event(self, event):
+        kind = event.get('type')
+        if kind == 'ready':
+            self.media_size = event['width'], event['height']
+            if self.media_native: self.picture = True
+        elif kind == 'status':
+            self.media_position = event['position']
+            self.media_status, self.media_spans, self.media_disabled = classic_bar(
+                self.preview_width, event['position'], self.media.get('duration') or 0,
+                event['volume'], event['paused'], event['muted'], os.environ.get('NIEVES_NERD_ICONS') == '1',
+                self.config.get('iav_show_previous', 'false').lower() == 'true',
+                self.media_neighbors is not None and self.media_neighbors[0] is not None,
+                self.media_neighbors is not None and self.media_neighbors[1] is not None)
+            start, end = self.media_spans['seek']
+            self.media_bar_size = end - start
+            self.media_paused = event['paused']
+        elif kind == 'frame':
+            self.media_frame_pending.clear()
+            from gi.repository import GdkPixbuf, GLib
+            width, height = self.media_size
+            pixels = base64.b64decode(event['data'], validate=True)
+            if len(pixels) != width * height * 4: raise ValueError('fotograma inválido')
+            pixbuf = GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(pixels), GdkPixbuf.Colorspace.RGB, True, 8,
+                                                      width, height, width * 4)
+            self.media_frame = picture_blocks(pixbuf)
+        elif kind == 'end':
+            self.media_status = 'Terminado'
+            if self.config.get('iav_autoplay_next', 'false').lower() == 'true':
+                self.navigate_media(1)
+                if self.media: self.update_media_lines()
+                return
+        elif kind == 'error': self.media_status = 'Error: ' + safe(event.get('message', 'reproducción'))
+        self.update_media_lines()
+
     def tick(self):
+        if self.media_process: self.media_process.poll()
         if self.applications is not None and self.app_number_at and time.monotonic() >= self.app_number_at:
             try: self.select_application(int(self.app_number)-1)
             except (OSError, ValueError, RuntimeError) as error: self.notify(error)
@@ -256,11 +425,32 @@ class Browser:
                 if isinstance(value,list): self.lines = value
                 else:
                     try:
+                        if isinstance(value, dict):
+                            self.lines = value['lines']
+                            self.media = value.get('media')
+                            if self.media:
+                                self.media_lines = value['media_lines'][:]
+                                self.lines = self.media_lines + ['espacio para reproducir'] + self.lines[len(self.media_lines):]
+                                if self.item and self.media_autostart == self.item.path:
+                                    self.media_autostart = None
+                                    self.start_media()
+                                    continue
+                            value = value['picture']
+                        if value is None: continue
                         offset = len(details(self.item)) if self.metadata else 0
+                        offset += len(self.lines)
                         if self.height > offset:
                             show_picture(value,self.preview_start+1,2+offset,self.preview_width,self.height-offset)
                             self.picture = True
                     except (OSError,ValueError) as error: self.notify(error)
+            elif event == 'media':
+                try: self.media_event(value)
+                except (OSError, ValueError) as error: self.notify(error)
+            elif event == 'media_neighbors':
+                self.media_neighbors = value
+                if self.media_pending_direction is not None:
+                    direction, self.media_pending_direction = self.media_pending_direction, None
+                    self.navigate_media(direction)
             elif event == 'error':
                 self.loading = False
                 self.notify(value)
@@ -419,6 +609,12 @@ class Browser:
             for row, (line_index, line) in enumerate(display[self.scroll:self.scroll+self.height], 2):
                 fragment = cell_slice(line, self.navigation.x, width)
                 self.write(row, start+1, fragment, width)
+                if (self.media_process and line_index == len(lines) - 1 and
+                        not self.navigation.wrap and self.navigation.x == 0):
+                    for name in getattr(self, 'media_disabled', ()):
+                        if name in self.media_spans:
+                            low, high = self.media_spans[name]
+                            self.write(row, start+1+low, line[low:high], high-low, curses.A_DIM)
                 if self.item and self.item.path.suffix.lower() == '.json' and line_index >= len(meta) and not self.navigation.wrap and self.navigation.x == 0:
                     for token in JSON_TOKEN.finditer(fragment):
                         value = token.group()
@@ -465,6 +661,8 @@ class Browser:
             if cols >= 10:
                 self.write(rows-1, cols-10, 'Esc cerrar', 10)
                 self.hits.append((rows-1, cols-10, cols, 'shortcut', '\x1b'))
+        elif self.focus == 'preview' and self.media:
+            self.write(rows-1, 0, 'espacio / k pausa · ←→ ±5 s · j l ±10 s · ↑↓ volumen · m silencio · n siguiente · Esc volver', cols-1)
         else:
             help_text = '? ayuda'
             col = 0
@@ -521,6 +719,8 @@ class Browser:
                 self.schedule()
 
     def leave_preview(self):
+        if self.media_process:
+            self.schedule()
         self.overlay = False
         self.focus = 'list'
         self.navigation.direction = self.navigation.last = None
@@ -616,10 +816,44 @@ class Browser:
                 _, col, row, _, button = curses.getmouse()
             except curses.error:
                 return
+            if self.media_dragging and button & curses.BUTTON1_RELEASED:
+                self.media_dragging = False
+                return
+            if self.media_dragging and button & getattr(curses, 'REPORT_MOUSE_POSITION', 0):
+                spans = getattr(self, 'media_spans', {})
+                if 'seek' in spans:
+                    low, high = spans['seek']
+                    fraction = min(1, max(0, (col - self.preview_start - 1 - low) / max(1, high - low - 1)))
+                    self.media_command(f'seek {fraction}')
+                return
+            if (self.focus == 'preview' and self.media_process and self.media_process.poll() is None and
+                    button & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED)):
+                status_row = 1 + self.height
+                spans = getattr(self, 'media_spans', {})
+                column = col - self.preview_start - 1
+                action = next((name for name, (low, high) in spans.items()
+                               if low <= column < high and row == status_row - (name == 'seek')), None)
+                if action == 'seek':
+                    low, high = spans['seek']
+                    self.media_dragging = bool(button & curses.BUTTON1_PRESSED)
+                    self.media_command(f'seek {(column - low) / max(1, high - low - 1)}'); return
+                if action in ('previous', 'next'):
+                    self.navigate_media(-1 if action == 'previous' else 1); return
+                command = {'pause':'pause', 'back5':'left', 'forward5':'right', 'back10':'back10',
+                           'forward10':'forward10', 'mute':'mute'}.get(action)
+                if command:
+                    self.media_command(command); return
+                offset = len(details(self.item)) if self.metadata and self.item else 0
+                if 2 + offset + len(self.media_lines) <= row < status_row - 1 and col > self.preview_start:
+                    self.media_command('pause')
+                    return
             if button & (curses.BUTTON4_PRESSED | curses.BUTTON5_PRESSED):
                 self.last_click = None
                 direction = -1 if button & curses.BUTTON4_PRESSED else 1
                 if col >= self.preview_start:
+                    if self.focus == 'preview' and self.media_process and self.media_process.poll() is None:
+                        self.media_command('up' if direction < 0 else 'down')
+                        return
                     if button & getattr(curses, 'BUTTON_SHIFT', 0):
                         self.navigation.x = max(0, min(self.navigation.maximum, self.navigation.x + direction * 4))
                     else:
@@ -671,6 +905,22 @@ class Browser:
         if self.focus == 'preview':
             if key == '\x1b':
                 self.leave_preview(); return
+            if self.media and key == 'q':
+                self.leave_preview(); return
+            if self.media and key == 'f' and not (os.environ.get('NIEVES_APP_SOCKET') and os.environ.get('NIEVES_TAB_ID')):
+                self.notify('Pantalla completa no disponible'); return
+            if self.media and key in (' ', 'k'):
+                if not self.media_command('pause'): self.start_media()
+                return
+            if self.media_process and self.media_process.poll() is None:
+                if key in ('n', 'N'):
+                    self.navigate_media(1 if key == 'n' else -1); return
+                command = {curses.KEY_LEFT:'left', curses.KEY_RIGHT:'right', curses.KEY_UP:'up',
+                           curses.KEY_DOWN:'down', 'm':'mute', 'j':'back10', 'l':'forward10'}.get(key)
+                if command:
+                    self.media_command(command); return
+                if isinstance(key, str) and len(key) == 1 and key in '0123456789':
+                    self.media_command(f'seek {int(key) / 10}'); return
             if key in (curses.KEY_LEFT, curses.KEY_RIGHT):
                 if self.navigation.horizontal(-1 if key == curses.KEY_LEFT else 1, time.monotonic()):
                     self.leave_preview()
@@ -739,10 +989,12 @@ class Browser:
         curses.set_escdelay(40)
         try: curses.curs_set(0)
         except curses.error: pass
-        available, _ = curses.mousemask(curses.ALL_MOUSE_EVENTS)
+        available, _ = curses.mousemask(curses.ALL_MOUSE_EVENTS | getattr(curses, 'REPORT_MOUSE_POSITION', 0))
         curses.mouseinterval(0)
         self.mouse_enabled = bool(available)
-        if self.mouse_enabled: native_mouse_reporting(True)
+        if self.mouse_enabled:
+            native_mouse_reporting(True)
+            os.write(1, b'\x1b[?1002h')
         self.palette = colors(self.config)
         self.large = False; self.height = 1; self.preview_width = 40
         self.load(self.path)
@@ -771,7 +1023,10 @@ class Browser:
                     try: self.handle(key)
                     except (OSError, ValueError, RuntimeError, GLib.Error, subprocess.SubprocessError) as error: self.notify(error)
         finally:
-            if self.mouse_enabled: native_mouse_reporting(False)
+            if self.mouse_enabled:
+                os.write(1, b'\x1b[?1002l')
+                native_mouse_reporting(False)
+            self.stop_media()
             self.reading.set(); self.scanning.set()
             self.clear_picture()
             if self.monitor: self.monitor.cancel()

@@ -119,6 +119,14 @@ fc-cache ~/.local/share/fonts
 
 Reiniciá la otra terminal y habilitá la fuente como respaldo si su configuración lo requiere. Los colores son los de `ls_*` y la paleta JSON de `req`. Las reglas locales de `$XDG_CONFIG_HOME/nieves-terminal/fm/icons.ini` sobrescriben las del paquete por clave. Las preferencias (`fm_quit_cd`, `fm_show_hidden`, `fm_metadata`, `fm_preview`, `fm_date`, `fm_sort` y `editor_command`) van en `nieves.conf`. Para usar un IDE, por ejemplo, `editor_command=code -g {file}:{line}`.
 
+## iav
+
+`iav ARCHIVO` reproduce audio o video en una terminal interactiva. `iav -i ARCHIVO` inspecciona el archivo sin reproducirlo; añade `--json` para obtener los metadatos estructurados. `-w ANCHO` y `-H ALTO` limitan las dimensiones del video. `--start TIEMPO` acepta segundos, `M:SS` o `H:MM:SS`; `--volume N`, `--mute`, `--loop` y `--no-video` ajustan la reproducción inicial.
+
+Espacio o `k` alterna pausa; las flechas izquierda y derecha buscan cinco segundos, `j` y `l` buscan diez, arriba y abajo cambian el volumen y `m` silencia. Los números buscan por décimas; `n` y `N` avanzan o retroceden entre medios del mismo tipo. `q` o Esc detiene la reproducción. La barra admite clic y arrastre para buscar y rueda para el volumen.
+
+En `$XDG_CONFIG_HOME/nieves-terminal/nieves.conf` (o `~/.config/nieves-terminal/nieves.conf`) `iav_show_previous=true` muestra el botón anterior e `iav_autoplay_next=true` reproduce el siguiente al terminar. Ambos están desactivados por defecto. En Nex, los vecinos siguen el orden y filtro visibles; en `iav` independiente siguen el orden natural del directorio.
+
 ## preview
 
 `preview ARCHIVO` muestra una imagen o la primera página de un PDF. Para PDF requiere `pdftoppm` de Poppler; la página se convierte en un directorio temporal privado y se muestra mediante `icat`. Usa `preview -- ARCHIVO` para rutas que comienzan con `-`. Fuera de una terminal interactiva no se muestra la imagen.

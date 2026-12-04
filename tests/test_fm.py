@@ -1,10 +1,14 @@
 import errno
+import base64
 import fcntl
 import curses
+import configparser
 import os
 import pty
 import runpy
 import select
+import shlex
+import shutil
 import signal
 import struct
 import subprocess
@@ -24,6 +28,26 @@ from model import LIMIT, entry, extension, load_rules, natural, read_preview, sa
 
 
 class NexTests(unittest.TestCase):
+    def test_packaged_icon_font_coverage(self):
+        if not shutil.which('fc-query') or not shutil.which('fc-match'):
+            self.skipTest('fontconfig no está instalado')
+        rules = configparser.ConfigParser(interpolation=None)
+        rules.read(ROOT / 'share/nieves-terminal/fm/icons.ini', encoding='utf-8')
+        dejavu = subprocess.check_output(['fc-match', '-f', '%{family}\n%{file}', 'DejaVu Sans Mono'], text=True).splitlines()
+        self.assertIn('DejaVu Sans Mono', dejavu[0])
+        fonts = {'nerd': ROOT / 'share/nieves-terminal/fonts/SymbolsNerdFontMono-Regular.ttf',
+                 'unicode': Path(dejavu[1])}
+        for section, font in fonts.items():
+            ranges = subprocess.check_output(['fc-query', '--format=%{charset}', str(font)], text=True).split()
+            spans = [tuple(int(point, 16) for point in (item.split('-') if '-' in item else (item, item)))
+                     for item in ranges]
+            for name, value in rules.items(section):
+                for char in value:
+                    with self.subTest(section=section, name=name, character=char):
+                        code = ord(char)
+                        self.assertTrue(any(start <= code <= end for start, end in spans), f'U+{code:04X}')
+                        if section == 'nerd': self.assertFalse(0xF500 <= code <= 0xFD46, f'U+{code:04X}')
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -32,6 +56,329 @@ class NexTests(unittest.TestCase):
         self.folder.mkdir()
         (self.folder/'file10.txt').write_text('ten')
         (self.folder/'file2.txt').write_text('two')
+
+    def test_media_preview_uses_content_without_playback(self):
+        from desktop import preview
+        from unittest.mock import patch
+        path = self.folder/'video.txt'
+        subprocess.run(['gst-launch-1.0', '-q', 'videotestsrc', 'num-buffers=20', '!',
+                        'video/x-raw,width=160,height=120,framerate=10/1', '!', 'vp8enc',
+                        '!', 'webmmux', '!', 'filesink', 'location=' + str(path)], check=True, timeout=30)
+        with patch.dict(os.environ, {'NIEVES_APP_SOCKET':'/fake', 'NIEVES_TAB_ID':'a'*36}):
+            result = preview(entry(path, load_rules()), load_rules(), threading.Event(), 30, 10)
+        self.assertIsInstance(result, dict)
+        self.assertTrue(result['media']['video'])
+        self.assertIsNotNone(result['picture'])
+        self.assertTrue(any('VP8' in line for line in result['lines']))
+        with patch.dict(os.environ, {'NIEVES_APP_SOCKET':'', 'NIEVES_TAB_ID':''}):
+            result = preview(entry(path, load_rules()), load_rules(), threading.Event(), 30, 10)
+        self.assertIsNone(result['picture'])
+        self.assertTrue(any(set('░▒▓█').intersection(line) for line in result['lines']))
+
+    def test_media_preview_process_cancels(self):
+        from desktop import media_process
+        token = threading.Event()
+        timer = threading.Timer(.1, token.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        started = time.monotonic()
+        with self.assertRaisesRegex(ValueError, 'cancelada'):
+            media_process(['-c', 'import time; time.sleep(20)'], token, 3)
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_mp4_iso4_preview_detected_by_content(self):
+        from desktop import preview
+        from unittest.mock import patch
+        for element in ('x264enc', 'h264parse', 'mp4mux', 'avdec_h264'):
+            result = subprocess.run(['gst-inspect-1.0', element], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if result.returncode:
+                self.skipTest('el fixture MP4 requiere ' + element)
+        path = self.folder/'video.txt'
+        subprocess.run(['gst-launch-1.0', '-q', 'videotestsrc', 'num-buffers=20', '!',
+                        'video/x-raw,width=160,height=120,framerate=10/1', '!', 'x264enc',
+                        'tune=zerolatency', '!', 'h264parse', '!', 'mp4mux', '!', 'filesink',
+                        'location=' + str(path)], check=True, timeout=30)
+        with path.open('r+b') as stream:
+            original = stream.read(32)
+            self.assertEqual(original[4:8], b'ftyp')
+            stream.seek(0)
+            stream.write(original[:8] + b'iso4' + original[12:16] + b'iso4isomobs1iso2')
+        with patch.dict(os.environ, {'NIEVES_APP_SOCKET':'/fake', 'NIEVES_TAB_ID':'a'*36}):
+            result = preview(entry(path, load_rules()), load_rules(), threading.Event(), 30, 10)
+        self.assertIsInstance(result, dict, result)
+        self.assertTrue(result['media']['video'])
+        self.assertIsNotNone(result['picture'])
+
+    def test_video_preview_playback_controls_and_selection(self):
+        from desktop import preview
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        video = self.folder/'video.data'
+        subprocess.run(['gst-launch-1.0', '-q', 'videotestsrc', 'num-buffers=120', '!',
+                        'video/x-raw,width=160,height=120,framerate=10/1', '!', 'vp8enc',
+                        '!', 'webmmux', '!', 'filesink', 'location=' + str(video)], check=True, timeout=30)
+        browser_type = runpy.run_path(str(FM))['Browser']
+        browser = browser_type(self.folder, SimpleNamespace(hidden=False, no_preview=False, pick=False),
+                               {'nex_sort':'name', 'nex_key_release_ms':'650'}, False)
+        self.addCleanup(browser.stop_media)
+        browser.loading = False
+        browser.wanted = None
+        browser.entries = [entry(video, browser.rules), entry(self.folder/'file2.txt', browser.rules)]
+        browser.refresh('video.data')
+        browser.palette = {}
+        class Screen:
+            def getmaxyx(self): return (24, 128)
+            def erase(self): pass
+            def addstr(self, *args): pass
+            def refresh(self): pass
+        browser.screen = Screen()
+        browser.draw()
+        with patch.dict(os.environ, {'NIEVES_APP_SOCKET':'', 'NIEVES_TAB_ID':'', 'NIEVES_IAV_TEST_SINK':'fakesink'}):
+            result = preview(browser.item, browser.rules, threading.Event(), browser.preview_width, browser.height)
+            browser.pending_preview = None
+            browser.events.put((browser.reading, 'preview', result))
+            browser.tick()
+            self.assertIsNone(browser.media_process)
+            browser.focus = 'preview'
+            browser.handle(' ')
+            process = browser.media_process
+            self.assertIsNotNone(process)
+            deadline = time.monotonic() + 8
+            while not browser.media_frame and time.monotonic() < deadline:
+                browser.tick()
+                threading.Event().wait(.02)
+            self.assertTrue(browser.media_frame)
+            browser.handle(' ')
+            deadline = time.monotonic() + 5
+            while not getattr(browser, 'media_paused', False) and time.monotonic() < deadline:
+                browser.tick()
+                threading.Event().wait(.02)
+            self.assertTrue(browser.media_paused)
+            browser.handle(curses.KEY_HOME)
+            browser.handle('l')
+            deadline = time.monotonic() + 5
+            while browser.media_position < 9 and time.monotonic() < deadline:
+                browser.tick()
+                threading.Event().wait(.02)
+            self.assertGreaterEqual(browser.media_position, 9)
+            browser.handle('j')
+            deadline = time.monotonic() + 5
+            while browser.media_position > 2 and time.monotonic() < deadline:
+                browser.tick()
+                threading.Event().wait(.02)
+            self.assertLess(browser.media_position, 2)
+            browser.handle('k')
+            deadline = time.monotonic() + 5
+            while browser.media_paused and time.monotonic() < deadline:
+                browser.tick()
+                threading.Event().wait(.02)
+            self.assertFalse(browser.media_paused)
+            browser.handle('k')
+            status_row = 1 + browser.height
+            bar_start = browser.preview_start + 1 + browser.media_spans['seek'][0]
+            with patch('curses.getmouse', return_value=(0, bar_start + browser.media_bar_size * 3 // 4,
+                                                       status_row - 1, 0, curses.BUTTON1_PRESSED)):
+                browser.handle(curses.KEY_MOUSE)
+            deadline = time.monotonic() + 5
+            while browser.media_position < 7 and time.monotonic() < deadline:
+                browser.tick()
+                threading.Event().wait(.02)
+            self.assertGreaterEqual(browser.media_position, 7)
+            with patch('curses.getmouse', return_value=(0, browser.preview_start + 2, status_row - 2,
+                                                       0, curses.BUTTON1_PRESSED)):
+                browser.handle(curses.KEY_MOUSE)
+            deadline = time.monotonic() + 5
+            while browser.media_paused and time.monotonic() < deadline:
+                browser.tick()
+                threading.Event().wait(.02)
+            self.assertFalse(browser.media_paused)
+            browser.handle('q')
+            self.assertEqual(browser.focus, 'list')
+            self.assertFalse(browser.done)
+            self.assertIsNone(browser.media_process)
+            self.assertIsNotNone(process.poll())
+            browser.pending_preview = None
+            browser.events.put((browser.reading, 'preview', result))
+            browser.tick()
+            browser.focus = 'preview'
+            browser.handle(' ')
+            process = browser.media_process
+            browser.focus = 'list'
+            browser.move(-1)
+            self.assertNotEqual(browser.item.path, video)
+            self.assertIsNone(browser.media_process)
+            self.assertIsNotNone(process.poll())
+
+    def test_media_neighbors_follow_visible_order_and_autoplay(self):
+        from desktop import preview
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        first = self.folder/'clip1.webm'
+        subprocess.run(['gst-launch-1.0', '-q', 'videotestsrc', 'num-buffers=120', '!',
+                        'video/x-raw,width=80,height=60,framerate=10/1', '!', 'vp8enc',
+                        '!', 'webmmux', '!', 'filesink', 'location=' + str(first)], check=True, timeout=30)
+        for name in ('clip3.webm', 'clip10.webm', '.clip0.webm', 'other.webm'):
+            shutil.copyfile(first, self.folder/name)
+        audio = self.folder/'clip2.ogg'
+        subprocess.run(['gst-launch-1.0', '-q', 'audiotestsrc', 'num-buffers=20', '!', 'vorbisenc',
+                        '!', 'oggmux', '!', 'filesink', 'location=' + str(audio)], check=True, timeout=30)
+        browser_type = runpy.run_path(str(FM))['Browser']
+        browser = browser_type(self.folder, SimpleNamespace(hidden=False, no_preview=False, pick=False),
+                               {'nex_sort':'name', 'iav_autoplay_next':'true', 'iav_show_previous':'true'}, False)
+        self.addCleanup(browser.stop_media)
+        browser.loading = False
+        browser.entries = [entry(path, browser.rules) for path in self.folder.iterdir()]
+        browser.query = 'clip'
+        browser.refresh(first.name)
+        browser.palette = {}
+        class Screen:
+            def getmaxyx(self): return (24, 128)
+            def erase(self): pass
+            def addstr(self, *args): pass
+            def refresh(self): pass
+        browser.screen = Screen()
+        browser.draw()
+        def wait_until(predicate):
+            deadline = time.monotonic() + 12
+            while not predicate() and time.monotonic() < deadline:
+                browser.tick()
+                threading.Event().wait(.02)
+            self.assertTrue(predicate())
+        with patch.dict(os.environ, {'NIEVES_APP_SOCKET':'', 'NIEVES_TAB_ID':'', 'NIEVES_IAV_TEST_SINK':'fakesink'}):
+            result = preview(browser.item, browser.rules, threading.Event(), browser.preview_width, browser.height)
+            browser.pending_preview = None
+            browser.events.put((browser.reading, 'preview', result))
+            browser.tick()
+            browser.focus = 'preview'
+            browser.start_media()
+            wait_until(lambda: browser.media_neighbors is not None)
+            self.assertEqual(browser.visible[browser.media_neighbors[1]].name, 'clip3.webm')
+            self.assertIsNone(browser.media_neighbors[0])
+            browser.handle('n')
+            wait_until(lambda: browser.item.name == 'clip3.webm' and browser.media_process is not None)
+            wait_until(lambda: browser.media_neighbors is not None)
+            self.assertEqual(browser.visible[browser.media_neighbors[0]].name, 'clip1.webm')
+            browser.media_event({'type':'end'})
+            wait_until(lambda: browser.item.name == 'clip10.webm' and browser.media_process is not None)
+            wait_until(lambda: browser.media_neighbors is not None)
+            self.assertIsNone(browser.media_neighbors[1])
+            browser.handle('n')
+            self.assertEqual(browser.item.name, 'clip10.webm')
+            browser.handle('N')
+            wait_until(lambda: browser.item.name == 'clip3.webm' and browser.media_process is not None)
+
+    def test_classic_media_buttons_and_drag(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        browser_type = runpy.run_path(str(FM))['Browser']
+        browser = browser_type(self.folder, SimpleNamespace(hidden=False, no_preview=False, pick=False),
+                               {'iav_show_previous':'true'}, False)
+        browser.media = {'duration':120, 'video':[{}]}
+        browser.media_process = Mock()
+        browser.media_process.poll.return_value = None
+        browser.media_neighbors = (0, 1)
+        browser.media_lines = []
+        browser.preview_width = 100
+        browser.preview_start = 10
+        browser.height = 20
+        browser.focus = 'preview'
+        browser.screen = Mock()
+        browser.screen.getmaxyx.return_value = (23, 120)
+        browser.media_event({'type':'status', 'position':10, 'paused':False, 'volume':80, 'muted':False, 'loop':False})
+        row = 1 + browser.height
+        self.assertEqual(len(browser.lines), browser.height)
+        self.assertTrue(browser.lines[-2].startswith('00:10 '))
+        self.assertTrue(browser.lines[-2].endswith(' 02:00'))
+        self.assertIn('❚❚', browser.lines[-1])
+        with patch.object(browser, 'media_command', return_value=True) as command, \
+             patch.object(browser, 'navigate_media') as navigate:
+            for name, expected in (('pause', 'pause'), ('back5', 'left'), ('forward5', 'right'),
+                                   ('back10', 'back10'), ('forward10', 'forward10'), ('mute', 'mute')):
+                col = browser.preview_start + 1 + browser.media_spans[name][0]
+                with patch('curses.getmouse', return_value=(0, col, row, 0, curses.BUTTON1_CLICKED)):
+                    browser.handle(curses.KEY_MOUSE)
+                command.assert_called_with(expected)
+            for name, direction in (('previous', -1), ('next', 1)):
+                col = browser.preview_start + 1 + browser.media_spans[name][0]
+                with patch('curses.getmouse', return_value=(0, col, row, 0, curses.BUTTON1_CLICKED)):
+                    browser.handle(curses.KEY_MOUSE)
+                navigate.assert_called_with(direction)
+            low, high = browser.media_spans['seek']
+            col = browser.preview_start + 1 + low
+            command.reset_mock()
+            with patch('curses.getmouse', return_value=(0, col, row, 0, curses.BUTTON1_CLICKED)):
+                browser.handle(curses.KEY_MOUSE)
+            command.assert_not_called()
+            with patch('curses.getmouse', return_value=(0, col, row - 1, 0, curses.BUTTON1_PRESSED)):
+                browser.handle(curses.KEY_MOUSE)
+            command.assert_called_with('seek 0.0')
+            with patch('curses.getmouse', return_value=(0, col + high - low + 10, row, 0, curses.REPORT_MOUSE_POSITION)):
+                browser.handle(curses.KEY_MOUSE)
+            command.assert_called_with('seek 1')
+            with patch('curses.getmouse', return_value=(0, col, row, 0, curses.BUTTON1_RELEASED)):
+                browser.handle(curses.KEY_MOUSE)
+            self.assertFalse(browser.media_dragging)
+            with patch('curses.getmouse', return_value=(0, col, row, 0, curses.BUTTON4_PRESSED)):
+                browser.handle(curses.KEY_MOUSE)
+            command.assert_called_with('up')
+
+    def test_audio_preview_playback_volume_and_mute(self):
+        from desktop import preview
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        audio = self.folder/'audio.data'
+        subprocess.run(['gst-launch-1.0', '-q', 'audiotestsrc', 'num-buffers=400', '!', 'vorbisenc',
+                        '!', 'oggmux', '!', 'filesink', 'location=' + str(audio)], check=True, timeout=30)
+        browser_type = runpy.run_path(str(FM))['Browser']
+        browser = browser_type(self.folder, SimpleNamespace(hidden=False, no_preview=False, pick=False),
+                               {'nex_sort':'name', 'nex_key_release_ms':'650'}, False)
+        self.addCleanup(browser.stop_media)
+        browser.loading = False
+        browser.wanted = None
+        browser.entries = [entry(audio, browser.rules)]
+        browser.refresh('audio.data')
+        browser.palette = {}
+        class Screen:
+            def getmaxyx(self): return (24, 128)
+            def erase(self): pass
+            def addstr(self, *args): pass
+            def refresh(self): pass
+        browser.screen = Screen()
+        browser.draw()
+        with patch.dict(os.environ, {'NIEVES_APP_SOCKET':'', 'NIEVES_TAB_ID':'', 'NIEVES_IAV_TEST_SINK':'fakesink'}):
+            result = preview(browser.item, browser.rules, threading.Event(), browser.preview_width, browser.height)
+            self.assertTrue(result['media']['audio'])
+            self.assertFalse(result['media']['video'])
+            browser.pending_preview = None
+            browser.events.put((browser.reading, 'preview', result))
+            browser.tick()
+            self.assertIsNone(browser.media_process)
+            browser.focus = 'preview'
+            browser.handle(' ')
+            process = browser.media_process
+            deadline = time.monotonic() + 8
+            while not hasattr(browser, 'media_paused') and time.monotonic() < deadline:
+                browser.tick()
+                threading.Event().wait(.02)
+            self.assertTrue(hasattr(browser, 'media_paused'))
+            browser.handle(curses.KEY_DOWN)
+            browser.handle('m')
+            deadline = time.monotonic() + 5
+            while 'mudo 95 %' not in browser.media_status and time.monotonic() < deadline:
+                browser.tick()
+                threading.Event().wait(.02)
+            self.assertIn('mudo 95 %', browser.media_status)
+            browser.handle('\x1b')
+            self.assertIsNotNone(process.poll())
+            browser.pending_preview = None
+            browser.events.put((browser.reading, 'preview', result))
+            browser.tick()
+            browser.focus = 'preview'
+            browser.handle(' ')
+            process = browser.media_process
+            browser.load(self.folder)
+            self.assertIsNone(browser.media_process)
+            self.assertIsNotNone(process.poll())
 
     def test_sort_groups_extensions_and_links(self):
         rules = load_rules()
@@ -683,6 +1030,84 @@ class NexTests(unittest.TestCase):
             with patch('desktop.shutil.which',return_value=None):
                 self.assertTrue(any('bytes' in line for line in preview(item,rules,token,24,8)))
 
+    def image_fixtures(self):
+        import gi
+        gi.require_version('GdkPixbuf', '2.0')
+        from gi.repository import GdkPixbuf
+        image = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, 32, 32)
+        image.fill(0xd02020ff)
+        formats = {item.get_name() for item in GdkPixbuf.Pixbuf.get_formats() if item.is_writable()}
+        names = ('WhatsApp Image 2026-10-18 at 10.09.19 (1)', 'espacios y _ guiones - 10. x',
+                 'image_01-02.10', 'sin-extension', '-guion_inicial', "comillas ' y $ signo")
+        cases = []
+        for image_format, extension in (('jpeg', 'jpeg'), ('jpeg', 'jpg'), ('jpeg', 'JPEG'),
+                                         ('jpeg', 'txt'), ('jpeg', ''), ('png', 'png'), ('bmp', 'bmp'),
+                                         ('tiff', 'tiff'), ('tiff', 'tif'), ('webp', 'webp'), ('ico', 'ico')):
+            if image_format not in formats: continue
+            source = self.folder / ('source.' + image_format)
+            image.savev(str(source), image_format, [], [])
+            for name in names:
+                path = self.folder / (name + ('.' + extension if extension else ''))
+                path.write_bytes(source.read_bytes())
+                cases.append((image_format, path))
+        fixtures = {
+            'progresivo 10. x.jpeg': '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wgARCAAQAAgDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAVAQEBAAAAAAAAAAAAAAAAAAAEBv/aAAwDAQACEAMQAAABlgNV/8QAFBABAAAAAAAAAAAAAAAAAAAAEP/aAAgBAQABBQI//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAwEBPwF//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAgEBPwF//8QAFBABAAAAAAAAAAAAAAAAAAAAEP/aAAgBAQAGPwI//8QAFBABAAAAAAAAAAAAAAAAAAAAEP/aAAgBAQABPyE//9oADAMBAAIAAwAAABAD/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAwEBPxB//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAgEBPxB//8QAFBABAAAAAAAAAAAAAAAAAAAAEP/aAAgBAQABPxA//9k=',
+            'animacion - 10. x.gif': 'R0lGODdhCAAQAIEAANwgIAAAAAAAAAAAACwAAAAACAAQAAAIFQABCBxIsKDBgwgTKlzIsKHDhwgDAgA7',
+        }
+        for name, encoded in fixtures.items():
+            path = self.folder / name
+            path.write_bytes(base64.b64decode(encoded))
+            cases.append((path.suffix, path))
+        return cases
+
+    def test_image_preview_formats_and_names(self):
+        from unittest.mock import patch
+        from desktop import preview
+        from gi.repository import GdkPixbuf
+        rules = load_rules()
+        tested = set()
+        for image_format, path in self.image_fixtures():
+            with self.subTest(format=image_format, name=path.name):
+                with patch.dict(os.environ, {'NIEVES_APP_SOCKET':'/fake', 'NIEVES_TAB_ID':'a'*36}):
+                    pixbuf = preview(entry(path, rules), rules, threading.Event(), 30, 12)
+                self.assertIsInstance(pixbuf, GdkPixbuf.Pixbuf)
+                self.assertGreater(pixbuf.get_width(), 0)
+                with patch.dict(os.environ, {'NIEVES_APP_SOCKET':'', 'NIEVES_TAB_ID':''}):
+                    blocks = preview(entry(path, rules), rules, threading.Event(), 30, 12)
+                self.assertTrue(any(set('░▒▓█').intersection(line) for line in blocks))
+            tested.add(image_format)
+        self.assertTrue({'jpeg', 'png'}.issubset(tested))
+
+    def test_icat_and_preview_formats_and_names(self):
+        environment = os.environ.copy()
+        for name in ('NIEVES_APP_SOCKET', 'NIEVES_TAB_ID', 'NIEVES_IMAGE_SOCKET'):
+            environment.pop(name, None)
+        for image_format, path in self.image_fixtures():
+            for command in ('icat', 'preview'):
+                with self.subTest(format=image_format, name=path.name, command=command):
+                    master, slave = pty.openpty()
+                    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
+                    process = subprocess.Popen([str(ROOT/'build/nieves-shell')], stdin=subprocess.PIPE,
+                                               stdout=slave, stderr=slave, cwd=self.folder, env=environment)
+                    os.close(slave)
+                    output = bytearray()
+                    try:
+                        process.stdin.write((command + ' -- ' + shlex.quote(str(path)) + '\n').encode())
+                        process.stdin.close()
+                        deadline = time.monotonic() + 5
+                        while time.monotonic() < deadline:
+                            if select.select([master], [], [], .05)[0]:
+                                try: output.extend(os.read(master, 65536))
+                                except OSError as error:
+                                    if error.errno == errno.EIO: break
+                                    raise
+                            elif process.poll() is not None: break
+                        self.assertEqual(process.wait(timeout=1), 0, output.decode('utf-8', 'replace'))
+                        self.assertIn('▀'.encode(), output)
+                    finally:
+                        if process.poll() is None: process.kill(); process.wait()
+                        os.close(master)
+
     def test_icon_modes_and_folder_preview(self):
         from unittest.mock import patch
         from desktop import icon_set, preview
@@ -711,7 +1136,7 @@ class NexTests(unittest.TestCase):
         out,_ = self.proc.communicate(timeout=5)
         self.assertEqual(out,os.fsencode(added)+b'\n')
 
-    @unittest.skipUnless(os.environ.get('NEX_TEST_SCALE'), 'activar con NEX_TEST_SCALE=1')
+    @unittest.skipUnless(os.environ.get('NEX_TEST_SCALE'), 'prueba de escala con 100000 archivos; activar con NEX_TEST_SCALE=1')
     def test_large_directory(self):
         for index in range(100000): (self.folder/f'item-{index:06}.txt').touch()
         self.start([FM,'--no-preview',self.folder]); self.wait_text(b'item-')

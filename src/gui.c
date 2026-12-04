@@ -280,6 +280,19 @@ typedef struct {
     gboolean closing;
     GtkWidget *fm_picture;
     pid_t fm_mouse_owner;
+    int iav_fd_plus_one;
+    int iav_width;
+    int iav_height;
+    pid_t iav_owner;
+    TerminalImage *iav_image;
+    gboolean iav_preview;
+    guint iav_watch_source;
+    pid_t iav_marker_pid;
+    unsigned long long iav_marker_sequence;
+    glong iav_marker_row;
+    glong iav_marker_column;
+    pid_t iav_wait_pid;
+    unsigned long long iav_wait_sequence;
 } ImageSession;
 
 struct Note {
@@ -1115,6 +1128,25 @@ static GtkWidget *setup_terminal_menu(VteTerminal *terminal)
     return popover;
 }
 
+static void iav_detach(ImageSession *session)
+{
+    g_clear_handle_id(&session->iav_watch_source, g_source_remove);
+    if (session->iav_fd_plus_one) close(session->iav_fd_plus_one - 1);
+    session->iav_fd_plus_one = 0;
+    session->iav_owner = 0;
+    session->iav_image = NULL;
+    session->iav_preview = FALSE;
+}
+
+static gboolean iav_watch_owner(gpointer user_data)
+{
+    ImageSession *session = user_data;
+    if (session->iav_owner > 0 && (kill(session->iav_owner, 0) == 0 || errno != ESRCH)) return G_SOURCE_CONTINUE;
+    session->iav_watch_source = 0;
+    iav_detach(session);
+    return G_SOURCE_REMOVE;
+}
+
 static void position_images(ImageSession *session)
 {
     GtkAdjustment *adjustment = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(image_terminal));
@@ -1140,6 +1172,9 @@ static void position_images(ImageSession *session)
         gboolean visible = image->row < bottom && image->row + image->rows > top_row;
 
         if (image->row + image->rows <= first_row) {
+            if (session->iav_image == image) {
+                iav_detach(session);
+            }
             gtk_fixed_remove(image_layer, image->picture);
             g_free(image);
             terminal_images = g_list_delete_link(terminal_images, item);
@@ -1326,6 +1361,7 @@ static ssize_t send_image_reply(int fd, const void *data, size_t length, int fla
 static void release_pending_reply(ImageSession *session)
 {
     session->clear_wait_pid = 0;
+    session->iav_wait_pid = 0;
     g_clear_handle_id(&session->pending_reply_timeout, g_source_remove);
     if (session->pending_reply_fd_plus_one != 0) {
         close(session->pending_reply_fd_plus_one - 1);
@@ -1417,6 +1453,7 @@ static void clear_terminal_images(ImageSession *session)
 {
     GList *item;
 
+    iav_detach(session);
     for (item = terminal_images; item != NULL; item = item->next) {
         TerminalImage *image = item->data;
         gtk_fixed_remove(image_layer, image->picture);
@@ -1427,6 +1464,66 @@ static void clear_terminal_images(ImageSession *session)
     release_pending_reply(session);
     g_clear_pointer(&pending_image_path, g_free);
     marker_received = FALSE;
+}
+
+static gboolean iav_attach_image(ImageSession *session, int descriptor, int width, int height,
+                                 pid_t owner, glong row, glong column)
+{
+    struct stat status;
+    int seals, duplicate;
+    glong cell_height;
+    TerminalImage *image;
+    if (!session->terminal || !session->layer || session->closing || owner <= 0 ||
+        width < 1 || width > 2048 || height < 1 || height > 2048 || row < 0 || column < 0) return FALSE;
+    cell_height = vte_terminal_get_char_height(session->terminal);
+    if (cell_height <= 0 || fstat(descriptor, &status) || !S_ISREG(status.st_mode) ||
+        status.st_size != (off_t)((gsize)width * height * 4 * 3)) return FALSE;
+    seals = fcntl(descriptor, F_GET_SEALS);
+    if (seals < 0 || (seals & (F_SEAL_SHRINK | F_SEAL_GROW)) != (F_SEAL_SHRINK | F_SEAL_GROW)) return FALSE;
+    duplicate = fcntl(descriptor, F_DUPFD_CLOEXEC, 0);
+    if (duplicate < 0) return FALSE;
+    iav_detach(session);
+    session->iav_fd_plus_one = duplicate + 1;
+    session->iav_width = width;
+    session->iav_height = height;
+    session->iav_owner = owner;
+    session->iav_watch_source = g_timeout_add(250, iav_watch_owner, session);
+    image = g_new0(TerminalImage, 1);
+    image->row = row;
+    image->column = column;
+    image->rows = (height + cell_height - 1) / cell_height;
+    image->picture = gtk_picture_new();
+    gtk_picture_set_can_shrink(GTK_PICTURE(image->picture), TRUE);
+    gtk_widget_set_size_request(image->picture, width, height);
+    gtk_widget_set_can_target(image->picture, FALSE);
+    gtk_fixed_put(session->layer, image->picture, 0, 0);
+    session->images = g_list_append(session->images, image);
+    session->iav_image = image;
+    return TRUE;
+}
+
+static gboolean iav_update_image(ImageSession *session, int slot, pid_t owner)
+{
+    gsize length, offset = 0;
+    g_autofree guchar *data = NULL;
+    GtkWidget *picture = session->iav_preview ? session->fm_picture :
+                         session->iav_image ? session->iav_image->picture : NULL;
+    if (!picture || !session->iav_fd_plus_one || owner != session->iav_owner || slot < 0 || slot > 2)
+        return FALSE;
+    length = (gsize)session->iav_width * session->iav_height * 4;
+    data = g_malloc(length);
+    while (offset < length) {
+        ssize_t count = pread(session->iav_fd_plus_one - 1, data + offset, length - offset,
+                              (off_t)(slot * length + offset));
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return FALSE;
+        offset += count;
+    }
+    g_autoptr(GBytes) pixels = g_bytes_new_take(g_steal_pointer(&data), length);
+    g_autoptr(GdkTexture) texture = gdk_memory_texture_new(session->iav_width, session->iav_height,
+                                                           GDK_MEMORY_R8G8B8A8, pixels, session->iav_width * 4);
+    gtk_picture_set_paintable(GTK_PICTURE(picture), GDK_PAINTABLE(texture));
+    return TRUE;
 }
 
 static gboolean recover_image_visibility(gpointer user_data)
@@ -1472,6 +1569,18 @@ static void on_terminal_title_changed(VteTerminal *terminal, gpointer user_data)
     char extra;
 
     if (title == NULL) {
+        return;
+    }
+    if (sscanf(title, "NIEVES_IAV_%ld_%llu%c", &pid, &sequence, &extra) == 2 && pid > 0) {
+        session->iav_marker_pid = (pid_t)pid;
+        session->iav_marker_sequence = sequence;
+        vte_terminal_get_cursor_position(terminal, &session->iav_marker_column, &session->iav_marker_row);
+        if (session->iav_wait_pid == pid && session->iav_wait_sequence == sequence &&
+            session->pending_reply_fd_plus_one) {
+            int confirmed = 1;
+            send(session->pending_reply_fd_plus_one - 1, &confirmed, sizeof(confirmed), MSG_NOSIGNAL);
+            release_pending_reply(session);
+        }
         return;
     }
     if (g_str_has_prefix(title, "NIEVES_CLEAR_")) {
@@ -2421,10 +2530,46 @@ static int wallpaper_change_option(ImageSession *session, PreferencesState *stat
 
 static void fm_clear_picture(ImageSession *session)
 {
+    if (session->iav_preview) iav_detach(session);
     if (session->fm_picture) {
         gtk_fixed_remove(session->layer, session->fm_picture);
         session->fm_picture = NULL;
     }
+}
+
+static gboolean iav_attach_preview(ImageSession *session, int descriptor, int width, int height,
+                                   int column, int row, int columns, int rows, pid_t owner)
+{
+    struct stat status;
+    int seals, duplicate;
+    if (!session->terminal || !session->layer || session->closing || owner <= 0 ||
+        width < 1 || width > 2048 || height < 1 || height > 2048 ||
+        column < 0 || row < 0 || columns < 1 || rows < 1 ||
+        column + (gint64)columns > vte_terminal_get_column_count(session->terminal) ||
+        row + (gint64)rows > vte_terminal_get_row_count(session->terminal)) return FALSE;
+    if (fstat(descriptor, &status) || !S_ISREG(status.st_mode) ||
+        status.st_size != (off_t)((gsize)width * height * 4 * 3)) return FALSE;
+    seals = fcntl(descriptor, F_GET_SEALS);
+    if (seals < 0 || (seals & (F_SEAL_SHRINK | F_SEAL_GROW)) != (F_SEAL_SHRINK | F_SEAL_GROW)) return FALSE;
+    duplicate = fcntl(descriptor, F_DUPFD_CLOEXEC, 0);
+    if (duplicate < 0) return FALSE;
+    iav_detach(session);
+    fm_clear_picture(session);
+    session->iav_fd_plus_one = duplicate + 1;
+    session->iav_width = width;
+    session->iav_height = height;
+    session->iav_owner = owner;
+    session->iav_preview = TRUE;
+    session->iav_watch_source = g_timeout_add(250, iav_watch_owner, session);
+    int cell_width = MAX(1, vte_terminal_get_char_width(session->terminal));
+    int cell_height = MAX(1, vte_terminal_get_char_height(session->terminal));
+    double scale = MIN(1., MIN((double)columns * cell_width / width, (double)rows * cell_height / height));
+    session->fm_picture = gtk_picture_new();
+    gtk_picture_set_can_shrink(GTK_PICTURE(session->fm_picture), TRUE);
+    gtk_widget_set_can_target(session->fm_picture, FALSE);
+    gtk_widget_set_size_request(session->fm_picture, MAX(1, (int)(width * scale)), MAX(1, (int)(height * scale)));
+    gtk_fixed_put(session->layer, session->fm_picture, column * cell_width, row * cell_height);
+    return TRUE;
 }
 
 static gboolean fm_show_picture(ImageSession *session, const char *request, int descriptor)
@@ -2476,6 +2621,58 @@ static gboolean dispatch_image_request(gint fd, ImageSession *session, char *pat
     unsigned long long clear_sequence;
     char extra;
 
+    if (g_str_has_prefix(path, "IAV_")) {
+        int acknowledged = 0, width, height, slot, column, row, columns, rows;
+        unsigned long long sequence;
+        gboolean valid = sender_uid == getuid() && sender_pid > 0 && !session->closing &&
+                         strlen(path) == (size_t)length;
+        if (valid && !descriptor_count &&
+            sscanf(path, "IAV_MARK %llu%c", &sequence, &extra) == 1 && sequence > 0 &&
+            fm_mouse_foreground(session, sender_pid)) {
+            if (session->iav_marker_pid == sender_pid && session->iav_marker_sequence == sequence) {
+                acknowledged = 1;
+            } else {
+                release_pending_reply(session);
+                int reply_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+                if (reply_fd >= 0) {
+                    session->pending_reply_fd_plus_one = reply_fd + 1;
+                    session->iav_wait_pid = sender_pid;
+                    session->iav_wait_sequence = sequence;
+                    session->pending_reply_timeout = g_timeout_add_seconds(6, expire_pending_reply, session);
+                    return G_SOURCE_CONTINUE;
+                }
+            }
+         } else if (valid && descriptor_count == 1 &&
+                 sscanf(path, "IAV_PREVIEW_BEGIN %d %d %d %d %d %d%c", &width, &height,
+                     &column, &row, &columns, &rows, &extra) == 6 &&
+                 fm_mouse_foreground(session, sender_pid)) {
+             acknowledged = iav_attach_preview(session, descriptors[0], width, height,
+                                 column, row, columns, rows, sender_pid);
+         } else if (valid && descriptor_count == 1 &&
+                   sscanf(path, "IAV_BEGIN %d %d %llu%c", &width, &height, &sequence, &extra) == 3 &&
+                   session->iav_marker_pid == sender_pid && session->iav_marker_sequence == sequence &&
+                   fm_mouse_foreground(session, sender_pid) &&
+                   iav_attach_image(session, descriptors[0], width, height, sender_pid,
+                                    session->iav_marker_row, session->iav_marker_column)) {
+            session->iav_marker_pid = 0;
+            session->iav_marker_sequence = 0;
+            position_images(session);
+            if (session->iav_image && session->iav_owner == sender_pid)
+                acknowledged = session->iav_image->rows;
+        } else if (valid && !descriptor_count && sender_pid == session->iav_owner) {
+            GtkWidget *picture = session->iav_preview ? session->fm_picture :
+                                 session->iav_image ? session->iav_image->picture : NULL;
+            gboolean visible = session->page && gtk_widget_get_mapped(session->page) &&
+                               picture && gtk_widget_get_visible(picture);
+            if (!strcmp(path, "IAV_VISIBLE")) acknowledged = visible ? 1 : 2;
+            else if (!strcmp(path, "IAV_END")) { iav_detach(session); acknowledged = 1; }
+            else if (sscanf(path, "IAV_FRAME %d%c", &slot, &extra) == 1)
+                acknowledged = !visible ? 2 : iav_update_image(session, slot, sender_pid);
+        }
+        for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
+        send_image_reply(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT, &sender, sender_length);
+        return G_SOURCE_CONTINUE;
+    }
     if (!strcmp(path, "FM_MOUSE_ON") || !strcmp(path, "FM_MOUSE_OFF")) {
         int acknowledged = 0;
         if (!descriptor_count && strlen(path) == (size_t)length && sender_uid == getuid() &&
@@ -3168,6 +3365,7 @@ static void free_image_session(gpointer user_data)
     }
     if (session->popover != NULL && gtk_widget_get_parent(session->popover) != NULL)
         gtk_widget_unparent(session->popover);
+    iav_detach(session);
     g_list_free_full(terminal_images, g_free);
     terminal_images = NULL;
     release_image_channel(session);

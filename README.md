@@ -10,6 +10,7 @@ Nieves Terminal es una terminal para Linux con interfaz GTK 4 y VTE, una shell p
 - Zoom de fuente por pestaña, pegado con `Ctrl+Shift+V` y rutas y enlaces accesibles con `Ctrl+clic`.
 - Historial, autocompletado, alias, búsqueda en el contenido de la terminal y prompt con información de Git.
 - `icat` para imágenes, `preview` para imágenes y PDF, `z` para directorios visitados, `fnote` para notas y `mon` para métricas y procesos.
+- `iav` para reproducir e inspeccionar audio y video. Nex muestra metadatos y pósteres sin reproducir automáticamente; con el foco en la vista previa, Espacio o `k` reproduce o pausa, las flechas buscan o ajustan el volumen, `j` y `l` buscan diez segundos, `m` silencia y Esc o `q` detiene y vuelve a la lista.
 
 Consulta la [guía de funcionalidades](Docs/features.md) para detalles, límites y atajos.
 
@@ -39,8 +40,11 @@ La compilación genera el ejecutable y los objetos dentro de `build/`.
 Se necesita un compilador de C (por ejemplo, GCC o Clang), Make, GTK 4, VTE, GtkSourceView 5, PCRE2, libsoup 3 y JSON-GLib. En Linux Mint/Ubuntu, instala las dependencias de desarrollo con:
 
 ```sh
-sudo apt install build-essential pkg-config libgtk-4-dev libvte-2.91-gtk4-dev libgtksourceview-5-dev libgdk-pixbuf-2.0-dev libglib2.0-dev libpcre2-dev libsoup-3.0-dev libjson-glib-dev python3-gi gir1.2-gdkpixbuf-2.0
+sudo apt install build-essential pkg-config libgtk-4-dev libvte-2.91-gtk4-dev libgtksourceview-5-dev libgdk-pixbuf-2.0-dev libglib2.0-dev libpcre2-dev libsoup-3.0-dev libjson-glib-dev python3-gi python3-cairo gir1.2-gtk-4.0 gir1.2-gdkpixbuf-2.0
+sudo apt install gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-tools
 ```
+
+Para codecs adicionales, como H.264, instala opcionalmente `gstreamer1.0-libav`.
 
 Para revisar las dependencias antes de compilar, ejecuta `./scripts/check-dependencies.sh`. El script consulta los módulos del Makefile, comprueba herramientas y enlace, y analiza los archivos C y sus cabeceras fuera de directorios generados. Resume los faltantes y sugiere paquetes para Debian, Ubuntu y Mint, sin instalar nada. Las cabeceras o módulos que no puede relacionar con un paquete se indican para revisión manual; el preprocesador informa la primera cabecera ausente de cada archivo. Devuelve código 0 si todas las comprobaciones pasan y 1 si hay faltantes o verificaciones pendientes.
 

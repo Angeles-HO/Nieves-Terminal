@@ -16,6 +16,8 @@
 !modules/mon/mon.c
 !modules/mon/json.c
 !modules/mon/metrics.h
+!modules/iav/
+!modules/iav/*.py
 !modules/mon/lang/
 !modules/mon/lang/en.h
 !modules/mon/lang/es.ini
@@ -73,6 +75,7 @@
 !tests/test_catalog.c
 !tests/test_prompt.c
 !tests/test_fnote.c
+!tests/test_iav.py
 !tests/test_fnote_gui.c
 !tests/test_image_isolation.sh
 !tests/test_window_process.sh
