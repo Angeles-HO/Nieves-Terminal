@@ -2688,7 +2688,7 @@ static void test_nex_iav_playback(void)
     g_assert_true(session->iav_preview);
     g_assert_nonnull(session->fm_picture);
     g_assert_nonnull(gtk_picture_get_paintable(GTK_PICTURE(session->fm_picture)));
-    g_assert_true(test_terminal_text_matches(session->terminal, "vol 100 %", TRUE, 5));
+    g_assert_true(test_terminal_text_matches(session->terminal, "vol ¹⁰⁰ %", TRUE, 5));
     g_assert_true(test_terminal_text_matches(session->terminal, "❚❚", TRUE, 5));
     GtkWidget *other_page = gtk_label_new("Otra pestaña");
     gtk_notebook_append_page(group, other_page, gtk_label_new("Otra"));
@@ -2717,7 +2717,7 @@ static void test_nex_iav_playback(void)
     vte_terminal_feed_child(session->terminal, " ", 1);
     g_assert_true(test_terminal_text_matches(session->terminal, "❚❚", FALSE, 5));
     vte_terminal_feed_child(session->terminal, "\033OC", 3);
-    g_assert_true(test_terminal_text_matches(session->terminal, "0:05", TRUE, 5));
+    g_assert_true(test_terminal_text_matches(session->terminal, "⁰:⁰⁵", TRUE, 5));
     vte_terminal_feed_child(session->terminal, "\033", 1);
     deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
     while (session->iav_fd_plus_one && g_get_monotonic_time() < deadline) {
