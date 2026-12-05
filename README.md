@@ -10,6 +10,7 @@ Nieves Terminal es una terminal para Linux con interfaz GTK 4 y VTE, una shell p
 - Zoom de fuente por pestaña, pegado con `Ctrl+Shift+V` y rutas y enlaces accesibles con `Ctrl+clic`.
 - Historial, autocompletado, alias, búsqueda en el contenido de la terminal y prompt con información de Git.
 - `icat` para imágenes, `preview` para imágenes y PDF, `z` para directorios visitados, `fnote` para notas y `mon` para métricas y procesos.
+- Nex incluye una consola rápida con `Ctrl+X`, fijada a la carpeta abierta al iniciarla. Ejecuta comandos no interactivos y muestra su salida; `Ctrl+C` cierra Nex sin cerrar la terminal y termina el comando activo.
 - `iav` para reproducir e inspeccionar audio y video. Nex muestra metadatos y pósteres sin reproducir automáticamente; con el foco en la vista previa, Espacio o `k` reproduce o pausa, las flechas buscan o ajustan el volumen, `j` y `l` buscan diez segundos, `m` silencia y Esc o `q` detiene y vuelve a la lista.
 
 Consulta la [guía de funcionalidades](Docs/features.md) para detalles, límites y atajos.

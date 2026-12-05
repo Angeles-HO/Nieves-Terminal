@@ -25,6 +25,15 @@
 #define PATH_BUFFER_SIZE 4096
 #define LS_COLORS_BUFFER_SIZE 1024
 
+static void fm_reset_interrupt(gpointer data)
+{
+    struct sigaction action = {0};
+    (void)data;
+    action.sa_handler = SIG_DFL;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, NULL);
+}
+
 static int run_fm(char **arguments)
 {
     g_autofree char *exe = g_file_read_link("/proc/self/exe", NULL);
@@ -38,8 +47,19 @@ static int run_fm(char **arguments)
     g_auto(GStrv) env = g_environ_setenv(g_get_environ(), "NIEVES_FM_INTERNAL", "1", TRUE);
     g_autoptr(GError) error = NULL;
     g_autofree char *output = NULL;
+    struct sigaction ignore_interrupt = {0}, previous_interrupt;
+    gboolean spawned;
     int status;
-    if (!g_spawn_sync(NULL, args, env, G_SPAWN_CHILD_INHERITS_STDIN, NULL, NULL, &output, NULL, &status, &error)) {
+    ignore_interrupt.sa_handler = SIG_IGN;
+    sigemptyset(&ignore_interrupt.sa_mask);
+    if (sigaction(SIGINT, &ignore_interrupt, &previous_interrupt) != 0) {
+        perror("nex");
+        return 1;
+    }
+    spawned = g_spawn_sync(NULL, args, env, G_SPAWN_CHILD_INHERITS_STDIN, fm_reset_interrupt, NULL,
+                           &output, NULL, &status, &error);
+    sigaction(SIGINT, &previous_interrupt, NULL);
+    if (!spawned) {
         fprintf(stderr, "nex: %s\n", error->message);
         return 1;
     }

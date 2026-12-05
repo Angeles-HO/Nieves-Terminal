@@ -28,6 +28,92 @@ from model import LIMIT, entry, extension, load_rules, natural, read_preview, sa
 
 
 class NexTests(unittest.TestCase):
+    def test_quick_console_panel_navigation_and_reopen(self):
+        from types import SimpleNamespace
+        browser_type = runpy.run_path(str(FM))['Browser']
+        browser = browser_type(self.folder, SimpleNamespace(hidden=False, no_preview=False, pick=False), {}, False)
+        browser.loading = False
+        browser.wanted = None
+        browser.palette = {}
+        browser.large = False
+        browser.height = 20
+        browser.preview_width = 40
+
+        class Screen:
+            def __init__(self): self.writes = []; self.cursor = None
+            def getmaxyx(self): return (24, 128)
+            def erase(self): self.writes.clear()
+            def addstr(self, row, col, text, attr): self.writes.append((row, col, text, attr))
+            def move(self, row, col): self.cursor = (row, col)
+            def refresh(self): pass
+
+        browser.screen = Screen()
+        browser.handle('\x18')
+        self.addCleanup(lambda: browser.console.close() if browser.console else None)
+        self.assertEqual(browser.console.path, self.folder)
+        self.assertEqual(browser.focus, 'console')
+        browser.draw()
+        self.assertTrue(any('Consola' in text for _, _, text, _ in browser.screen.writes))
+        self.assertTrue(any(hit[3] == 'console' for hit in browser.hits))
+        self.assertLess(browser.list_height, browser.height)
+        self.assertIsNotNone(browser.screen.cursor)
+        browser.console.append('line-one\nline-two\nline-three\nline-four\nline-five\nline-six\n')
+        browser.draw()
+        self.assertTrue(any('line-six' in text for _, _, text, _ in browser.screen.writes))
+        browser.handle(curses.KEY_PPAGE)
+        browser.draw()
+        self.assertTrue(any('line-one' in text for _, _, text, _ in browser.screen.writes))
+        browser.handle(curses.KEY_NPAGE)
+        browser.handle('\t')
+        self.assertEqual(browser.focus, 'list')
+        new_path = self.folder / 'nested'
+        new_path.mkdir()
+        browser.load(new_path)
+        deadline = time.monotonic() + 5
+        while (browser.path != new_path or browser.loading) and time.monotonic() < deadline:
+            browser.tick()
+            threading.Event().wait(.01)
+        self.assertEqual(browser.path, new_path)
+        self.assertEqual(browser.console.path, self.folder)
+        browser.handle('\t')
+        for key in 'pwd': browser.handle(key)
+        browser.handle('\n')
+        deadline = time.monotonic() + 5
+        while browser.console.process is not None and time.monotonic() < deadline:
+            threading.Event().wait(.01)
+        self.assertIn(str(self.folder), browser.console.snapshot())
+        browser.handle('\x18')
+        self.assertIsNone(browser.console)
+        browser.handle('\x18')
+        self.assertEqual(browser.console.path, new_path)
+        browser.handle('\x18')
+        if browser.monitor: browser.monitor.cancel()
+        browser.reading.set(); browser.scanning.set()
+
+    def test_quick_console_command_and_fixed_directory(self):
+        console_type = runpy.run_path(str(FM))['QuickConsole']
+        console = console_type(self.folder)
+        self.addCleanup(console.close)
+        console.command = 'pwd; printf "hello\\n"; printf "problem\\n" >&2; exit 7'
+        self.assertTrue(console.execute())
+        deadline = time.monotonic() + 5
+        while console.process is not None and time.monotonic() < deadline:
+            threading.Event().wait(.01)
+        self.assertIsNone(console.process)
+        self.assertIn(str(self.folder), console.snapshot())
+        self.assertIn('hello\nproblem\n', console.snapshot())
+        self.assertIn('[exit 7]', console.snapshot())
+
+    def test_quick_console_closes_running_command(self):
+        console_type = runpy.run_path(str(FM))['QuickConsole']
+        console = console_type(self.folder)
+        self.addCleanup(console.close)
+        console.command = 'sleep 30'
+        self.assertTrue(console.execute())
+        process = console.process
+        console.close()
+        self.assertIsNotNone(process.poll())
+
     def test_packaged_icon_font_coverage(self):
         if not shutil.which('fc-query') or not shutil.which('fc-match'):
             self.skipTest('fontconfig no está instalado')
@@ -769,6 +855,18 @@ class NexTests(unittest.TestCase):
         os.write(self.master, b'Q')
         self.proc.wait(timeout=4)
 
+    def test_quick_console_pty(self):
+        self.start([FM, self.folder])
+        self.wait_text(b'file2.txt')
+        os.write(self.master, b'\x18')
+        self.wait_text(b'Consola')
+        os.write(self.master, b"printf 'nex_%s' result\r")
+        self.wait_text(b'nex_result')
+        os.write(self.master, b'\x18Q')
+        self.proc.wait(timeout=4)
+        self.assertEqual(self.proc.returncode, 0)
+        self.assertEqual(termios.tcgetattr(self.slave), self.initial)
+
     def test_sort_and_filter_pty(self):
         self.start([FM,self.folder])
         self.wait_text(b'file2.txt')
@@ -780,15 +878,19 @@ class NexTests(unittest.TestCase):
         self.proc.wait(timeout=4)
         self.assertEqual(self.proc.returncode, 0)
 
-    def start(self, args, size=(24, 128), shell=False):
+    def start(self, args, size=(24, 128), shell=False, controlling_tty=False):
         self.master, self.slave = pty.openpty()
         self.addCleanup(os.close,self.master); self.addCleanup(os.close,self.slave)
         fcntl.ioctl(self.slave,termios.TIOCSWINSZ,struct.pack('HHHH',*size,0,0))
         self.initial = termios.tcgetattr(self.slave)
         env = dict(os.environ, HOME=str(self.home), TERM='xterm-256color', LC_ALL='C.UTF-8',
                    XDG_CONFIG_HOME=str(self.home/'.config'), XDG_STATE_HOME=str(self.home/'.state'))
+        def claim_tty():
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
         self.proc = subprocess.Popen(args,stdin=self.slave,stderr=self.slave,
-                                     stdout=self.slave if shell else subprocess.PIPE, env=env,cwd=self.home)
+                                     stdout=self.slave if shell else subprocess.PIPE, env=env,cwd=self.home,
+                                     start_new_session=controlling_tty,
+                                     preexec_fn=claim_tty if controlling_tty else None)
         def finish():
             if self.proc.poll() is None: self.proc.kill()
             self.proc.wait(timeout=3)
@@ -830,6 +932,39 @@ class NexTests(unittest.TestCase):
         os.write(self.master,b'nex ..\r'); self.wait_text(b'Accesos'); os.write(self.master,b'Q')
         self.wait_text(b'\x1b]133;D;0')
         self.assertEqual(Path(f'/proc/{self.proc.pid}/cwd').resolve(),self.folder)
+
+    def test_ctrl_c_exits_nex_without_exiting_shell(self):
+        self.start([ROOT/'build/nieves-shell'], (22, 90), shell=True, controlling_tty=True)
+        self.wait_text(b'\x1b]133;A')
+        os.write(self.master, b'nex project\r')
+        self.wait_text(b'file2.txt')
+        os.write(self.master, b'\x03')
+        self.wait_text(b'\x1b]133;D;130')
+        self.assertIsNone(self.proc.poll())
+        os.write(self.master, b"printf 'still-%s\\n' running\r")
+        self.wait_text(b'still-running')
+        self.assertIsNone(self.proc.poll())
+
+    def test_ctrl_c_stops_nex_console_process_and_keeps_shell(self):
+        self.start([ROOT/'build/nieves-shell'], (22, 90), shell=True, controlling_tty=True)
+        self.wait_text(b'\x1b]133;A')
+        os.write(self.master, b'nex project\r')
+        self.wait_text(b'file2.txt')
+        os.write(self.master, b'\x18')
+        self.wait_text(b'Consola')
+        pid_file = self.home/'console.pid'
+        command = f'printf "%s" $$ > {shlex.quote(str(pid_file))}; exec sleep 30\r'
+        os.write(self.master, command.encode())
+        deadline = time.monotonic() + 5
+        while (not pid_file.exists() or not pid_file.read_text()) and time.monotonic() < deadline:
+            threading.Event().wait(.01)
+        self.assertTrue(pid_file.exists())
+        pid = int(pid_file.read_text())
+        os.write(self.master, b'\x03')
+        self.wait_text(b'\x1b]133;D;130')
+        self.assertIsNone(self.proc.poll())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
 
     def test_signal_restores_tty(self):
         self.start([FM,self.folder])

@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -B
 import argparse
 import base64
+import codecs
 import curses
 import json
 import locale
@@ -23,6 +24,7 @@ from controls import classic_bar, matching_neighbors
 
 KEYS = ['↑↓ / j k   Mover', 'Enter / →   Entrar o previsualizar', '← / Retroceso   Subir',
         'Alt+← / →   Historial', 'Inicio / Fin   Primero o último', 'Tab / Shift+Tab   Panel',
+    'Ctrl+X   Abrir / cerrar consola · Tab   Alternar foco',
         '/   Filtrar   ·   .   Ocultos', 'p   Vista previa   ·   i   Metadatos',
         's   Orden   ·   r   Recargar', 'o   Gestor   ·   x   Aplicación',
         'e / E   Editor externo', 't   Pestaña   ·   y   Copiar ruta',
@@ -36,6 +38,65 @@ SORT_OPTIONS = [('n', 'nombre A→Z', 'name', False), ('N', 'Z→A', 'name', Tru
                 ('e', 'extensión', 'extension', False)]
 SHORTCUTS = [('o', 'explorador'), ('e', 'editar'), ('a', 'abrir con'), ('/', 'filtrar'),
              ('s', 'ordenar'), ('.', 'ocultos'), ('i', 'info'), ('?', 'ayuda')]
+
+
+class QuickConsole:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.command = ''
+        self.cursor = 0
+        self.scroll = 0
+        self.output = ''
+        self.process = None
+        self.lock = threading.Lock()
+
+    def append(self, text):
+        with self.lock:
+            self.output = (self.output + text)[-32768:]
+
+    def snapshot(self):
+        with self.lock:
+            return self.output
+
+    def execute(self):
+        command = self.command.strip()
+        if not command or self.process is not None: return False
+        process = subprocess.Popen(['/bin/sh', '-c', command], cwd=self.path, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        self.process = process
+        self.command = ''
+        self.cursor = 0
+        self.scroll = 0
+        self.append('$ ' + command + '\n')
+
+        def read():
+            decoder = codecs.getincrementaldecoder('utf-8')('replace')
+            try:
+                while True:
+                    chunk = os.read(process.stdout.fileno(), 4096)
+                    if not chunk: break
+                    self.append(decoder.decode(chunk))
+                self.append(decoder.decode(b'', final=True))
+                status = process.wait()
+                self.append(f'\n[exit {status}]\n')
+            finally:
+                process.stdout.close()
+                self.process = None
+
+        threading.Thread(target=read, daemon=True).start()
+        return True
+
+    def close(self):
+        process = self.process
+        if process is not None:
+            try: os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError: pass
+            try: process.wait(timeout=.2)
+            except subprocess.TimeoutExpired:
+                pass
+            try: os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError: pass
+            process.wait()
 
 
 class Browser:
@@ -53,6 +114,7 @@ class Browser:
         self.link_index = self.index = self.offset = self.scroll = 0
         self.navigation = PreviewNavigation(key_release_ms(config))
         self.focus = 'list'
+        self.console = None
         self.query = ''
         self.filtering = self.sorting = self.help = self.overlay = False
         self.applications = None
@@ -499,6 +561,7 @@ class Browser:
         if self.focus == 'preview':
             self.overlay = not self.large
         self.hits = []
+        console_cursor = None
         self.screen.erase()
         self.write(0,0,'▣',1,self.palette.get('directory',0))
         sort_label = {'name':'nombre','date':'fecha','size':'tamaño','extension':'extensión'}[self.sort]
@@ -532,14 +595,15 @@ class Browser:
         right = max(0, min(cols - left, right))
         center = cols - left - right
         self.preview_width = max(8, right - 2)
-        def title(start, width, text, focus):
+        def title(start, width, text, focus, bottom=None):
             if width < 3: return
+            if bottom is None: bottom = rows-2
             label = '╭ ' + clip(text,max(1,width-5)) + ' '
             self.write(1,start,label+'─'*max(0,width-cell_width(label)-1)+'╮',width,
                        curses.A_BOLD | (self.palette.get('directory',0) if self.focus == focus else curses.A_DIM))
             border = self.palette.get('directory',0) | curses.A_BOLD if self.focus == focus else curses.A_DIM
-            self.write(rows-2,start,'╰'+'─'*(width-2)+'╯',width,border)
-            for row in range(2,rows-2):
+            self.write(bottom,start,'╰'+'─'*(width-2)+'╯',width,border)
+            for row in range(2,bottom):
                 self.write(row,start,'│',1,border)
                 self.write(row,start+width-1,'│',1,border)
         if left:
@@ -556,14 +620,20 @@ class Browser:
                 self.write(row, 1, ' ' + safe(label), left-2, attr)
                 if path is not None: self.hits.append((row, 0, left, 'link', (idx,path)))
         if center:
-            title(left, center, safe(self.path.name or '/') + (' · cargando…' if self.loading else ''), 'list')
+            panel_height = min(9, max(5, (rows - 4) // 3)) if self.console and rows >= 12 and center >= 10 else 0
+            if self.console and not panel_height and self.focus == 'console':
+                self.focus = 'list'
+                self.notify('Ventana demasiado pequeña para la consola')
+            list_bottom = rows - 2 - panel_height
+            self.list_height = max(1, list_bottom - 2)
+            title(left, center, safe(self.path.name or '/') + (' · cargando…' if self.loading else ''), 'list', list_bottom)
             if len(self.row_indexes) != len(self.visible): self.build_list_rows()
             selected_row = self.row_indexes[self.index] if self.visible else 0
             self.offset = max(0, min(self.offset, selected_row))
-            self.offset = max(self.offset, selected_row - self.height + 1)
+            self.offset = max(self.offset, selected_row - self.list_height + 1)
             if not self.visible and self.query:
                 self.write(2, left+1, f'sin coincidencias para "{safe(self.query)}"', center-2, curses.A_DIM)
-            for row, (idx, item) in enumerate(self.list_rows[self.offset:self.offset+self.height], 2):
+            for row, (idx, item) in enumerate(self.list_rows[self.offset:self.offset+self.list_height], 2):
                 if idx is None:
                     self.write(row, left+1, item, center-2, curses.A_DIM)
                     continue
@@ -588,6 +658,27 @@ class Browser:
                     self.write(row,left+1+length,' → '+safe(item.target),available-length,attr|curses.A_DIM)
                 self.write(row, left + center - cell_width(extra) - 1, extra, cell_width(extra), attr)
                 self.hits.append((row, left, left+center, 'entry', (idx, item, self.row_generation)))
+            if panel_height:
+                top, bottom = list_bottom + 1, rows - 2
+                border = self.palette.get('directory', 0) | curses.A_BOLD if self.focus == 'console' else curses.A_DIM
+                label = '╭ ' + clip('Consola · ' + safe(self.console.path), max(1, center-5)) + ' '
+                self.write(top, left, label + '─' * max(0, center-cell_width(label)-1) + '╮', center, border)
+                self.write(bottom, left, '╰' + '─' * (center-2) + '╯', center, border)
+                for row in range(top+1, bottom):
+                    self.write(row, left, '│', 1, border)
+                    self.write(row, left+center-1, '│', 1, border)
+                    self.hits.append((row, left, left+center, 'console', None))
+                output_rows = max(0, bottom - top - 2)
+                lines = wrapped_lines([safe(line) for line in self.console.snapshot().splitlines()], center-2)
+                self.console.scroll = min(self.console.scroll, max(0, len(lines) - output_rows))
+                end = len(lines) - self.console.scroll
+                for row, (_, line) in enumerate(lines[max(0, end-output_rows):end], top+1):
+                    self.write(row, left+1, line, center-2)
+                prompt = '> ' + safe(self.console.command)
+                shift = max(0, cell_width('> ' + safe(self.console.command[:self.console.cursor])) - (center-3))
+                self.write(bottom-1, left+1, cell_slice(prompt, shift, center-2), center-2, curses.A_BOLD)
+                if self.focus == 'console':
+                    console_cursor = (bottom-1, left+1 + cell_width('> ' + safe(self.console.command[:self.console.cursor])) - shift)
         if right:
             start = cols-right
             meta = details(self.item) if self.metadata and self.item else []
@@ -694,6 +785,12 @@ class Browser:
                 self.write(row, 0, text, cols-1)
                 self.hits.append((row, 0, min(cols-1, cell_width(text)), 'application', index))
             self.write(rows-1, 0, 'Esc cancelar' + (f' · {self.app_number}' if self.app_number else ''), cols-1)
+        try:
+            if console_cursor and hasattr(self.screen, 'move') and not self.help and self.applications is None:
+                self.screen.move(*console_cursor)
+                curses.curs_set(1)
+            else: curses.curs_set(0)
+        except curses.error: pass
         self.screen.refresh()
 
     def move(self, delta):
@@ -790,6 +887,40 @@ class Browser:
                 else:
                     self.app_number_at = time.monotonic() + .6
             return
+        if key == '\x18':
+            if self.console:
+                self.console.close()
+                self.console = None
+                if self.focus == 'console': self.focus = 'list'
+            else:
+                self.console = QuickConsole(self.path)
+                self.overlay = False
+                self.focus = 'console'
+            return
+        if self.focus == 'console':
+            console = self.console
+            if key in ('\t', curses.KEY_BTAB, '\x1b'):
+                self.focus = 'list'
+            elif key in ('\n', '\r', curses.KEY_ENTER):
+                if not console.execute() and console.process is not None: self.notify('Comando en ejecución')
+            elif key in ('\b', '\x7f', curses.KEY_BACKSPACE) and console.cursor:
+                console.command = console.command[:console.cursor-1] + console.command[console.cursor:]
+                console.cursor -= 1
+            elif key == curses.KEY_DC:
+                console.command = console.command[:console.cursor] + console.command[console.cursor+1:]
+            elif key == curses.KEY_LEFT: console.cursor = max(0, console.cursor-1)
+            elif key == curses.KEY_RIGHT: console.cursor = min(len(console.command), console.cursor+1)
+            elif key == curses.KEY_HOME: console.cursor = 0
+            elif key == curses.KEY_END: console.cursor = len(console.command)
+            elif key == curses.KEY_PPAGE: console.scroll += 3
+            elif key == curses.KEY_NPAGE: console.scroll = max(0, console.scroll-3)
+            elif key == '\x03':
+                if console.process: console.close()
+                else: console.command = ''; console.cursor = 0
+            elif isinstance(key, str) and key.isprintable() and len(console.command) < 4096:
+                console.command = console.command[:console.cursor] + key + console.command[console.cursor:]
+                console.cursor += len(key)
+            if key != curses.KEY_MOUSE: return
         if self.filtering:
             if key == '\x1b':
                 self.query = ''; self.filtering = False
@@ -815,6 +946,12 @@ class Browser:
             try:
                 _, col, row, _, button = curses.getmouse()
             except curses.error:
+                return
+            if any(kind == 'console' and hitrow == row and low <= col < high
+                   for hitrow, low, high, kind, value in self.hits):
+                if button & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED): self.focus = 'console'
+                elif button & curses.BUTTON4_PRESSED: self.console.scroll += 3
+                elif button & curses.BUTTON5_PRESSED: self.console.scroll = max(0, self.console.scroll-3)
                 return
             if self.media_dragging and button & curses.BUTTON1_RELEASED:
                 self.media_dragging = False
@@ -950,12 +1087,17 @@ class Browser:
         elif key in ('h', curses.KEY_LEFT, curses.KEY_BACKSPACE, '\x7f', '\b'):
             self.load(self.path.parent, self.path.name)
         elif key in ('k',curses.KEY_UP,'j',curses.KEY_DOWN,curses.KEY_PPAGE,curses.KEY_NPAGE,'g','G',curses.KEY_HOME,curses.KEY_END):
-            steps = {'k':-1,curses.KEY_UP:-1,'j':1,curses.KEY_DOWN:1,curses.KEY_PPAGE:-self.height,curses.KEY_NPAGE:self.height,
+            page = getattr(self, 'list_height', self.height) if self.focus == 'list' else self.height
+            steps = {'k':-1,curses.KEY_UP:-1,'j':1,curses.KEY_DOWN:1,curses.KEY_PPAGE:-page,curses.KEY_NPAGE:page,
                      'g':-sys.maxsize,'G':sys.maxsize,curses.KEY_HOME:-sys.maxsize,curses.KEY_END:sys.maxsize}
             self.move(steps[key])
         elif key in ('\t',curses.KEY_BTAB):
             if self.focus == 'preview':
                 self.leave_preview()
+            elif key == curses.KEY_BTAB and self.large and self.preview:
+                self.focus_preview()
+            elif self.console:
+                self.focus = 'console'
             elif self.large and self.preview:
                 self.focus_preview()
         elif key == '/': self.filtering = True
@@ -1027,6 +1169,7 @@ class Browser:
                 os.write(1, b'\x1b[?1002l')
                 native_mouse_reporting(False)
             self.stop_media()
+            if self.console: self.console.close()
             self.reading.set(); self.scanning.set()
             self.clear_picture()
             if self.monitor: self.monitor.cancel()
