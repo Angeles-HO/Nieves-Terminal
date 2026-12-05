@@ -53,12 +53,76 @@ static char *todo_safe_text(const char *text)
     return valid;
 }
 
+typedef enum {
+    TODO_CODE, TODO_BLOCK_COMMENT, TODO_SINGLE_QUOTE, TODO_DOUBLE_QUOTE, TODO_TEMPLATE, TODO_REGEX
+} TodoJsState;
+
+static gboolean todo_js_regex_start(const char *line, gsize index, char previous)
+{
+    static const char *keywords[] = {"return", "throw", "case", "yield", "await", "typeof", "void", "delete", "in", "of", NULL};
+    gsize end = index, start;
+    if (previous == '\0' || strchr("=(:,[!&|?{;>", previous) != NULL) return TRUE;
+    while (end > 0 && g_ascii_isspace(line[end - 1])) end--;
+    start = end;
+    while (start > 0 && (g_ascii_isalnum(line[start - 1]) || line[start - 1] == '_' || line[start - 1] == '$')) start--;
+    for (guint keyword = 0; keywords[keyword] != NULL; keyword++) {
+        if (strlen(keywords[keyword]) == end - start && strncmp(line + start, keywords[keyword], end - start) == 0) return TRUE;
+    }
+    return FALSE;
+}
+
+static char *todo_js_comments(const char *line, TodoJsState *state, gboolean *regex_class)
+{
+    gsize length = strlen(line);
+    char *comments = g_strnfill(length, ' ');
+    char previous = '\0';
+    gboolean escaped = FALSE;
+    for (gsize index = 0; index < length; index++) {
+        char current = line[index], next = index + 1 < length ? line[index + 1] : '\0';
+        if (*state == TODO_BLOCK_COMMENT) {
+            if (current == '*' && next == '/') { *state = TODO_CODE; index++; }
+            else comments[index] = current;
+        } else if (*state != TODO_CODE) {
+            if (escaped) escaped = FALSE;
+            else if (current == '\\') escaped = TRUE;
+            else if (*state == TODO_REGEX && current == '[') *regex_class = TRUE;
+            else if (*state == TODO_REGEX && current == ']') *regex_class = FALSE;
+            else if ((*state == TODO_SINGLE_QUOTE && current == '\'') ||
+                     (*state == TODO_DOUBLE_QUOTE && current == '"') ||
+                     (*state == TODO_TEMPLATE && current == '`') ||
+                     (*state == TODO_REGEX && current == '/' && !*regex_class)) {
+                *state = TODO_CODE;
+                previous = 'v';
+            }
+        } else if (current == '/' && next == '/') {
+            memcpy(comments + index + 2, line + index + 2, length - index - 2);
+            break;
+        } else if (current == '/' && next == '*') {
+            *state = TODO_BLOCK_COMMENT;
+            index++;
+        } else if (current == '\'' || current == '"' || current == '`') {
+            *state = current == '\'' ? TODO_SINGLE_QUOTE : current == '"' ? TODO_DOUBLE_QUOTE : TODO_TEMPLATE;
+        } else if (current == '/' && todo_js_regex_start(line, index, previous)) {
+            *state = TODO_REGEX;
+            *regex_class = FALSE;
+        } else if (!g_ascii_isspace(current)) previous = current;
+    }
+    if (*state == TODO_SINGLE_QUOTE || *state == TODO_DOUBLE_QUOTE || *state == TODO_REGEX) *state = TODO_CODE;
+    return comments;
+}
+
 static void todo_scan_file(TodoScan *scan, const char *path, const char *relative)
 {
     int descriptor = g_open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW, 0);
     struct stat status;
     char *contents, **lines;
     gsize length = 0;
+    gboolean javascript = g_str_has_suffix(path, ".ts") || g_str_has_suffix(path, ".tsx") ||
+                          g_str_has_suffix(path, ".js") || g_str_has_suffix(path, ".jsx") ||
+                          g_str_has_suffix(path, ".mjs") || g_str_has_suffix(path, ".cjs") ||
+                          g_str_has_suffix(path, ".mts") || g_str_has_suffix(path, ".cts");
+    TodoJsState state = TODO_CODE;
+    gboolean regex_class = FALSE;
     if (descriptor < 0) { scan->errors++; return; }
     if (fstat(descriptor, &status) != 0) {
         scan->errors++;
@@ -90,7 +154,8 @@ static void todo_scan_file(TodoScan *scan, const char *path, const char *relativ
         GMatchInfo *match = NULL;
         char *valid;
         valid = g_utf8_make_valid(lines[index], -1);
-        if (g_regex_match(scan->pattern, valid, 0, &match)) {
+        char *search = javascript ? todo_js_comments(valid, &state, &regex_class) : g_strdup(valid);
+        if (g_regex_match(scan->pattern, search, 0, &match)) {
             TodoItem *item = g_new0(TodoItem, 1);
             char *matched = g_match_info_fetch(match, 0);
             char *text = todo_safe_text(matched);
@@ -110,6 +175,7 @@ static void todo_scan_file(TodoScan *scan, const char *path, const char *relativ
             scan->count++;
         }
         if (match != NULL) g_match_info_free(match);
+        g_free(search);
         g_free(valid);
     }
     g_strfreev(lines);

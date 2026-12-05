@@ -51,6 +51,112 @@ static void test_pagination(void)
     g_ptr_array_unref(items);
 }
 
+static void test_typescript_comments(void)
+{
+    const char *source = "const status = { ERROR: {}, BUG: true };\n"
+        "const message = 'TODO: not a task';\n"
+        "const url = \"https://example.com/ERROR: not a task\";\n"
+        "const template = `text\n// FIX: not a task\n`;\n"
+        "const pattern = /[//] ERROR: not a task/;\n"
+        "function regex() { return /[//] BUG: not a task/; }\n"
+        "const calculate = () => /[//] FIX: not a task/;\n"
+        "const result = \"number\" / 2; // FIX: division task\n"
+        "const value = 1; // TODO: real task\n"
+        "/*\n * ERROR: real issue\n */ const other = { BUG: false };\n"
+        "// BUG: another task\n";
+    GError *error = NULL;
+    char *root = g_dir_make_tmp("nieves-todo-js-XXXXXX", &error);
+    char *path = g_build_filename(root, "sample.ts", NULL);
+    TodoScan scan = {0};
+    scan.queue = g_async_queue_new();
+    scan.pattern = g_regex_new("(?i)\\b(?<type>TODO|FIX|ERROR|BUG): +[^\\r\\n]*", 0, 0, &error);
+    g_assert_no_error(error);
+    g_assert_true(g_file_set_contents(path, source, -1, &error));
+    todo_scan_file(&scan, path, "sample.ts");
+    g_assert_cmpuint(scan.count, ==, 4);
+    const char *types[] = {"FIX", "TODO", "ERROR", "BUG"};
+    const char *tasks[] = {"FIX: division task", "TODO: real task", "ERROR: real issue", "BUG: another task"};
+    for (guint index = 0; index < G_N_ELEMENTS(types); index++) {
+        TodoItem *item = g_async_queue_try_pop(scan.queue);
+        g_assert_nonnull(item);
+        g_assert_cmpstr(item->type, ==, types[index]);
+        g_assert_cmpstr(item->task, ==, tasks[index]);
+        todo_item_free(item);
+    }
+    g_regex_unref(scan.pattern);
+    g_async_queue_unref(scan.queue);
+    g_remove(path);
+    g_rmdir(root);
+    g_free(path);
+    g_free(root);
+}
+
+static void test_comments_across_languages(void)
+{
+    static const struct {
+        const char *name;
+        const char *source;
+        gboolean filters_code;
+    } cases[] = {
+        {"sample.ts", "const text = 'ERROR: not a task';\n// TODO: line task\n/* BUG: block task */\n", TRUE},
+        {"sample.tsx", "const text = 'ERROR: not a task';\n// TODO: line task\n/* BUG: block task */\n", TRUE},
+        {"sample.js", "const text = 'ERROR: not a task';\n// TODO: line task\n/* BUG: block task */\n", TRUE},
+        {"sample.jsx", "const text = 'ERROR: not a task';\n// TODO: line task\n/* BUG: block task */\n", TRUE},
+        {"sample.mjs", "const text = 'ERROR: not a task';\n// TODO: line task\n/* BUG: block task */\n", TRUE},
+        {"sample.cjs", "const text = 'ERROR: not a task';\n// TODO: line task\n/* BUG: block task */\n", TRUE},
+        {"sample.mts", "const text = 'ERROR: not a task';\n// TODO: line task\n/* BUG: block task */\n", TRUE},
+        {"sample.cts", "const text = 'ERROR: not a task';\n// TODO: line task\n/* BUG: block task */\n", TRUE},
+        {"sample.py", "text = 'ERROR: not a task'\n# TODO: line task\nvalue = 1  # BUG: inline task\n", FALSE},
+        {"sample.sh", "text='ERROR: not a task'\n# TODO: line task\nvalue=1 # BUG: inline task\n", FALSE},
+        {"sample.c", "char *text = \"ERROR: not a task\";\n// TODO: line task\n/* BUG: block task */\n", FALSE},
+        {"sample.cpp", "const char *text = \"ERROR: not a task\";\n// TODO: line task\n/* BUG: block task */\n", FALSE},
+        {"sample.java", "String text = \"ERROR: not a task\";\n// TODO: line task\n/* BUG: block task */\n", FALSE},
+        {"sample.kt", "val text = \"ERROR: not a task\"\n// TODO: line task\n/* BUG: block task */\n", FALSE},
+        {"sample.sql", "SELECT 'ERROR: not a task';\n-- TODO: line task\n/* BUG: block task */\n", FALSE},
+        {"sample.html", "<p>ERROR: not a task</p>\n<!-- TODO: line task -->\n<!-- BUG: block task -->\n", FALSE},
+        {"sample.css", "p { content: 'ERROR: not a task'; }\n/* TODO: line task */\n/* BUG: block task */\n", FALSE},
+        {"sample.yaml", "text: 'ERROR: not a task'\n# TODO: line task\nvalue: 1 # BUG: inline task\n", FALSE},
+    };
+    GError *error = NULL;
+    char *root = g_dir_make_tmp("nieves-todo-languages-XXXXXX", &error);
+    GRegex *pattern = g_regex_new("(?i)\\b(?<type>TODO|FIX|ERROR|BUG): +[^\\r\\n]*", 0, 0, &error);
+    g_assert_no_error(error);
+    for (guint index = 0; index < G_N_ELEMENTS(cases); index++) {
+        char *path = g_build_filename(root, cases[index].name, NULL);
+        TodoScan scan = {0};
+        gboolean found_todo = FALSE, found_bug = FALSE;
+        guint false_positives = 0;
+        scan.queue = g_async_queue_new();
+        scan.pattern = pattern;
+        g_assert_true(g_file_set_contents(path, cases[index].source, -1, &error));
+        todo_scan_file(&scan, path, cases[index].name);
+        TodoItem *item;
+        while ((item = g_async_queue_try_pop(scan.queue)) != NULL) {
+            if (strcmp(item->type, "TODO") == 0 || strcmp(item->type, "BUG") == 0) {
+                char *expected_path = g_strdup_printf("%s:%d", cases[index].name,
+                                                      strcmp(item->type, "TODO") == 0 ? 2 : 3);
+                g_assert_cmpstr(item->path, ==, expected_path);
+                g_free(expected_path);
+            }
+            found_todo |= strcmp(item->type, "TODO") == 0 && strstr(item->task, "line task") != NULL;
+            found_bug |= strcmp(item->type, "BUG") == 0 && strstr(item->task, "task") != NULL;
+            false_positives += strcmp(item->type, "ERROR") == 0;
+            todo_item_free(item);
+        }
+        g_test_message("%s: comments %s, false positives %u", cases[index].name,
+                       found_todo && found_bug ? "found" : "missing", false_positives);
+        g_assert_true(found_todo);
+        g_assert_true(found_bug);
+        if (cases[index].filters_code) g_assert_cmpuint(false_positives, ==, 0);
+        g_async_queue_unref(scan.queue);
+        g_remove(path);
+        g_free(path);
+    }
+    g_regex_unref(pattern);
+    g_rmdir(root);
+    g_free(root);
+}
+
 static void test_scan_and_persistence(void)
 {
     const char *source_text = "// TODO: first\n-- FIX: second\n<!-- ERROR: third -->\n"
@@ -199,5 +305,7 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/todo/scan-and-persistence", test_scan_and_persistence);
     g_test_add_func("/todo/pagination", test_pagination);
+    g_test_add_func("/todo/typescript-comments", test_typescript_comments);
+    g_test_add_func("/todo/comments-across-languages", test_comments_across_languages);
     return g_test_run();
 }
