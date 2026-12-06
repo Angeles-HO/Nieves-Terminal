@@ -83,20 +83,37 @@ static gboolean test_terminal_text_matches(VteTerminal *terminal, const char *ne
     return FALSE;
 }
 
+static GPid test_mon_pid_from_text(const char *text)
+{
+    const char *selected = text != NULL ? strstr(text, "▶") : NULL;
+    const char *start;
+    if (selected == NULL) return 0;
+    start = selected;
+    while (start > text && g_ascii_isdigit(start[-1])) start--;
+    if (start == selected) start = selected + strlen("▶");
+    return (GPid)g_ascii_strtoll(start, NULL, 10);
+}
+
+static void test_mon_pid_formats(void)
+{
+    g_assert_cmpint(test_mon_pid_from_text("│ ▶  1234 user"), ==, 1234);
+    g_assert_cmpint(test_mon_pid_from_text("│ 2241136▶user"), ==, 2241136);
+    g_assert_cmpint(test_mon_pid_from_text("│ no selection"), ==, 0);
+}
+
 static GPid test_selected_mon_pid(VteTerminal *terminal, GPid previous)
 {
     gint64 deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
     while (g_get_monotonic_time() < deadline) {
-        char *text, *selected;
-        GPid pid = 0;
+        char *text;
+        GPid pid;
         while (g_main_context_iteration(NULL, FALSE));
 #if VTE_CHECK_VERSION(0, 76, 0)
         text = vte_terminal_get_text_format(terminal, VTE_FORMAT_TEXT);
 #else
         text = vte_terminal_get_text(terminal, NULL, NULL, NULL);
 #endif
-        selected = text != NULL ? strstr(text, "▶") : NULL;
-        if (selected != NULL) pid = (GPid)g_ascii_strtoll(selected + strlen("▶"), NULL, 10);
+        pid = test_mon_pid_from_text(text);
         g_free(text);
         if (pid > 0 && pid != previous) return pid;
         poll(NULL, 0, 10);
@@ -1380,6 +1397,14 @@ static void test_move_between_windows(void)
                 vte_terminal_feed_child(session->terminal, "\033[B", -1);
                 selected = test_selected_mon_pid(session->terminal, selected);
             }
+            if (!accessible) {
+#if VTE_CHECK_VERSION(0, 76, 0)
+                g_autofree char *text = vte_terminal_get_text_format(session->terminal, VTE_FORMAT_TEXT);
+#else
+                g_autofree char *text = vte_terminal_get_text(session->terminal, NULL, NULL, NULL);
+#endif
+                g_test_message("mon process selection: %s", text != NULL ? text : "(no text)");
+            }
             g_assert_true(accessible);
         }
         vte_terminal_feed_child(session->terminal, "\r", 1);
@@ -2309,6 +2334,9 @@ static void test_fm_editor_latency(gconstpointer data)
 static void test_fm_external_editor_from_terminal(gconstpointer data)
 {
     g_autofree char *root = g_dir_make_tmp("nieves-fm-live-XXXXXX", NULL);
+    g_autofree char *state_dir = g_build_filename(root, "state", "nieves-terminal", NULL);
+    g_autofree char *state_home = g_path_get_dirname(state_dir);
+    g_autofree char *decision = g_build_filename(state_dir, "nex-font-prompt", NULL);
     g_autofree char *folder = g_build_filename(root, "project", NULL);
     g_autofree char *path = g_build_filename(folder, "example.c", NULL);
     g_autofree char *runtime = g_build_filename(root, "runtime", NULL);
@@ -2330,6 +2358,8 @@ static void test_fm_external_editor_from_terminal(gconstpointer data)
     gint64 deadline;
     g_assert_cmpint(g_mkdir(folder, 0700), ==, 0);
     g_assert_cmpint(g_mkdir(runtime, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir_with_parents(state_dir, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(decision, "declined\n", -1, NULL));
     g_assert_true(g_file_set_contents(path, long_line ? long_line : "first\nsecond\n", -1, NULL));
     if (length) {
         g_autofree char *quoted_script = g_shell_quote(script);
@@ -2354,6 +2384,7 @@ static void test_fm_external_editor_from_terminal(gconstpointer data)
     environment = g_environ_setenv(environment, "NIEVES_APP_SOCKET", instance_socket_path, TRUE);
     environment = g_environ_setenv(environment, "NIEVES_TAB_ID", terminal->tab_id, TRUE);
     environment = g_environ_setenv(environment, "XDG_CONFIG_HOME", root, TRUE);
+    environment = g_environ_setenv(environment, "XDG_STATE_HOME", state_home, TRUE);
     environment = g_environ_setenv(environment, "NIEVES_PROFILE", "default", TRUE);
     environment = g_environ_setenv(environment, "TERM", "xterm-256color", TRUE);
     environment = g_environ_unsetenv(environment, "VISUAL");
@@ -2390,6 +2421,7 @@ static void test_fm_external_editor_from_terminal(gconstpointer data)
     g_object_unref(window);
     close_instance_socket();
     if (length) { g_remove(marker); g_remove(script); g_remove(config_path); g_rmdir(config_dir); }
+    g_remove(decision); g_rmdir(state_dir); g_rmdir(state_home);
     g_remove(path); g_rmdir(folder); g_rmdir(socket_dir); g_rmdir(runtime); g_rmdir(root);
 }
 
@@ -2417,6 +2449,8 @@ static void test_fm_picture(void)
 static void test_fm_image_preview_from_terminal(void)
 {
     g_autofree char *root = g_dir_make_tmp("nieves-fm-images-XXXXXX", NULL);
+    g_autofree char *state_dir = g_build_filename(root, "nieves-terminal", NULL);
+    g_autofree char *decision = g_build_filename(state_dir, "nex-font-prompt", NULL);
     g_autofree char *folder = g_build_filename(root, "WhatsApp Unknown 2026-10-18 at 10.10.19", NULL);
     g_autofree char *runtime = g_build_filename(root, "runtime", NULL);
     g_autofree char *socket_dir = g_build_filename(runtime, "nieves", NULL);
@@ -2435,6 +2469,8 @@ static void test_fm_image_preview_from_terminal(void)
     gdk_pixbuf_fill(source, 0xd02020ff);
     g_assert_cmpint(g_mkdir(folder, 0700), ==, 0);
     g_assert_cmpint(g_mkdir(runtime, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir(state_dir, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(decision, "declined\n", -1, NULL));
     if (fixture && *fixture) {
         g_autofree char *bytes = NULL;
         gsize length = 0;
@@ -2459,6 +2495,7 @@ static void test_fm_image_preview_from_terminal(void)
     g_assert_true(setup_image_socket(session));
     environment = g_environ_setenv(environment, "NIEVES_APP_SOCKET", instance_socket_path, TRUE);
     environment = g_environ_setenv(environment, "NIEVES_TAB_ID", session->tab_id, TRUE);
+    environment = g_environ_setenv(environment, "XDG_STATE_HOME", root, TRUE);
     environment = g_environ_setenv(environment, "TERM", "xterm-256color", TRUE);
     gtk_window_set_default_size(window, 1100, 750);
     gtk_window_present(window);
@@ -2519,6 +2556,7 @@ static void test_fm_image_preview_from_terminal(void)
     gtk_window_destroy(window);
     g_object_unref(window);
     close_instance_socket();
+    g_remove(decision); g_rmdir(state_dir);
     g_remove(jpeg); g_remove(png); g_rmdir(folder); g_rmdir(socket_dir); g_rmdir(runtime); g_rmdir(root);
 }
 
@@ -2629,6 +2667,8 @@ static void test_iav_terminal_isolation(void)
 static void test_nex_iav_playback(void)
 {
     g_autofree char *root = g_dir_make_tmp("nieves-nex-iav-XXXXXX", NULL);
+    g_autofree char *state_dir = g_build_filename(root, "nieves-terminal", NULL);
+    g_autofree char *decision = g_build_filename(state_dir, "nex-font-prompt", NULL);
     g_autofree char *folder = g_build_filename(root, "project", NULL);
     g_autofree char *runtime = g_build_filename(root, "runtime", NULL);
     g_autofree char *socket_dir = g_build_filename(runtime, "nieves", NULL);
@@ -2647,6 +2687,8 @@ static void test_nex_iav_playback(void)
     int status;
     g_assert_cmpint(g_mkdir(folder, 0700), ==, 0);
     g_assert_cmpint(g_mkdir(runtime, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir(state_dir, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(decision, "declined\n", -1, NULL));
     g_assert_true(g_spawn_sync(NULL, pipeline, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL, &status, NULL));
     g_assert_true(g_spawn_check_wait_status(status, NULL));
     gtk_window_set_child(window, GTK_WIDGET(group));
@@ -2665,6 +2707,7 @@ static void test_nex_iav_playback(void)
     g_assert_true(setup_image_socket(session));
     environment = g_environ_setenv(environment, "NIEVES_APP_SOCKET", instance_socket_path, TRUE);
     environment = g_environ_setenv(environment, "NIEVES_TAB_ID", session->tab_id, TRUE);
+    environment = g_environ_setenv(environment, "XDG_STATE_HOME", root, TRUE);
     environment = g_environ_setenv(environment, "TERM", "xterm-256color", TRUE);
     environment = g_environ_setenv(environment, "NIEVES_IAV_TEST_SINK", "fakesink", TRUE);
     gtk_window_set_default_size(window, 1100, 750);
@@ -2728,7 +2771,135 @@ static void test_nex_iav_playback(void)
     gtk_window_destroy(window);
     g_object_unref(window);
     close_instance_socket();
-    g_remove(video); g_rmdir(folder); g_rmdir(socket_dir); g_rmdir(runtime); g_rmdir(root);
+    g_remove(video); g_remove(decision); g_rmdir(state_dir); g_rmdir(folder); g_rmdir(socket_dir); g_rmdir(runtime); g_rmdir(root);
+}
+
+static void test_nex_font_integrity(void)
+{
+    g_autofree char *folder = g_dir_make_tmp("nex-font-test-XXXXXX", NULL);
+    g_autofree char *font = g_build_filename(folder, "font.ttf", NULL);
+    g_assert_true(g_file_set_contents(font, "test", 4, NULL));
+    g_assert_true(font_file_matches(font, "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"));
+    g_assert_false(font_file_matches(font, "0000000000000000000000000000000000000000000000000000000000000000"));
+    g_remove(font);
+    g_rmdir(folder);
+}
+
+static void test_nex_awesome_font(void)
+{
+    FcConfig *original = FcConfigReference(FcConfigGetCurrent());
+    FcConfig *isolated = FcConfigCreate();
+    g_assert_true(FcConfigAppFontAddFile(isolated, (const FcChar8 *)"/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"));
+    g_assert_true(FcConfigSetCurrent(isolated));
+    if (!load_nex_awesome_font(NULL)) {
+        FcConfigSetCurrent(original); FcConfigDestroy(original); FcConfigDestroy(isolated);
+        g_test_skip("la fuente opcional verificada no está disponible");
+        return;
+    }
+    g_autoptr(PangoFontMap) map = pango_cairo_font_map_new();
+    PangoContext *context = pango_font_map_create_context(map);
+    g_autoptr(PangoLayout) layout = pango_layout_new(context);
+    g_object_unref(context);
+    PangoFontDescription *base = pango_font_description_from_string("DejaVu Sans Mono 14");
+    pango_layout_set_font_description(layout, base);
+    pango_layout_set_text(layout, "M", -1);
+    int cell;
+    pango_layout_get_pixel_size(layout, &cell, NULL);
+    pango_layout_set_text(layout, "\357\201\273", -1);
+    g_assert_cmpint(pango_layout_get_unknown_glyphs_count(layout), ==, 0);
+    PangoLayoutIter *iter = pango_layout_get_iter(layout);
+    PangoFontDescription *used = pango_font_describe(pango_layout_iter_get_run_readonly(iter)->item->analysis.font);
+    g_assert_cmpstr(pango_font_description_get_family(used), ==, "Font Awesome 6 Free");
+    PangoRectangle ink;
+    pango_layout_get_pixel_extents(layout, &ink, NULL);
+    g_assert_cmpint(ink.width, >, 0);
+    g_assert_cmpint(ink.width, <=, cell);
+    g_autoptr(GKeyFile) rules = g_key_file_new();
+    g_assert_true(g_key_file_load_from_file(rules, "share/nieves-terminal/fm/icons.ini", G_KEY_FILE_NONE, NULL));
+    gsize key_count = 0;
+    g_auto(GStrv) keys = g_key_file_get_keys(rules, "awesome", &key_count, NULL);
+    for (gsize index = 0; index < key_count; index++) {
+        g_autofree char *glyph = g_key_file_get_string(rules, "awesome", keys[index], NULL);
+        pango_layout_set_text(layout, glyph, -1);
+        g_assert_cmpint(pango_layout_get_unknown_glyphs_count(layout), ==, 0);
+        pango_layout_get_pixel_extents(layout, &ink, NULL);
+        g_test_message("%s: %d / %d", keys[index], ink.width, cell);
+        g_assert_cmpint(ink.width, >, 0);
+        g_assert_cmpint(ink.width, <=, cell);
+    }
+    pango_font_description_free(used); pango_layout_iter_free(iter); pango_font_description_free(base);
+    FcConfigSetCurrent(original); FcConfigDestroy(original); FcConfigDestroy(isolated);
+}
+
+static void test_nex_awesome_live(void)
+{
+    g_autofree char *font = g_build_filename(g_get_user_data_dir(), "nieves-terminal", "fonts",
+                                             "FontAwesome-Free-Solid-6.5.1.ttf", NULL);
+    g_autofree char *license = g_build_filename(g_get_user_data_dir(), "nieves-terminal", "fonts",
+                                                "FontAwesome-Free-6.5.1-LICENSE.txt", NULL);
+    if (!font_file_matches(font, "f1ce0da12a01f7ec15ae69c4ed54999ea875bd236e62fef58ac4ddbcb39b367a") ||
+        !font_file_matches(license, "0aa8f86525273b2efa4f40f4272a188e187704252170e979dc06879adf68d43c")) {
+        g_test_skip("la fuente opcional verificada no está disponible");
+        return;
+    }
+    g_autofree char *root = g_dir_make_tmp("nex-live-font-XXXXXX", NULL);
+    g_autofree char *folder = g_build_filename(root, "project", NULL);
+    g_autofree char *runtime = g_build_filename(root, "runtime", NULL);
+    g_autofree char *socket_dir = g_build_filename(runtime, "nieves", NULL);
+    g_autofree char *cwd = g_get_current_dir();
+    g_autofree char *program = g_build_filename(cwd, "modules", "fm", "fm", NULL);
+    g_autofree char *file = g_build_filename(folder, "example.txt", NULL);
+    char *command[] = {program, folder, NULL};
+    char **environment = g_get_environ();
+    GtkWindow *window = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
+    GtkNotebook *group = create_tab_group(window);
+    ImageSession *session = g_new0(ImageSession, 1);
+    g_assert_cmpint(g_mkdir(folder, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir(runtime, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(file, "test", 4, NULL));
+    gtk_window_set_child(window, GTK_WIDGET(group));
+    session->window = window;
+    session->notebook = group;
+    session->page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    session->layer = GTK_FIXED(gtk_fixed_new());
+    session->terminal = VTE_TERMINAL(g_object_ref_sink(vte_terminal_new()));
+    session->focus_widget = GTK_WIDGET(session->terminal);
+    gtk_widget_set_size_request(GTK_WIDGET(session->terminal), 900, 600);
+    gtk_fixed_put(session->layer, GTK_WIDGET(session->terminal), 0, 0);
+    gtk_box_append(GTK_BOX(session->page), GTK_WIDGET(session->layer));
+    g_object_set_data_full(G_OBJECT(session->page), "nieves-session", session, free_image_session);
+    gtk_notebook_append_page(group, session->page, create_tab_label(session));
+    g_assert_true(setup_instance_socket(runtime));
+    g_assert_true(setup_image_socket(session));
+    environment = g_environ_setenv(environment, "NIEVES_APP_SOCKET", instance_socket_path, TRUE);
+    environment = g_environ_setenv(environment, "NIEVES_TAB_ID", session->tab_id, TRUE);
+    environment = g_environ_setenv(environment, "XDG_CONFIG_HOME", root, TRUE);
+    environment = g_environ_setenv(environment, "XDG_STATE_HOME", root, TRUE);
+    environment = g_environ_setenv(environment, "TERM", "xterm-256color", TRUE);
+    environment = g_environ_unsetenv(environment, "NIEVES_NERD_ICONS");
+    environment = g_environ_unsetenv(environment, "NIEVES_AWESOME_ICONS");
+    gtk_window_present(window);
+    vte_terminal_spawn_async(session->terminal, VTE_PTY_DEFAULT, folder, command, environment,
+                             G_SPAWN_DEFAULT, NULL, NULL, NULL, -1, NULL,
+                             on_spawn_complete, g_object_ref(session->page));
+    g_strfreev(environment);
+    g_assert_true(test_terminal_text_matches(session->terminal, "example.txt", TRUE, 10));
+    g_assert_true(test_terminal_text_matches(session->terminal, "\357\201\274", TRUE, 5));
+    PangoContext *context = gtk_widget_get_pango_context(GTK_WIDGET(session->terminal));
+    g_autoptr(PangoLayout) layout = pango_layout_new(context);
+    g_autoptr(PangoFontDescription) base = pango_font_description_from_string("DejaVu Sans Mono 14");
+    pango_layout_set_font_description(layout, base);
+    pango_layout_set_text(layout, "\357\201\273", -1);
+    g_assert_cmpint(pango_layout_get_unknown_glyphs_count(layout), ==, 0);
+    PangoLayoutIter *iter = pango_layout_get_iter(layout);
+    PangoFontDescription *used = pango_font_describe(pango_layout_iter_get_run_readonly(iter)->item->analysis.font);
+    g_assert_cmpstr(pango_font_description_get_family(used), ==, "Font Awesome 6 Free");
+    pango_font_description_free(used); pango_layout_iter_free(iter);
+    vte_terminal_feed_child(session->terminal, "Q", 1);
+    gtk_window_destroy(window);
+    g_object_unref(window);
+    close_instance_socket();
+    g_remove(file); g_rmdir(folder); g_rmdir(socket_dir); g_rmdir(runtime); g_rmdir(root);
 }
 
 static void test_nex_font_fallback(void)
@@ -2737,7 +2908,11 @@ static void test_nex_font_fallback(void)
     FcConfig *isolated = FcConfigCreate();
     g_assert_true(FcConfigAppFontAddFile(isolated, (const FcChar8 *)"/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"));
     g_assert_true(FcConfigSetCurrent(isolated));
-    g_assert_true(load_nex_symbols());
+    if (!load_nex_symbols()) {
+        FcConfigSetCurrent(original); FcConfigDestroy(original); FcConfigDestroy(isolated);
+        g_test_skip("la fuente opcional no está disponible");
+        return;
+    }
     g_autoptr(PangoFontMap) map = pango_cairo_font_map_new();
     PangoContext *context = pango_font_map_create_context(map);
     g_autoptr(PangoLayout) layout = pango_layout_new(context);
@@ -2788,9 +2963,13 @@ int main(int argc, char **argv)
     g_test_add_func("/iav/gui/shared-frames", test_iav_shared_frames);
     g_test_add_func("/iav/gui/terminal-isolation", test_iav_terminal_isolation);
     g_test_add_func("/iav/gui/nex-playback", test_nex_iav_playback);
+    g_test_add_func("/fm/gui/font-integrity", test_nex_font_integrity);
+    g_test_add_func("/fm/gui/font-awesome", test_nex_awesome_font);
+    g_test_add_func("/fm/gui/font-awesome-live", test_nex_awesome_live);
     g_test_add_func("/fm/gui/font-fallback", test_nex_font_fallback);
     g_test_add_func("/fnote/gui/editor", test_note_editor);
     g_test_add_func("/req/gui/editor", test_rest_editor);
+    g_test_add_func("/tabs/gui/mon-pid-formats", test_mon_pid_formats);
     g_test_add_func("/tabs/gui/move-between-windows", test_move_between_windows);
     g_test_add_func("/tabs/gui/session-ids", test_terminal_session_ids);
     g_test_add_func("/tabs/gui/instance-socket", test_instance_socket);

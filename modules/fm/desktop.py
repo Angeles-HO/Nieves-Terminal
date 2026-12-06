@@ -221,7 +221,9 @@ def settings():
 def icon_set(config):
     mode = config.get('nex_icons', config.get('fm_icons', 'auto'))
     if mode == 'auto':
-        return 'nerd' if os.environ.get('NIEVES_NERD_ICONS') == '1' else 'unicode'
+        if os.environ.get('NIEVES_NERD_ICONS') == '1': return 'nerd'
+        if os.environ.get('NIEVES_AWESOME_ICONS') == '1': return 'awesome'
+        return 'unicode'
     return mode if mode in ('nerd','none') else 'unicode'
 
 

@@ -18,6 +18,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from model import ROOT, date_text, details, entry, extension, icon_prefix, load_rules, owner, safe, size_text, sort_entries
 from desktop import JSON_TOKEN, EditorNotConfigured, PreviewNavigation, actions, applications, bookmarks, cell_slice, cell_width, clip, colors, content_mime, double_click_ms, icon_set, key_release_ms, launch_application, media_process, native_mouse_reporting, picture_blocks, preview, request, scrollbar, settings, show_picture, watch, wrapped_lines
+import icon_font
 sys.path.insert(0, str(ROOT / 'modules/iav'))
 from controls import classic_bar, matching_neighbors
 
@@ -1175,24 +1176,80 @@ class Browser:
             if self.monitor: self.monitor.cancel()
 
 
+def activate_optional_font():
+    os.environ.pop('NIEVES_AWESOME_ICONS', None)
+    if os.environ.get('NIEVES_NERD_ICONS') == '1': return True
+    if not icon_font.installed(): return False
+    try:
+        request('FM_LOAD_FONT')
+    except (OSError, ValueError):
+        return False
+    os.environ['NIEVES_AWESOME_ICONS'] = '1'
+    return True
+
+
+def prepare_optional_font(interactive):
+    if os.environ.get('NIEVES_NERD_ICONS') == '1':
+        os.environ.pop('NIEVES_AWESOME_ICONS', None)
+        return
+    if icon_font.installed():
+        activate_optional_font()
+        return
+    os.environ.pop('NIEVES_AWESOME_ICONS', None)
+    if not interactive:
+        return
+    try:
+        if not icon_font.record_decision(): return
+        answer = input('Nex se ve mejor con Font Awesome Free. ¿Querés descargarla e instalarla para tu usuario? [s/N] ')
+        accepted = answer.strip().lower() in ('s', 'si', 'sí')
+        icon_font.save_decision(accepted)
+        if not accepted: return
+        icon_font.install()
+        if not activate_optional_font():
+            print('nex: fuente instalada; seguí con el fallback y reiniciá Nieves para cargarla.', file=sys.stderr)
+    except (OSError, ValueError, EOFError) as error:
+        print('nex: no se pudo instalar la fuente:', safe(error), file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(prog='nex', allow_abbrev=False, description='Nex · Explorador de Nieves. q solo cambia la ruta dentro de nieves-shell.')
     parser.add_argument('--hidden', action='store_true'); parser.add_argument('--no-preview', action='store_true')
+    fonts = parser.add_mutually_exclusive_group()
+    fonts.add_argument('--install-font', action='store_true')
+    fonts.add_argument('--font-status', action='store_true')
+    fonts.add_argument('--remove-font', action='store_true')
     parser.add_argument('--pick', action='store_true'); parser.add_argument('directory', nargs='?', default='.')
     args = parser.parse_args()
+    internal = os.environ.pop('NIEVES_FM_INTERNAL', '') == '1'
+    font_output = sys.stderr if internal else sys.stdout
+    if args.install_font or args.font_status or args.remove_font:
+        try:
+            if args.install_font:
+                icon_font.install()
+                print('Fuente instalada.' if activate_optional_font() else
+                      'Fuente instalada; reiniciá Nieves para cargarla.', file=font_output)
+            elif args.remove_font:
+                icon_font.remove()
+                print('Fuente opcional eliminada. Reiniciá Nieves para descargarla de la sesión gráfica.', file=font_output)
+            else:
+                print('Font Awesome Free 6.5.1: ' + ('instalada y verificada' if icon_font.installed() else 'no instalada o no verificada'), file=font_output)
+                print('Ruta:', icon_font.data_dir() / icon_font.FONT_NAME, file=font_output)
+            return 0
+        except (OSError, ValueError) as error:
+            print('nex:', safe(error), file=sys.stderr); return 1
     path = Path(os.path.abspath(os.path.expanduser(args.directory)))
     try:
         with os.scandir(path): pass
     except OSError as error:
         print('nex:', safe(error), file=sys.stderr); return 1
-    internal = os.environ.pop('NIEVES_FM_INTERNAL', '') == '1'
-    browser = Browser(path, args, settings(), internal)
     output = os.dup(1)
     try:
         if not os.isatty(0) or not os.isatty(2):
             tty = os.open('/dev/tty', os.O_RDWR)
             os.dup2(tty, 0); os.dup2(tty, 1); os.close(tty)
         else: os.dup2(2, 1)
+        prepare_optional_font(os.isatty(0) and os.isatty(1))
+        browser = Browser(path, args, settings(), internal)
         def stop(signum, frame): raise KeyboardInterrupt
         for number in (signal.SIGTERM,signal.SIGHUP): signal.signal(number, stop)
         locale.setlocale(locale.LC_ALL, '')
