@@ -7210,7 +7210,7 @@ static gboolean load_nex_symbols(void)
     FcConfig *config = FcConfigGetCurrent();
     static const char scale_symbols[] =
         "<fontconfig><match target=\"font\"><test name=\"family\"><string>Symbols Nerd Font Mono</string></test>"
-        "<edit name=\"pixelsize\" mode=\"assign\"><times><name>pixelsize</name><double>0.65</double></times></edit>"
+        "<edit name=\"pixelsize\" mode=\"assign\"><times><name>pixelsize</name><double>0.60</double></times></edit>"
         "</match></fontconfig>";
     return FcConfigAppFontAddFile(config, (const FcChar8 *)font) &&
            FcConfigParseAndLoadFromMemory(config, (const FcChar8 *)scale_symbols, FcTrue);
