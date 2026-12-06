@@ -8,6 +8,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import time
@@ -17,6 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ANSI = re.compile(rb"\x1b(?:\[[0-9;]*[A-Za-z]|\]133;[ACD](?:;[0-9]+)?\x07)")
+PDFTOPPM = shutil.which("pdftoppm", path=os.defpath) or shutil.which("pdftoppm")
 
 
 class CompletionTests(unittest.TestCase):
@@ -403,9 +405,9 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(len(named), 1)
         self.assertIn("named-capture", named[0].read_text(encoding="utf-8"))
 
-    @unittest.skipUnless(shutil.which("pdftoppm"), "Poppler no está instalado")
+    @unittest.skipUnless(PDFTOPPM, "Poppler no está instalado")
     def test_preview_renders_pdf(self):
-        (self.bin_directory / "pdftoppm").symlink_to(shutil.which("pdftoppm"))
+        (self.bin_directory / "pdftoppm").symlink_to(PDFTOPPM)
         bash = shutil.which("bash")
         if bash:
             (self.bin_directory / "bash").symlink_to(bash)
@@ -433,6 +435,21 @@ class CompletionTests(unittest.TestCase):
         output = self.send(b"preview page.pdf\r")
         self.assertIn(b"\x1b]133;D;1\x07", output)
         self.assertIn(b"no se pudo convertir el PDF", output)
+
+    @unittest.skipUnless(shutil.which("pdftoppm", path=os.defpath), "Poppler no está instalado en la ruta del sistema")
+    def test_preview_renders_pdf_with_path_wrapper(self):
+        wrapper_directory = self.directory / "wrapper-bin"
+        wrapper_directory.mkdir()
+        wrapper = wrapper_directory / "pdftoppm"
+        wrapper.write_text('#!/bin/sh\ndirname "$0" >/dev/null || exit 1\nexit 1\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+        environment = os.environ.copy()
+        environment["PATH"] = str(wrapper_directory) + os.pathsep + environment.get("PATH", "")
+        result = subprocess.run(
+            [sys.executable, "-m", "unittest", "tests.test_completion.CompletionTests.test_preview_renders_pdf"],
+            cwd=ROOT, env=environment, capture_output=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
 
     @unittest.skipUnless(shutil.which("git"), "git no está instalado")
     def test_prompt_shows_current_git_branch_in_subdirectories(self):
