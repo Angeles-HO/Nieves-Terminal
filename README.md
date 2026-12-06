@@ -1,110 +1,112 @@
 # Nieves Terminal
 
-Nieves Terminal es una terminal para Linux con interfaz GTK 4 y VTE, una shell propia y módulos internos. El proyecto está en desarrollo activo.
+Nieves Terminal is a Linux terminal with a GTK 4 and VTE interface, its own shell, and built-in modules. The project is under active development.
 
-## Funcionalidades
+## Features
 
-- Pestañas y ventanas independientes, con directorio, búsqueda e imágenes por sesión, y hasta cuatro grupos de pestañas visibles.
-- Cierre directo de sesiones inactivas y confirmación cuando hay procesos activos o no se puede comprobar su estado.
-- Perfiles visuales, preferencias con vista previa y configuración de opacidad.
-- Zoom de fuente por pestaña, pegado con `Ctrl+Shift+V` y rutas y enlaces accesibles con `Ctrl+clic`.
-- Historial, autocompletado, alias, búsqueda en el contenido de la terminal y prompt con información de Git.
-- `icat` para imágenes, `preview` para imágenes y PDF, `z` para directorios visitados, `fnote` para notas y `mon` para métricas y procesos.
-- Nex incluye una consola rápida con `Ctrl+X`, fijada a la carpeta abierta al iniciarla. Ejecuta comandos no interactivos y muestra su salida; `Ctrl+C` cierra Nex sin cerrar la terminal y termina el comando activo.
-- `iav` para reproducir e inspeccionar audio y video. Nex muestra metadatos y pósteres sin reproducir automáticamente; con el foco en la vista previa, Espacio o `k` reproduce o pausa, las flechas buscan o ajustan el volumen, `j` y `l` buscan diez segundos, `m` silencia y Esc o `q` detiene y vuelve a la lista.
+- Independent tabs and windows, with per-session directories, search, images, and up to four visible tab groups.
+- Immediate closure of inactive sessions and confirmation when processes are active or their status cannot be checked.
+- Visual profiles, preferences with preview, and opacity settings.
+- Per-tab font zoom, `Ctrl+Shift+V` paste, and `Ctrl+click` access to paths and links.
+- History, completion, aliases, terminal content search, and a prompt with Git information.
+- `icat` for images, `preview` for images and PDFs, `z` for visited directories, `fnote` for notes, and `mon` for metrics and processes.
+- Nex provides a quick console with `Ctrl+X`, fixed to the directory open when it starts. It runs non-interactive commands and displays their output; `Ctrl+C` closes Nex without closing the terminal and terminates the active command.
+- `iav` plays and inspects audio and video. Nex displays metadata and posters without autoplaying; with preview focused, Space or `k` plays or pauses, arrows seek or adjust volume, `j` and `l` seek ten seconds, `m` mutes, and Esc or `q` stops and returns to the list.
 
-Consulta la [guía de funcionalidades](Docs/features.md) para detalles, límites y atajos.
+See the [feature guide](Docs/features.md) for details, limits, and shortcuts.
 
-## Estructura del proyecto
+## Project Structure
 
 ```text
 nieves-terminal/
-├── Docs/            Guía de funcionalidades
-├── include/         Interfaces de la aplicación y la shell
-├── modules/         Registro y módulos icat, fnote y mon
-├── scripts/         Comprobación de dependencias
-├── src/             Ventana, preferencias, shell y temas
-├── tests/           Pruebas
+├── Docs/            Feature and command guides
+├── include/         Application and shell interfaces
+├── modules/         Module registry and implementations
+├── scripts/         Build and dependency checks
+├── src/             Window, preferences, shell, and themes
+├── tests/           Tests
 ├── Makefile
-└── theme.conf       Configuración visual
+└── theme.conf       Visual configuration
 ```
 
-La compilación genera el ejecutable y los objetos dentro de `build/`.
+The build places executables and objects under `build/`.
 
-## Tecnologías utilizadas
+## Technologies
 
 - C, Make y pkg-config.
-- Linux, GTK 4, VTE, GtkSourceView 5, GLib/GIO, GdkPixbuf, PCRE2, libsoup 3 y JSON-GLib.
+- Linux, GTK 4, VTE, GtkSourceView 5, GLib/GIO, GdkPixbuf, PCRE2, libsoup 3, JSON-GLib, Fontconfig, and PangoFT2.
 
-## Instalación
+## Installation
 
-Se necesita un compilador de C (por ejemplo, GCC o Clang), Make, GTK 4, VTE, GtkSourceView 5, PCRE2, libsoup 3 y JSON-GLib. En Linux Mint/Ubuntu, instala las dependencias de desarrollo con:
+Building requires a C compiler (such as GCC or Clang), Make, pkg-config, GTK 4, VTE, GtkSourceView 5, PCRE2, libsoup 3, JSON-GLib, Fontconfig, and PangoFT2 development files. Nex and iav require Python 3 and the listed GObject introspection bindings. On Linux Mint or Ubuntu, install the dependencies with:
 
 ```sh
-sudo apt install build-essential pkg-config libgtk-4-dev libvte-2.91-gtk4-dev libgtksourceview-5-dev libgdk-pixbuf-2.0-dev libglib2.0-dev libpcre2-dev libsoup-3.0-dev libjson-glib-dev python3-gi python3-cairo gir1.2-gtk-4.0 gir1.2-gdkpixbuf-2.0
+sudo apt install build-essential pkg-config libgtk-4-dev libvte-2.91-gtk4-dev libgtksourceview-5-dev libgdk-pixbuf-2.0-dev libglib2.0-dev libpcre2-dev libsoup-3.0-dev libjson-glib-dev libfontconfig1-dev libpango1.0-dev python3 python3-gi python3-cairo gir1.2-gtk-4.0 gir1.2-gdkpixbuf-2.0
 sudo apt install gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-tools
 ```
 
-Para codecs adicionales, como H.264, instala opcionalmente `gstreamer1.0-libav`.
+For additional codecs such as H.264, optionally install `gstreamer1.0-libav`.
 
-Para revisar las dependencias antes de compilar, ejecuta `./scripts/check-dependencies.sh`. El script consulta los módulos del Makefile, comprueba herramientas y enlace, y analiza los archivos C y sus cabeceras fuera de directorios generados. Resume los faltantes y sugiere paquetes para Debian, Ubuntu y Mint, sin instalar nada. Las cabeceras o módulos que no puede relacionar con un paquete se indican para revisión manual; el preprocesador informa la primera cabecera ausente de cada archivo. Devuelve código 0 si todas las comprobaciones pasan y 1 si hay faltantes o verificaciones pendientes.
+To check dependencies before building, run `./scripts/check-dependencies.sh`. The script checks Makefile modules, tools, linking, and C sources and headers outside generated directories. It summarizes missing dependencies and suggests Debian, Ubuntu, and Mint packages without installing anything. Headers or modules it cannot associate with a package require manual review; the preprocessor reports the first missing header per file. It exits with 0 when all checks pass and 1 when dependencies or checks remain outstanding.
 
-Después, desde la raíz del proyecto:
+Then, from the project root:
 
 ```sh
 make
 make run
 ```
 
-`make run` abre la ventana gráfica. `make shell` compila solo la shell de consola, disponible como `./build/nieves-shell`; `make run-shell` la ejecuta. `make clean` elimina los artefactos generados.
+`make run` opens the graphical window. `make shell` builds only the console shell at `./build/nieves-shell`; `make run-shell` starts it. `make clean` removes generated build artifacts.
 
-Para reconstruir, comprobar e instalar Nieves en `~/.local` sin sobrescribir el tema instalado ni los perfiles, ejecuta:
+To rebuild, check, and install Nieves in `~/.local` without overwriting the installed theme or profiles, run:
 
 ```sh
 ./scripts/build-install.sh
 ```
 
-El script instala el tema del proyecto solo si todavía no existe un tema instalado. Puedes elegir otro destino con `PREFIX=/ruta/absoluta ./scripts/build-install.sh`. Reinicia Nieves para cargar los ejecutables nuevos.
+The script installs the project theme only when no installed theme exists. Choose another destination with `PREFIX=/absolute/path ./scripts/build-install.sh`. Restart Nieves to load the new executables.
 
-Para instalar el ejecutable `nt`, su archivo de escritorio y el icono en `/usr/local`, ejecuta `sudo make install`. Puedes cambiar el destino con `PREFIX`, o preparar un árbol de paquetes sin privilegios con `make install DESTDIR=/ruta/temporal`. `preview` necesita `pdftoppm` de Poppler para los PDF.
+To install `nt`, its desktop file, and icon under `/usr/local`, run `sudo make install`. Change the destination with `PREFIX`, or prepare a package tree without privileges using `make install DESTDIR=/temporary/path`. PDF previews require Poppler's `pdftoppm`.
 
-## Uso y configuración
+Nex can optionally download Font Awesome Free Solid 6.5.1 for the current user after asking once. Use `nex --install-font`, `nex --font-status`, or `nex --remove-font` to manage it. The download and license are verified, and Unicode icons remain available as a fallback. See [FONT-LICENSES.md](FONT-LICENSES.md) for provenance, hashes, attribution, and license details.
 
-Con una sola pestaña, usa `Ctrl+Shift+T` o el menú contextual para abrir otra. `Ctrl+Shift+N` abre una ventana y `Ctrl+W` cierra la pestaña activa. La [guía de funcionalidades](Docs/features.md) describe los demás atajos, perfiles, alias y configuración.
+## Usage and Configuration
 
-Arrastra una pestaña al centro de otro grupo para añadirla, o a uno de sus cuatro bordes para dividirlo. Se admiten hasta cuatro grupos en una disposición de 2×2; con cuatro grupos solo se permite añadir al centro. También puedes usar el menú contextual de la pestaña para moverla a otra ventana de la misma instancia o a una nueva. Al soltarla fuera se crea otra ventana, salvo que sea la única pestaña de la ventana original. Las instancias independientes no comparten pestañas.
+With a single tab, use `Ctrl+Shift+T` or the context menu to open another. `Ctrl+Shift+N` opens a window and `Ctrl+W` closes the active tab. The [feature guide](Docs/features.md) describes other shortcuts, profiles, aliases, and settings.
 
-La pestaña adopta el perfil visual de la ventana de destino; los colores cargados por la shell que ya está ejecutándose permanecen hasta iniciar una shell nueva. En X11 la ventana desprendida se sitúa en el punto de soltado; en Wayland su posición depende del compositor.
+Drag a tab to the center of another group to add it, or to one of its four edges to split it. Up to four groups are supported in a 2×2 layout; with four groups, only dropping into the center is allowed. You can also use the tab context menu to move it to another window in the same instance or to a new one. Dropping outside creates another window unless it is the only tab in the original window. Independent instances do not share tabs.
 
-Cada instancia usa un único socket privado en `$XDG_RUNTIME_DIR/nieves/app-<pid>.sock` para sus ventanas. La shell recibe `NIEVES_APP_SOCKET` y un `NIEVES_TAB_ID` estable por terminal; el servidor comprueba las credenciales del cliente y rechaza los ID de pestañas cerradas. `NIEVES_IMAGE_SOCKET` es un alias de la misma ruta, no un socket adicional. Si el directorio runtime no es privado o el socket no puede crearse, la aplicación no abre ventanas.
+The tab adopts the destination window's visual profile; colors already loaded by the running shell remain until a new shell starts. On X11, the detached window appears at the drop point; on Wayland, its position depends on the compositor.
 
-`scrollback_lines` controla las líneas de historial de cada terminal: por defecto son 10000, `0` lo desactiva y se admiten valores hasta 10000000. Se puede guardar en el perfil del tema.
+Each instance uses one private socket at `$XDG_RUNTIME_DIR/nieves/app-<pid>.sock` for its windows. The shell receives `NIEVES_APP_SOCKET` and a stable `NIEVES_TAB_ID` for each terminal; the server checks client credentials and rejects closed-tab IDs. `NIEVES_IMAGE_SOCKET` is an alias for the same path, not an additional socket. The application does not open windows if the runtime directory is not private or the socket cannot be created.
 
-Para editar peticiones HTTP, ejecuta `req -e [archivo.rest]` dentro de Nieves o selecciona «Nueva pestaña REST» en el menú contextual. Envía la petición actual con `Ctrl+Enter` o el margen; `Ctrl+Shift+Enter` ejecuta todas en orden y solicita confirmación para métodos distintos de GET y HEAD. `Esc` cancela el envío. El panel mantiene hasta 20 respuestas y permite copiar el cuerpo o una plantilla curl con valores de cabecera y cuerpo sustituidos por variables. Fuera de Nieves, `req -e` usa `$EDITOR`.
+`scrollback_lines` controls the history lines of each terminal: the default is 10000, `0` disables scrollback, and values up to 10000000 are supported. It can be saved in the theme profile.
 
-El editor intenta ocultar los valores conocidos de `.env` y `$processEnv`, pero no puede identificar todas sus posibles transformaciones ni secretos escritos directamente: revisa las respuestas y el curl antes de compartirlos. Las dependencias entre peticiones todavía deben ejecutarse manualmente.
+To edit HTTP requests, run `req -e [file.rest]` inside Nieves or select the new REST tab from the context menu. Send the current request with `Ctrl+Enter` or the gutter; `Ctrl+Shift+Enter` runs all requests in order and asks for confirmation for methods other than GET and HEAD. `Esc` cancels sending. The panel retains up to 20 responses and can copy the body or a curl template with header and body values replaced by variables. Outside Nieves, `req -e` uses `$EDITOR`.
 
-Al guardar archivos abiertos, el editor compara el contenido en disco con la versión cargada y comprueba su ETag. Si detecta un cambio, mantiene el archivo externo y el texto en el editor para que se comparen. Esta comprobación no es atómica con la escritura: una modificación simultánea entre ambas todavía podría perderse. Evita editar el mismo archivo desde varios programas a la vez y conserva copias independientes.
+The editor attempts to hide known `.env` and `$processEnv` values, but cannot identify every possible transformation or directly entered secret: review responses and curl output before sharing. Request dependencies still have to be run manually.
 
-## Pruebas
+When saving open files, the editor compares disk contents with the loaded version and checks its ETag. If it detects a change, it preserves both the external file and the editor text for comparison. This check is not atomic with the write: a concurrent modification between them can still be lost. Avoid editing the same file in multiple programs at once and keep separate backups.
 
-Desde la raíz del proyecto:
+## Tests
+
+From the project root:
 
 ```sh
 make test-core
 ```
 
-Este target ejecuta las suites de consola, PTY, red local, Nex, `iav` y catálogo. Necesita Linux con `/proc` visible, sockets Unix y loopback IPv4 disponibles; los fallos no se convierten automáticamente en omisiones. La prueba opcional de 100000 archivos se activa con `NEX_TEST_SCALE=1 make test-fm`.
+This target runs the console, PTY, local network, Nex, `iav`, and catalog suites. It requires Linux with `/proc`, Unix sockets, and IPv4 loopback available; failures are not automatically converted to skips. Enable the optional 100000-file test with `NEX_TEST_SCALE=1 make test-fm`. The optional real font download tests use `NEX_TEST_REAL_FONT=1 make test-fm` and isolated temporary directories.
 
-Antes de una versión importante, mide la prueba de escala por separado:
+Before a major release, measure the scale test separately:
 
 ```sh
 NEX_TEST_SCALE=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/time -v /usr/bin/python3 -m unittest -v tests.test_fm.NexTests.test_large_directory
 ```
 
-Referencia del 3 de diciembre de 2026: 6,08 s y 62720 KiB de RSS máximo, Linux 7.0.0-44 x86_64, Python 3.12.3 y archivos temporales en ext4; commit base `737878f` con cambios locales sin commit. Se ejecutaron pruebas gráficas al mismo tiempo, por lo que es una referencia bajo carga concurrente. La medición incluye creación y limpieza de archivos; el RSS de `time` no representa la suma simultánea de memoria de todos los procesos.
+December 3, 2026 reference: 6.08 s and 62720 KiB maximum RSS, Linux 7.0.0-44 x86_64, Python 3.12.3, and temporary files on ext4; base commit `737878f` with uncommitted local changes. Graphical tests ran concurrently, so this is a reference under concurrent load. The measurement includes file creation and cleanup; `time` RSS is not the simultaneous sum of all process memory.
 
-Para ejecutar suites individuales o gráficas:
+To run individual or graphical suites:
 
 ```sh
 make test-prompt
@@ -118,9 +120,9 @@ make test-req
 make asan
 ```
 
-`make asan` compila en `build-asan` y ejecuta las pruebas C y de shell con AddressSanitizer y LeakSanitizer; no incluye las pruebas gráficas.
+`make asan` builds in `build-asan` and runs C and shell tests with AddressSanitizer and LeakSanitizer; it does not include graphical tests.
 
-Las pruebas gráficas requieren una pantalla disponible. `test-fnote-gui` y `test-fm-gui` muestran `SKIP` si no hay pantalla; una omisión no equivale a una prueba aprobada. Para ejecutar específicamente el ciclo de vida de pestañas con Xvfb y D-Bus instalados:
+Graphical tests require an available display. `test-fnote-gui` and `test-fm-gui` report `SKIP` without one; a skip is not a pass. To run tab lifecycle checks with Xvfb and D-Bus installed:
 
 ```sh
 G_DEBUG=fatal-criticals NIEVES_TEST_TABS_ONLY=1 xvfb-run -a make test-image-overlay
@@ -128,24 +130,24 @@ G_DEBUG=fatal-criticals NIEVES_TEST_CROSS_DRAG_ONLY=1 xvfb-run -a make test-imag
 G_DEBUG=fatal-criticals xvfb-run -a make test-fnote-gui
 ```
 
-El ciclo entre ventanas usa XTest cuando está disponible. Si no puede simular el desprendimiento fuera de la ventana, prueba en una sesión gráfica real: abre dos ventanas de la misma instancia con una terminal en cada una, anota `echo $$` en ambas y arrastra una pestaña al centro de la otra ventana. Comprueba que se cierra el origen y que ambos PID siguen iguales; arrastra una de las pestañas fuera, comprueba los PID y vuelve a fusionarlas. Verifica también los cuatro bordes, el límite de cuatro grupos y que una segunda instancia independiente no acepte sus pestañas. En Wayland comprueba el desprendimiento sin exigir una posición concreta.
+The cross-window test uses XTest when available. If it cannot simulate detaching outside the window, test in a real graphical session: open two windows of the same instance with a terminal in each, note `echo $$` in both, and drag one tab to the center of the other window. Check that the source closes and both PIDs remain unchanged; drag a tab outside, check the PIDs, and merge them again. Also check all four edges, the four-group limit, and that a second independent instance does not accept those tabs. On Wayland, check detachment without requiring a specific position.
 
-Para comprobar manualmente los permisos del socket, desde una shell de Nieves y con `socat` instalado:
+To manually check socket permissions from a Nieves shell with `socat` installed:
 
 ```sh
 sudo -u nobody socat - "UNIX-CONNECT:${NIEVES_APP_SOCKET},socktype=5" </dev/null
 ```
 
-Debe fallar con permiso denegado: el directorio runtime y el socket son privados. `socktype=5` selecciona `SOCK_SEQPACKET`. Esta comprobación solo prueba los permisos del sistema de archivos; la comparación de UID que usa `SO_PEERCRED` se cubre por separado en `test-fnote-gui`. No cambies los permisos de la instancia real para realizar la prueba.
+This should fail with permission denied: the runtime directory and socket are private. `socktype=5` selects `SOCK_SEQPACKET`. This check only tests filesystem permissions; UID comparison via `SO_PEERCRED` is covered separately in `test-fnote-gui`. Do not change the real instance's permissions to run the check.
 
-Para medir una carga simultánea aislada en Linux:
+To measure an isolated concurrent workload on Linux:
 
 ```sh
 G_DEBUG=fatal-criticals xvfb-run -a make test-performance
 ```
 
-Ejecuta tres rondas en una aplicación: dos ventanas con cuatro grupos cada una, ocho terminales, dos compilaciones, notas, capturas `fnote` y peticiones REST locales. Comprueba los resultados y muestra RSS del proceso gráfico, suma de RSS del árbol de procesos, descriptores, tiempos y tiempo máximo de despacho observado. Compara el RSS tras cerrar las ventanas en las rondas 1 y 3; esta diferencia por sí sola no demuestra una fuga. La suma de RSS incluye memoria compartida contada más de una vez; el máximo de despacho no es una medición de latencia de fotogramas. En glibc se muestra además el RSS después de `malloc_trim` como diagnóstico, sin aplicarlo a la aplicación; se llama entre rondas, por lo que las condiciones del asignador pueden diferir. Los archivos de prueba quedan en los directorios temporales indicados por `artifacts`.
+The test runs three rounds in one application: two windows with four groups each, eight terminals, two builds, notes, `fnote` captures, and local REST requests. It checks results and reports graphical process RSS, total process-tree RSS, descriptors, timings, and maximum observed dispatch time. Compare RSS after closing windows in rounds 1 and 3; this difference alone does not prove a leak. Total RSS counts shared memory more than once; maximum dispatch time is not a frame-latency measurement. On glibc, RSS after `malloc_trim` is also shown as a diagnostic, without applying it to the application; it is called between rounds, so allocator conditions may differ. Test files remain in the temporary directories listed under `artifacts`.
 
-## Licencia
+## License
 
-El código del proyecto se distribuye bajo la [licencia MIT](LICENSE). Las fuentes de iconos incluidas tienen sus propias [licencias](share/nieves-terminal/fonts/LICENSES/).
+Project code is distributed under the [MIT license](LICENSE). Images have a separate [license and trademark notice](IMAGE-LICENSE.md). The optional icon font has its own [license and attribution](FONT-LICENSES.md); the combined Nerd font is not included while its audit remains open.

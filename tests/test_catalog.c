@@ -13,13 +13,13 @@ typedef struct {
 } ReservedOption;
 
 static const ReservedOption reserved[] = {
-    {"-h", "--help", "Ayuda"}, {"-l", "--list", "Listar"},
-    {"-i", "--info", "Ver detalle"}, {"-c", "--create", "Crear"},
-    {"-e", "--edit", "Abrir en editor"}, {"-rm", "--remove", "Eliminar"},
-    {"-f", "--find", "Buscar texto"}, {"-o", "--output", "Escribir salida en archivo"},
-    {"-n", "--count", "Cantidad"}, {"-y", "--yes", "No pedir confirmación"},
-    {"-v", "--verbose", "Más detalle"}, {NULL, "--force", "Sobrescribir o forzar"},
-    {NULL, "--json", "Salida estructurada"}
+    {"-h", "--help", "Help"}, {"-l", "--list", "List"},
+    {"-i", "--info", "Show details"}, {"-c", "--create", "Create"},
+    {"-e", "--edit", "Open in editor"}, {"-rm", "--remove", "Remove"},
+    {"-f", "--find", "Find text"}, {"-o", "--output", "Write output to a file"},
+    {"-n", "--count", "Count"}, {"-y", "--yes", "Skip confirmation"},
+    {"-v", "--verbose", "More detail"}, {NULL, "--force", "Overwrite or force"},
+    {NULL, "--json", "Structured output"}
 };
 
 static gboolean contains_option(const char *text, const char *option)
