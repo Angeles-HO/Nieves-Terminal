@@ -3,9 +3,12 @@
 !.github/workflows/
 !.github/workflows/linux-tests.yml
 !LICENSE
+!IMAGE-LICENSE.md
+!FONT-LICENSES.md
 !dev.nieves.terminal.desktop
 !Docs/
 !Docs/commands.md
+!Docs/etapa-2-publicacion-estable.md
 !Docs/req-reference.md
 !Docs/implementaciones/
 !Docs/implementaciones/propuestas.md
@@ -29,6 +32,8 @@
 !modules/ts/ts.c
 !modules/todo/
 !modules/todo/todo.c
+!modules/todo/languages.h
+!modules/todo/comments.h
 !modules/wallpaper/
 !modules/wallpaper/wallpaper.c
 !modules/fnote/
@@ -68,11 +73,12 @@
 !share/nieves-terminal/fm/
 !share/nieves-terminal/fm/icons.ini
 !share/nieves-terminal/fonts/
-!share/nieves-terminal/fonts/SymbolsNerdFontMono-Regular.ttf
 !share/nieves-terminal/fonts/LICENSES/
 !share/nieves-terminal/fonts/LICENSES/*
 !share/nieves-terminal/pinfo/
 !share/nieves-terminal/pinfo/*.ini
+!share/nieves-terminal/todo/
+!share/nieves-terminal/todo/languages.ini
 !tests/
 !tests/test_fm.py
 !tests/test_iav.py
@@ -93,3 +99,4 @@ nieves-terminal/tests/*
 tests/__pycache__/test_completion.cpython-312.pyc
 __pycache__/
 *.pyc
+Docs/etapa-2-publicacion-estable.md

@@ -32,8 +32,8 @@ make -B all
 make check
 
 install -d "$destination/build" "$destination/include/imgs" "$destination/lang/en" \
-    "$prefix/bin" "$prefix/share/nieves-terminal/pinfo" "$prefix/share/applications" \
-    "$prefix/share/pixmaps" "$prefix/share/icons/hicolor/512x512/apps"
+    "$prefix/bin" "$prefix/share/nieves-terminal/pinfo" "$prefix/share/nieves-terminal/todo" "$prefix/share/applications" \
+    "$prefix/share/pixmaps" "$prefix/share/icons/hicolor/512x512/apps" "$prefix/share/doc/nieves-terminal"
 
 for executable in nieves-terminal nieves-shell; do
     temporary=$(mktemp "$destination/build/.$executable.XXXXXXXX")
@@ -47,7 +47,9 @@ if [[ ! -e $destination/theme.conf && ! -L $destination/theme.conf ]]; then
     install -m 644 theme.conf "$destination/theme.conf"
 fi
 install -m 644 lang/en/*.ini "$destination/lang/en/"
+install -m 644 IMAGE-LICENSE.md "$prefix/share/doc/nieves-terminal/IMAGE-LICENSE.md"
 install -m 644 share/nieves-terminal/pinfo/*.ini "$prefix/share/nieves-terminal/pinfo/"
+install -m 644 share/nieves-terminal/todo/languages.ini "$prefix/share/nieves-terminal/todo/"
 install -m 644 include/imgs/nt.png "$destination/include/imgs/nt.png"
 install -m 644 include/imgs/nt.png "$prefix/share/pixmaps/nieves-terminal.png"
 install -m 644 include/imgs/nt.png "$prefix/share/icons/hicolor/512x512/apps/nieves-terminal.png"
