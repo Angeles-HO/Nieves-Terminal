@@ -45,6 +45,11 @@ CONTROLS_SPEC.loader.exec_module(controls_module)
 
 
 class OptionsTests(unittest.TestCase):
+    def test_expands_home_directory_for_media_path(self):
+        with patch.dict(os.environ, {'HOME': '/tmp/nieves-iav-home'}):
+            self.assertEqual(options.parse_args(['~/sample.wav']).file,
+                             '/tmp/nieves-iav-home/sample.wav')
+
     def test_timestamps(self):
         self.assertEqual(options.timestamp('90'), 90)
         self.assertEqual(options.timestamp('1:30'), 90)

@@ -1,5 +1,6 @@
 import argparse
 import math
+import os
 
 
 def timestamp(value):
@@ -51,6 +52,7 @@ def parser():
 def parse_args(arguments):
     argument_parser = parser()
     options = argument_parser.parse_args(arguments)
+    options.file = os.path.expanduser(options.file)
     if options.json and not options.info:
         argument_parser.error('--json requiere -i')
     if options.info and (options.width is not None or options.height is not None or options.start is not None or
