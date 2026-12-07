@@ -47,6 +47,7 @@ if [[ ! -e $destination/theme.conf && ! -L $destination/theme.conf ]]; then
     install -m 644 theme.conf "$destination/theme.conf"
 fi
 install -m 644 lang/en/*.ini "$destination/lang/en/"
+install -m 644 LICENSE "$prefix/share/doc/nieves-terminal/LICENSE"
 install -m 644 IMAGE-LICENSE.md "$prefix/share/doc/nieves-terminal/IMAGE-LICENSE.md"
 install -m 644 share/nieves-terminal/pinfo/*.ini "$prefix/share/nieves-terminal/pinfo/"
 install -m 644 share/nieves-terminal/todo/languages.ini "$prefix/share/nieves-terminal/todo/"
