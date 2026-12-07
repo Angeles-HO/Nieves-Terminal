@@ -15,7 +15,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#define VERSION "0.1.0"
+#define VERSION "0.1.0-rc.1"
 #define INPUT_BUFFER_SIZE 4096
 
 static void send_command_event(const char *event)

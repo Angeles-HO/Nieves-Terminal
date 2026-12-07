@@ -8,7 +8,7 @@ PREFIX ?= /usr/local
 DESTDIR ?=
 GUI_TARGET := $(BUILD_DIR)/nieves-terminal
 SHELL_TARGET := $(BUILD_DIR)/nieves-shell
-GUI_PACKAGES := gtk4 vte-2.91-gtk4 libpcre2-8 gtksourceview-5 libsoup-3.0 json-glib-1.0 fontconfig
+GUI_PACKAGES := gtk4 vte-2.91-gtk4 libpcre2-8 gtksourceview-5 libsoup-3.0 json-glib-1.0 fontconfig pangoft2
 GUI_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(GUI_PACKAGES) 2>/dev/null | sed 's/-I/-isystem /g')
 GUI_LIBS := $(shell $(PKG_CONFIG) --libs $(GUI_PACKAGES) 2>/dev/null) $(shell $(PKG_CONFIG) --libs x11 2>/dev/null) -lm
 REQ_CORE := modules/req/core/http.c modules/req/core/rest.c modules/req/core/history.c
@@ -36,13 +36,16 @@ install: all
 	install -d "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/build" "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/include/imgs"
 	install -d "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/lang/en"
 	install -d "$(DESTDIR)$(PREFIX)/share/nieves-terminal/pinfo"
+	install -d "$(DESTDIR)$(PREFIX)/share/nieves-terminal/todo"
 	install -d "$(DESTDIR)$(PREFIX)/share/doc/nieves-terminal"
 	install -d "$(DESTDIR)$(PREFIX)/bin" "$(DESTDIR)$(PREFIX)/share/applications" "$(DESTDIR)$(PREFIX)/share/pixmaps" "$(DESTDIR)$(PREFIX)/share/icons/hicolor/512x512/apps"
 	install -m 755 $(GUI_TARGET) $(SHELL_TARGET) "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/build/"
 	install -m 644 theme.conf "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/theme.conf"
 	install -m 644 lang/en/*.ini "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/lang/en/"
 	install -m 644 LICENSE "$(DESTDIR)$(PREFIX)/share/doc/nieves-terminal/LICENSE"
+	install -m 644 IMAGE-LICENSE.md "$(DESTDIR)$(PREFIX)/share/doc/nieves-terminal/IMAGE-LICENSE.md"
 	install -m 644 share/nieves-terminal/pinfo/*.ini "$(DESTDIR)$(PREFIX)/share/nieves-terminal/pinfo/"
+	install -m 644 share/nieves-terminal/todo/languages.ini "$(DESTDIR)$(PREFIX)/share/nieves-terminal/todo/"
 	install -m 644 include/imgs/nt.png "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/include/imgs/nt.png"
 	install -m 644 include/imgs/nt.png "$(DESTDIR)$(PREFIX)/share/pixmaps/nieves-terminal.png"
 	install -m 644 include/imgs/nt.png "$(DESTDIR)$(PREFIX)/share/icons/hicolor/512x512/apps/nieves-terminal.png"
@@ -54,8 +57,9 @@ install: all
 install-fm:
 	@if { test -e "$(DESTDIR)$(PREFIX)/bin/nex" || test -L "$(DESTDIR)$(PREFIX)/bin/nex"; } && test "$$(readlink -- "$(DESTDIR)$(PREFIX)/bin/nex")" != ../lib/nieves-terminal/modules/fm/fm; then printf '%s\n' 'No se reemplazará un lanzador nex ajeno.' >&2; exit 1; fi
 	install -d "$(DESTDIR)$(PREFIX)/share/nieves-terminal/fonts/LICENSES"
-	install -m 644 share/nieves-terminal/fonts/*.ttf "$(DESTDIR)$(PREFIX)/share/nieves-terminal/fonts/"
 	install -m 644 share/nieves-terminal/fonts/LICENSES/* "$(DESTDIR)$(PREFIX)/share/nieves-terminal/fonts/LICENSES/"
+	install -d "$(DESTDIR)$(PREFIX)/share/doc/nieves-terminal"
+	install -m 644 FONT-LICENSES.md "$(DESTDIR)$(PREFIX)/share/doc/nieves-terminal/FONT-LICENSES.md"
 	install -d "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/modules/fm" "$(DESTDIR)$(PREFIX)/share/nieves-terminal/fm" "$(DESTDIR)$(PREFIX)/bin"
 	install -d "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/modules/iav"
 	install -m 644 modules/iav/*.py "$(DESTDIR)$(PREFIX)/lib/nieves-terminal/modules/iav/"
@@ -92,6 +96,7 @@ $(BUILD_DIR)/%.o: %.c
 $(SHELL_OBJECTS): Makefile include/cmd.h include/theme.h include/shell/aliases.h include/shell/commands.h include/shell/history.h include/shell/visits.h include/shell/input.h include/shell/prompt.h
 $(BUILD_DIR)/src/main.o $(BUILD_DIR)/src/shell/commands.o $(BUILD_DIR)/modules/fnote/fnote.o $(BUILD_DIR)/modules/req/req.o $(BUILD_DIR)/modules/mon/mon.o $(BUILD_DIR)/modules/icat/icat.o $(BUILD_DIR)/modules/wallpaper/wallpaper.o: include/instance_ipc.h
 $(BUILD_DIR)/modules/mon/mon.o $(BUILD_DIR)/modules/todo/todo.o $(BUILD_DIR)/modules/req/req.o $(BUILD_DIR)/modules/pinfo/pinfo.o: include/structured_json.h
+$(BUILD_DIR)/modules/todo/todo.o: modules/todo/languages.h modules/todo/comments.h include/fnote.h
 $(BUILD_DIR)/modules/icat/icat.o $(BUILD_DIR)/modules/icat/sixel.o: modules/icat/sixel.h
 $(BUILD_DIR)/modules/mon/mon.o: modules/mon/lang/en.h
 $(BUILD_DIR)/modules/mon/mon.o $(BUILD_DIR)/modules/mon/json.o: modules/mon/metrics.h
@@ -168,7 +173,7 @@ test-req: $(SHELL_TARGET)
 	./$(BUILD_DIR)/test-req
 
 test-todo: $(SHELL_TARGET)
-	$(CC) $(CFLAGS) $(SHELL_CFLAGS) tests/test_todo.c $(SHELL_LIBS) -lutil -o $(BUILD_DIR)/test-todo
+	$(CC) $(CFLAGS) $(SHELL_CFLAGS) tests/test_todo.c src/fnote.c $(SHELL_LIBS) -lutil -o $(BUILD_DIR)/test-todo
 	./$(BUILD_DIR)/test-todo
 
 test-ts: $(SHELL_TARGET)

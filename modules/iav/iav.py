@@ -176,9 +176,10 @@ def play(options, info, timeout=10, config=None):
                 if now < message_until: text, spans = message + '\n', {}
                 timeline, clipped = (line[:columns - 1] for line in text.split('\n', 1))
                 text_color = ansi_color('NIEVES_IAV_TEXT_COLOR')
-                for name in sorted(disabled & spans.keys(), key=lambda key: spans[key][0], reverse=True):
+                for name in sorted(spans.keys() - {'seek'}, key=lambda key: spans[key][0], reverse=True):
                     start, end = spans[name]
-                    clipped = clipped[:start] + '\033[2m' + clipped[start:end] + '\033[22m' + clipped[end:]
+                    style = '\033[2m' if name in disabled else '\033[1m'
+                    clipped = clipped[:start] + style + clipped[start:end] + '\033[22m' + clipped[end:]
                 output.write('\033[1A\r\033[K' + text_color + timeline + '\n\r\033[K' + clipped + '\033[6n')
                 output.flush()
                 last_status = now

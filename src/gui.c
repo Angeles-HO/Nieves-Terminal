@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <gtk/gtk.h>
 #include <fontconfig/fontconfig.h>
+#include <pango/pangofc-fontmap.h>
 #include <gtksourceview/gtksource.h>
 #include <glib-unix.h>
 #include <json-glib/json-glib.h>
@@ -2617,6 +2618,8 @@ static gboolean fm_mouse_foreground(ImageSession *session, pid_t owner)
     return pty && group > 0 && tcgetpgrp(vte_pty_get_fd(pty)) == group;
 }
 
+static gboolean load_nex_awesome_font(GtkWidget *terminal);
+
 static gboolean dispatch_image_request(gint fd, ImageSession *session, char *path, ssize_t length,
                                        int descriptors[16], guint descriptor_count,
                                        uid_t sender_uid, pid_t sender_pid,
@@ -2626,6 +2629,15 @@ static gboolean dispatch_image_request(gint fd, ImageSession *session, char *pat
     unsigned long long clear_sequence;
     char extra;
 
+    if (!strcmp(path, "FM_LOAD_FONT")) {
+        int acknowledged = 0;
+        if (!descriptor_count && strlen(path) == (size_t)length && sender_uid == getuid() &&
+            !session->closing && sender_pid > 0 && fm_mouse_foreground(session, sender_pid))
+            acknowledged = load_nex_awesome_font(GTK_WIDGET(session->terminal));
+        for (guint index = 0; index < descriptor_count; index++) close(descriptors[index]);
+        send_image_reply(fd, &acknowledged, sizeof(acknowledged), MSG_DONTWAIT, &sender, sender_length);
+        return G_SOURCE_CONTINUE;
+    }
     if (g_str_has_prefix(path, "IAV_")) {
         int acknowledged = 0, width, height, slot, column, row, columns, rows;
         unsigned long long sequence;
@@ -7136,6 +7148,52 @@ static void on_application_shutdown(GApplication *application, gpointer user_dat
     close_instance_socket();
 }
 
+static gboolean font_file_matches(const char *path, const char *expected)
+{
+    g_autofree char *data = NULL;
+    g_autofree char *digest = NULL;
+    gsize length = 0;
+    if (g_file_test(path, G_FILE_TEST_IS_SYMLINK) || !g_file_test(path, G_FILE_TEST_IS_REGULAR) ||
+        !g_file_get_contents(path, &data, &length, NULL) || length > 4 * 1024 * 1024) return FALSE;
+    digest = g_compute_checksum_for_data(G_CHECKSUM_SHA256, (const guchar *)data, length);
+    return g_strcmp0(digest, expected) == 0;
+}
+
+static gboolean load_nex_awesome_font(GtkWidget *terminal)
+{
+    g_autofree char *font = g_build_filename(g_get_user_data_dir(), "nieves-terminal", "fonts",
+                                             "FontAwesome-Free-Solid-6.5.1.ttf", NULL);
+    g_autofree char *license = g_build_filename(g_get_user_data_dir(), "nieves-terminal", "fonts",
+                                                "FontAwesome-Free-6.5.1-LICENSE.txt", NULL);
+    FcConfig *config = FcConfigGetCurrent();
+    static FcConfig *loaded_config;
+    static const char scale_symbols[] =
+        "<fontconfig><match target=\"pattern\"><edit name=\"family\" mode=\"append\" binding=\"strong\">"
+        "<string>Font Awesome 6 Free</string></edit></match>"
+        "<match target=\"font\"><test name=\"family\"><string>Font Awesome 6 Free</string></test>"
+        "<edit name=\"pixelsize\" mode=\"assign\"><times><name>pixelsize</name><double>0.45</double></times></edit>"
+        "</match></fontconfig>";
+    if (!font_file_matches(font, "f1ce0da12a01f7ec15ae69c4ed54999ea875bd236e62fef58ac4ddbcb39b367a") ||
+        !font_file_matches(license, "0aa8f86525273b2efa4f40f4272a188e187704252170e979dc06879adf68d43c")) return FALSE;
+    if (config != loaded_config) {
+        if (!FcConfigAppFontAddFile(config, (const FcChar8 *)font) ||
+            !FcConfigParseAndLoadFromMemory(config, (const FcChar8 *)scale_symbols, FcTrue)) return FALSE;
+        if (loaded_config) FcConfigDestroy(loaded_config);
+        loaded_config = FcConfigReference(config);
+    }
+    if (terminal) {
+        PangoContext *context = gtk_widget_get_pango_context(terminal);
+        PangoFontMap *map = pango_context_get_font_map(context);
+        if (PANGO_IS_FC_FONT_MAP(map)) {
+            pango_fc_font_map_set_config(PANGO_FC_FONT_MAP(map), config);
+            pango_fc_font_map_config_changed(PANGO_FC_FONT_MAP(map));
+        }
+        pango_context_changed(context);
+        gtk_widget_queue_draw(terminal);
+    }
+    return TRUE;
+}
+
 static gboolean load_nex_symbols(void)
 {
     g_autofree char *binary = g_file_read_link("/proc/self/exe", NULL);
@@ -7145,11 +7203,14 @@ static gboolean load_nex_symbols(void)
     const char *relative = "share/nieves-terminal/fonts/SymbolsNerdFontMono-Regular.ttf";
     g_autofree char *source = g_build_filename(root, relative, NULL);
     g_autofree char *installed = g_build_filename(root, "..", "..", relative, NULL);
-    const char *font = g_file_test(source, G_FILE_TEST_IS_REGULAR) ? source : installed;
+    g_autofree char *user_font = g_build_filename(g_get_user_data_dir(), "nieves-terminal", "fonts",
+                                                   "SymbolsNerdFontMono-Regular.ttf", NULL);
+    const char *font = g_file_test(source, G_FILE_TEST_IS_REGULAR) ? source :
+                       g_file_test(installed, G_FILE_TEST_IS_REGULAR) ? installed : user_font;
     FcConfig *config = FcConfigGetCurrent();
     static const char scale_symbols[] =
         "<fontconfig><match target=\"font\"><test name=\"family\"><string>Symbols Nerd Font Mono</string></test>"
-        "<edit name=\"pixelsize\" mode=\"assign\"><times><name>pixelsize</name><double>0.55</double></times></edit>"
+        "<edit name=\"pixelsize\" mode=\"assign\"><times><name>pixelsize</name><double>0.60</double></times></edit>"
         "</match></fontconfig>";
     return FcConfigAppFontAddFile(config, (const FcChar8 *)font) &&
            FcConfigParseAndLoadFromMemory(config, (const FcChar8 *)scale_symbols, FcTrue);
@@ -7182,6 +7243,8 @@ int main(int argc, char **argv)
 
     if (load_nex_symbols()) g_setenv("NIEVES_NERD_ICONS", "1", TRUE);
     else g_unsetenv("NIEVES_NERD_ICONS");
+    if (g_strcmp0(g_getenv("NIEVES_NERD_ICONS"), "1") != 0 && load_nex_awesome_font(NULL)) g_setenv("NIEVES_AWESOME_ICONS", "1", TRUE);
+    else g_unsetenv("NIEVES_AWESOME_ICONS");
     application = gtk_application_new("dev.nieves.terminal", G_APPLICATION_HANDLES_COMMAND_LINE |
                                       (new_instance ? G_APPLICATION_NON_UNIQUE : G_APPLICATION_DEFAULT_FLAGS));
     g_application_add_main_option(G_APPLICATION(application), "tab", 0, G_OPTION_FLAG_NONE,

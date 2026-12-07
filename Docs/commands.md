@@ -1,198 +1,207 @@
-# Comandos
+# Commands
 
-Esta guía recoge los comandos propios de la shell de Nieves Terminal. Los demás comandos, como `ls` o `git`, se ejecutan mediante `/bin/sh` o, si está configurado, Bash con `~/.bashrc_nt`; sus opciones dependen de cada programa.
+This guide covers commands built into the Nieves Terminal shell. Other commands, such as `ls` or `git`, run through `/bin/sh` or, if configured, Bash with `~/.bashrc_nt`; their options depend on each program.
 
-## Opciones reservadas
+<a id="opciones-reservadas"></a>
 
-Las opciones reservadas tienen el mismo significado en todos los comandos; cuando no están disponibles se rechazan. Las demás opciones cortas tienen un equivalente largo propio del comando. Las operaciones forzadas, masivas o difíciles de deshacer usan solamente opciones largas. La eliminación individual conserva `-rm` por compatibilidad con el contrato de comandos.
+## Reserved Options
 
-| Corta | Larga       | Significado                |
-| ----- | ----------- | -------------------------- |
-| `-h`  | `--help`    | Ayuda                      |
-| `-l`  | `--list`    | Listar                     |
-| `-i`  | `--info`    | Ver detalle                |
-| `-c`  | `--create`  | Crear                      |
-| `-e`  | `--edit`    | Abrir en editor            |
-| `-rm` | `--remove`  | Eliminar                   |
-| `-f`  | `--find`    | Buscar texto               |
-| `-o`  | `--output`  | Escribir salida en archivo |
-| `-n`  | `--count`   | Cantidad                   |
-| `-y`  | `--yes`     | No pedir confirmación      |
-| `-v`  | `--verbose` | Más detalle                |
-| —     | `--force`   | Sobrescribir o forzar      |
-| —     | `--json`    | Salida estructurada        |
+Reserved options have the same meaning across commands and are rejected when unavailable. Other short options have command-specific long equivalents. Forced, bulk, or difficult-to-undo operations use long options only. Individual removal retains `-rm` for compatibility with the command contract.
 
-Cada comando propio admite `-h` y `--help` para mostrar su ayuda en inglés. Los textos se mantienen en archivos INI independientes en `lang/en/`, por ejemplo [fnote.ini](../lang/en/fnote.ini), y se instalan junto a la shell; todavía no hay selector de idioma. Esta separación cubre las ayudas, no todos los mensajes ni la salida de los comandos.
+| Short | Long        | Meaning                |
+| ----- | ----------- | ---------------------- |
+| `-h`  | `--help`    | Help                   |
+| `-l`  | `--list`    | List                   |
+| `-i`  | `--info`    | Show details           |
+| `-c`  | `--create`  | Create                 |
+| `-e`  | `--edit`    | Open in editor         |
+| `-rm` | `--remove`  | Remove                 |
+| `-f`  | `--find`    | Find text              |
+| `-o`  | `--output`  | Write output to a file |
+| `-n`  | `--count`   | Count                  |
+| `-y`  | `--yes`     | Skip confirmation      |
+| `-v`  | `--verbose` | More detail            |
+| —     | `--force`   | Overwrite or force     |
+| —     | `--json`    | Structured output      |
 
-Los comandos `todo`, `mon`, `pinfo` y las peticiones directas de `req` implementan `--json`. Con esta opción se escribe un único objeto JSON en stdout, sin colores ni bytes de escape de terminal, incluso en una TTY. La raíz incluye `version: 1`. Un fallo incluye `error` y `code`, igual al código de salida; puede incluir también resultados parciales:
+Each built-in command accepts `-h` and `--help` to display help in English. Help text is maintained in separate INI files under `lang/en/`, such as [fnote.ini](../lang/en/fnote.ini), and installed with the shell; there is no language selector yet. This separation covers help, not all messages or command output.
+
+The `todo`, `mon`, and `pinfo` commands and direct `req` requests implement `--json`. This writes one JSON object to stdout without color or terminal escape bytes, even on a TTY. The root includes `version: 1`. A failure includes `error` and `code`, matching the exit status, and may also include partial results:
 
 ```json
 { "version": 1, "error": "Invalid arguments", "code": 2 }
 ```
 
-Los errores de sintaxis de la shell anteriores al despacho del comando, como comillas sin cerrar, no llegan al módulo y no usan este formato.
+Shell syntax errors before command dispatch, such as unclosed quotes, do not reach the module and do not use this format.
 
-## Cambios de interfaz
+## Interface Changes
 
-Las formas retiradas devuelven el código 2 e indican su sustitución, sin aplicar cambios:
+Removed forms exit with status 2 and indicate their replacement without applying changes:
 
-| Antes                                         | Ahora                                                                        |
-| --------------------------------------------- | ---------------------------------------------------------------------------- |
-| `profile -d`                                  | `profile default`                                                            |
-| `req -s MÉTODO URL`                           | `req MÉTODO URL`; en el historial sigue disponible `req -l ID -s` o `--send` |
-| `icat -h ALTO RUTA`                           | `icat -H ALTO RUTA` o `--height`                                             |
-| `pinfo -l DIR`                                | `pinfo -v DIR`; `-l` ahora lista reglas                                      |
-| `z -o N`                                      | `z N`                                                                        |
-| `todo -d N`                                   | `todo -rm N` o `--remove`                                                    |
-| `wallpaper -c` o `--clear`                    | `wallpaper -rm` o `--remove`                                                 |
-| `wallpaper -o N`                              | `wallpaper --opacity N`                                                      |
-| `wallpaper -fill`, `-fit`, `-center`, `-tile` | `wallpaper -m MODO` o `--mode MODO`                                          |
-| `mon -h -n` o `mon --help -n`                 | `mon --keys`                                                                 |
+| Before                                        | Now                                                                 |
+| --------------------------------------------- | ------------------------------------------------------------------- |
+| `profile -d`                                  | `profile default`                                                   |
+| `req -s METHOD URL`                           | `req METHOD URL`; history still supports `req -l ID -s` or `--send` |
+| `icat -h HEIGHT PATH`                         | `icat -H HEIGHT PATH` or `--height`                                 |
+| `pinfo -l DIR`                                | `pinfo -v DIR`; `-l` now lists rules                                |
+| `z -o N`                                      | `z N`                                                               |
+| `todo -d N`                                   | `todo -rm N` or `--remove`                                          |
+| `wallpaper -c` or `--clear`                   | `wallpaper -rm` or `--remove`                                       |
+| `wallpaper -o N`                              | `wallpaper --opacity N`                                             |
+| `wallpaper -fill`, `-fit`, `-center`, `-tile` | `wallpaper -m MODE` or `--mode MODE`                                |
+| `mon -h -n` or `mon --help -n`                | `mon --keys`                                                        |
 
-Para reemplazar un alias existente con `alias -c`, añade `--force`.
+To replace an existing alias with `alias -c`, add `--force`.
 
-## Funciones implementadas
+## Implemented Features
 
-### Monitoreo
+### Monitoring
 
-- [`mon port`](#mon) - puertos, proceso dueño y tráfico TCP aproximado por puerto; contadores UDP no disponibles
-- [`mon net`](#mon) - interfaces, ancho de banda, conexiones TCP establecidas y errores
-- [`mon disk`](#mon) - I/O por disco, uso, inodos y latencia
-- [`mon temp`](#mon) - sensores, temperatura, batería y ventiladores
+- [`mon port`](#mon) - ports, owning process, and approximate TCP traffic per port; UDP counters unavailable
+- [`mon net`](#mon) - interfaces, bandwidth, established TCP connections, and errors
+- [`mon disk`](#mon) - per-disk I/O, usage, inodes, and latency
+- [`mon temp`](#mon) - sensors, temperature, battery, and fans
 
-### Seguridad y protección
+### Safety
 
-- [`killport`](#killport) - envía SIGTERM al dueño identificable de un puerto, con confirmación
+- [`killport`](#killport) - sends SIGTERM to the identifiable owner of a port, with confirmation
 
-### Comandos existentes
+### Existing Commands
 
-- [`alias -e`](#alias) - edita el comando de un alias en `$EDITOR`
+- [`alias -e`](#alias) - edits an alias command in `$EDITOR`
 
-## Comandos básicos
+## Basic Commands
 
-| Comando                  | Descripción                                            |
-| ------------------------ | ------------------------------------------------------ |
-| `help`                   | Muestra la ayuda y los módulos disponibles.            |
-| `exit`                   | Cierra la sesión de la shell.                          |
-| `reload` o `nt --reload` | Reinicia la ventana de Nieves en el directorio actual. |
+| Command                   | Description                                          |
+| ------------------------- | ---------------------------------------------------- |
+| `help`                    | Shows help and available modules.                    |
+| `exit`                    | Closes the shell session.                            |
+| `reload` or `nt --reload` | Restarts the Nieves window in the current directory. |
 
-`cd` admite rutas relativas o absolutas y `~`; usa comillas para rutas con espacios. Al cerrar, la shell devuelve el estado del último comando ejecutado; si no se ejecutó ninguno, devuelve `0`. Las líneas vacías y `exit` no cambian ese estado.
+`cd` accepts relative or absolute paths and `~`; quote paths containing spaces. On exit, the shell returns the status of the last command executed, or `0` if none ran. Empty lines and `exit` do not change that status.
 
-El indicador del prompt corresponde al comando anterior, no al que se está escribiendo. Las tuberías y redirecciones admiten comandos internos, por ejemplo `ts 0 | cat` o `mon --json | jq .`. Como en `/bin/sh`, el resultado de una tubería es el de su última etapa; un fallo anterior puede quedar oculto. Las etapas se ejecutan en procesos separados: `cd`, `z` y los cambios de tema dentro de una tubería no modifican la shell padre, aunque operaciones persistentes como guardar un alias sí afectan a sus archivos.
+The prompt indicator refers to the previous command, not the one being typed. Pipes and redirections support built-ins, for example `ts 0 | cat` or `mon --json | jq .`. As in `/bin/sh`, a pipeline returns the status of its last stage, so an earlier failure can be hidden. Stages run in separate processes: `cd`, `z`, and theme changes in a pipeline do not modify the parent shell, although persistent operations such as saving an alias affect their files.
 
-Después de compilar, `reload` o `nt --reload` inicia los ejecutables actualizados y cierra la ventana anterior. Solo funciona dentro de Nieves y requiere que la ventana tenga una sola pestaña y ningún proceso activo, para evitar perder otras sesiones o trabajos. Si el arranque falla, la ventana actual permanece abierta. El contenido y el historial visible de la terminal no se conservan; el historial guardado de comandos sí.
+After building, `reload` or `nt --reload` starts the updated executables and closes the old window. It works only inside Nieves and requires a window with one tab and no active processes, to avoid losing other sessions or jobs. If startup fails, the current window remains open. Terminal contents and visible scrollback are not preserved; saved command history is.
 
-Los comandos que interactúan con la ventana de Nieves usan `NIEVES_APP_SOCKET` y el `NIEVES_TAB_ID` de su terminal. Si se mueve la pestaña a otra ventana de la misma instancia, `fnote --open`, `req -e` y `Ctrl+G` de `mon` actúan en la ventana actual, aunque se cierre la original. El socket es privado y se comprueban las credenciales del cliente; una pestaña cerrada ya no acepta peticiones. `NIEVES_IMAGE_SOCKET` es un alias de compatibilidad para el mismo socket. Consulta [Características](features.md#uso-de-la-terminal) para los controles de traslado.
+Commands that interact with the Nieves window use `NIEVES_APP_SOCKET` and their terminal's `NIEVES_TAB_ID`. If a tab moves to another window in the same instance, `fnote --open`, `req -e`, and `mon`'s `Ctrl+G` act on the current window even if the original closes. The socket is private and client credentials are checked; a closed tab no longer accepts requests. `NIEVES_IMAGE_SOCKET` is a compatibility alias for the same socket. See [Features](features.md#uso-de-la-terminal) for movement controls.
 
 ## z
 
-La shell registra los cambios de directorio interactivos exitosos hechos con `cd ruta` y los saltos exitosos con `z`, junto con la fecha. `z -l` lista el historial ordenado por frecuencia, indicando por separado el número de entrada y las visitas. `z 1h` o `z -l 1h` filtra la última hora; también admite minutos (`m`), días (`d`) o semanas (`w`), aunque solo se conservan las últimas 24 horas.
+The shell records successful interactive `cd path` changes and successful `z` jumps with their timestamps. `z -l` lists history by frequency, showing entry numbers and visit counts separately. `z 1h` or `z -l 1h` filters the last hour; minutes (`m`), days (`d`), and weeks (`w`) are also accepted, although only the last 24 hours are retained.
 
-En una terminal, `z` sin argumentos muestra el selector de directorios: ↑ y ↓ recorren la lista, Enter abre el seleccionado en el administrador de archivos sin cerrar el selector ni cambiar la ruta de la terminal, y `q` o Esc salen. Escribir un número y pulsar Enter cambia la ruta de la terminal a esa entrada y cierra el selector. `z número` también cambia la ruta a la entrada indicada en la última lista, sin abrir el administrador de archivos. Si la entrada o la salida no son una terminal, `z` muestra la lista sin esperar teclas. `z --interactive` sigue disponible para solicitar explícitamente el selector.
+In a terminal, `z` without arguments opens the directory selector: ↑ and ↓ navigate the list, Enter opens the selected directory in the file manager without closing the selector or changing the terminal directory, and `q` or Esc exits. Entering a number and pressing Enter changes the terminal directory to that entry and closes the selector. `z number` also changes to the entry in the most recent list without opening the file manager. If input or output is not a terminal, `z` prints the list without waiting for keys. `z --interactive` explicitly requests the selector.
 
-`z 1` cambia al primer directorio de la última lista mostrada, incluso si era una lista filtrada, siempre que tenga alguna visita vigente. Antes de mostrar una lista, el número se aplica al historial completo. `z texto` cambia al directorio existente más frecuente que coincida de forma difusa; usa `z -- 123` para buscar texto numérico o `z -- -texto` para texto que empiece por `-`. El salto todavía usa frecuencia, no una puntuación de frecency. Consulta `z -h` o `z --help` para ver la ayuda.
+`z 1` changes to the first directory of the last displayed list, even if filtered, provided it has a current visit. Before any list is displayed, the number applies to the complete history. `z text` changes to the most frequently visited existing fuzzy match; use `z -- 123` for numeric search text or `z -- -text` for text beginning with `-`. Jumps currently use frequency, not a frecency score. See `z -h` or `z --help` for help.
 
-Las visitas se guardan en `$XDG_STATE_HOME/nieves-terminal/directories`, o en `~/.local/state/nieves-terminal/directories`, con permisos `0600`. Al ejecutar `z` se eliminan del archivo las visitas con más de 24 horas; no hay limpieza en segundo plano ni un límite de cantidad. El registro contiene rutas y fechas y puede eliminarse si no se desea conservarlo. No registra `cd` sin argumento ni `cd` no interactivos; los saltos exitosos con `z` sí se registran también en modo no interactivo.
+Visits are stored with `0600` permissions in `$XDG_STATE_HOME/nieves-terminal/directories`, or `~/.local/state/nieves-terminal/directories`. Running `z` removes visits older than 24 hours; there is no background cleanup or count limit. The record contains paths and timestamps and can be deleted if unwanted. It does not record `cd` without arguments or non-interactive `cd`; successful `z` jumps are also recorded in non-interactive mode.
 
 ## nex · Nex
 
-`nex [DIR]` abre Nex en la carpeta indicada o en la actual. Usá las flechas para navegar, `/` para filtrar, `.` para los ocultos, `i` para metadatos y `?` para las teclas disponibles. `o` abre el gestor gráfico; `e` y `E` usan el editor externo. Nex no ejecuta el archivo seleccionado.
+`nex [DIR]` opens Nex in the specified or current directory. Use the arrow keys to navigate, `/` to filter, `.` for hidden entries, `i` for metadata, and `?` for available keys. `o` opens the graphical file manager; `e` and `E` use the external editor. Nex does not execute the selected file.
 
-En la lista, Enter o → abre la carpeta o enfoca el contenido del archivo. En el archivo, ↑/↓ y RePág/AvPág desplazan verticalmente; ←/→ desplazan horizontalmente, Inicio/Fin van a los extremos y `g`/`G` a la primera/última línea. `w` alterna el ajuste de línea y Esc vuelve a la lista. Al mantener ←, el desplazamiento se detiene en la primera columna; soltá y pulsá otra vez para volver a la lista. La rueda desplaza verticalmente y Shift+rueda horizontalmente. `nex_key_release_ms=0` en `nieves.conf` calcula la pausa desde el retardo del teclado; un entero positivo configura la pausa en milisegundos.
+`Ctrl+X` opens or closes a quick console below the directories. `Tab` switches between the list and the console; the mouse can also select a panel. Page Up and Page Down, or the wheel over the panel, scroll output. The console retains the directory open when it started, even when navigating Nex; reopening it uses the current directory. It runs each command with `/bin/sh`, captures stdout and stderr, and supports pipes and redirections. It is not an interactive terminal: programs requiring interactive input are unsupported, and `cd` only affects the command containing it. Closing the panel terminates the active command.
 
-Nex abre los archivos en un editor externo. Se usa `editor_command`, después `$VISUAL` y después `$EDITOR`; `editor_command` admite `{file}` y `{line}`. Si no hay ninguno configurado, Nex muestra su vista previa de solo lectura y un aviso. Con `a` se puede elegir una aplicación registrada para el archivo.
+In the list, Enter or → opens a directory or focuses file contents. In a file, ↑/↓ and Page Up/Page Down scroll vertically; ←/→ scroll horizontally, Home/End reach the ends, and `g`/`G` go to the first/last line. `w` toggles line wrapping and Esc returns to the list. Holding ← stops at the first column; release and press again to return to the list. The wheel scrolls vertically and Shift+wheel horizontally. `nex_key_release_ms=0` in `nieves.conf` derives the pause from keyboard delay; a positive integer sets it in milliseconds.
 
-El editor integrado de `fnote -e` y REST analiza los archivos fuera del hilo gráfico y carga una copia validada con ajuste por carácter. `editor_max_size=2MB` y `editor_max_line=5000` pueden reducir los límites de apertura, pero no aumentarlos: el máximo integrado es de 2 MiB y 5000 caracteres por línea. El tamaño admite sufijos `B`, `KB` y `MB` basados en 1024. Los archivos que superan los límites, contienen NUL o no son UTF-8 usan el editor externo o una vista previa de solo lectura. El resaltado se desactiva para archivos de más de 512 KiB o líneas de más de 1000 caracteres. Al editar o pegar también se respetan los límites máximos de 2 MiB y 5000 caracteres por línea.
+Nex opens files in an external editor. It uses `editor_command`, then `$VISUAL`, then `$EDITOR`; `editor_command` accepts `{file}` and `{line}`. If none is configured, Nex shows its read-only preview and a warning. Use `a` to choose a registered application for the file.
 
-El pie ofrece accesos clicables: `o` muestra la selección en el explorador, `e` la edita, `a` permite elegir una aplicación registrada para su tipo y `x` usa la predeterminada. Un clic selecciona una entrada; doble clic la abre o enfoca su vista previa. Ctrl+clic equivale a `o` y usa la ruta completa, incluso si el nombre se muestra recortado. Los accesos laterales navegan con un solo clic. `/` filtra por subcadena sin distinguir mayúsculas; Enter mantiene el filtro y Esc lo cancela mientras se edita. `s` abre las opciones de orden por nombre, tamaño, fecha o extensión; las flechas desplazan las opciones cuando no caben. Carpetas y archivos ocultos se mantienen en grupos separados. `nex_sort=name|size|date|extension` define el orden inicial y `nex_sort_headers=false` desactiva los separadores de extensión en `nieves.conf`.
+The built-in `fnote -e` and REST editor analyzes files off the graphical thread and loads a validated copy with character wrapping. `editor_max_size=2MB` and `editor_max_line=5000` can lower, but not raise, the opening limits: the built-in maximum is 2 MiB and 5000 characters per line. Size accepts `B`, `KB`, and `MB` suffixes based on 1024. Files exceeding the limits, containing NUL, or not encoded as UTF-8 use the external editor or a read-only preview. Highlighting is disabled for files over 512 KiB or lines over 1000 characters. Editing and pasting also respect the maximum limits of 2 MiB and 5000 characters per line.
 
-En la shell interactiva de Nieves, `q` sale en la carpeta actual y `Q` sale sin cambiarla. El ejecutable independiente `nex` no puede cambiar la ruta de su shell padre. `nex --pick` escribe solo la ruta elegida en la salida estándar; si se cancela devuelve 130. Se admiten también `--hidden` y `--no-preview`.
+The footer offers clickable actions: `o` shows the selection in the file manager, `e` edits it, `a` selects a registered application for its type, and `x` uses the default. One click selects an entry; double-click opens it or focuses its preview. Ctrl+click is equivalent to `o` and uses the full path even if the name is clipped. Side shortcuts navigate with one click. `/` filters by case-insensitive substring; Enter keeps the filter and Esc cancels it while editing. `s` opens sorting by name, size, date, or extension; arrows scroll options when they do not fit. Directories and hidden files remain in separate groups. `nex_sort=name|size|date|extension` sets initial ordering and `nex_sort_headers=false` disables extension separators in `nieves.conf`.
 
-El tema acepta `nex_icons=auto|nerd|unicode|none`. En `auto` (por defecto), Nex usa Nerd si `NIEVES_NERD_ICONS=1`; en caso contrario usa Unicode. Nieves carga la fuente de símbolos para su propio proceso, sin cambiar la fuente del perfil ni instalar fuentes del sistema. `none` elimina los iconos de las entradas tanto en la lista como en la vista previa. Se sigue leyendo `fm_icons` en perfiles antiguos; si ambas claves aparecen en el mismo archivo, prevalece `nex_icons`.
+In the interactive Nieves shell, `q` exits in the current directory and `Q` exits without changing it. `Ctrl+C` interrupts Nex without closing the terminal or changing the shell directory; it returns status 130 and terminates any active quick-console command. The standalone `nex` executable cannot change its parent shell's directory. `nex --pick` writes only the selected path to stdout; cancellation returns 130. `--hidden` and `--no-preview` are also supported.
 
-Para usar Nerd explícitamente en otra terminal, instalá la fuente para tu usuario y elegí `nex_icons=nerd` en el tema. Con la instalación local por defecto:
+The theme accepts `nex_icons=auto|nerd|unicode|none`. In `auto` (the default), Nex prioritizes a Nerd font already loaded by Nieves; otherwise it uses Font Awesome Free when Nieves confirms it is loaded, or Unicode as a fallback. `nerd` forces Nerd icons, `unicode` forces Unicode, and `none` removes entry and preview icons. Older profiles still read `fm_icons`; if both keys appear in the same file, `nex_icons` takes precedence.
+
+If the font is missing and Nex runs interactively, it asks once whether to install Font Awesome Free for your user. The decision is stored in `$XDG_STATE_HOME/nieves-terminal/nex-font-prompt` (default `~/.local/state/nieves-terminal/nex-font-prompt`); declining retains the fallback. You can also manage the font with:
 
 ```sh
-install -Dm644 ~/.local/share/nieves-terminal/fonts/SymbolsNerdFontMono-Regular.ttf ~/.local/share/fonts/SymbolsNerdFontMono-Regular.ttf
-fc-cache ~/.local/share/fonts
+nex --install-font
+nex --font-status
+nex --remove-font
 ```
 
-Reiniciá la otra terminal y habilitá la fuente como respaldo si su configuración lo requiere. Los colores son los de `ls_*` y la paleta JSON de `req`. Las reglas locales de `$XDG_CONFIG_HOME/nieves-terminal/fm/icons.ini` sobrescriben las del paquete por clave. Las preferencias (`fm_quit_cd`, `fm_show_hidden`, `fm_metadata`, `fm_preview`, `fm_date`, `fm_sort` y `editor_command`) van en `nieves.conf`. Para usar un IDE, por ejemplo, `editor_command=code -g {file}:{line}`.
+Installation downloads and verifies both the font and its license before writing to `$XDG_DATA_HOME/nieves-terminal/fonts/` (default `~/.local/share/nieves-terminal/fonts/`), without `sudo` or changes to system fonts. Nieves attempts to load it in the open session; if downloading, verification, or loading fails, Nex retains the fallback. It is not activated automatically outside Nieves. After removal, restart Nieves to unload it from the running graphical process.
+
+The alternative is unmodified **Font Awesome Free Solid 6.5.1**. Font: [fa-solid-900.ttf](https://raw.githubusercontent.com/FortAwesome/Font-Awesome/6.5.1/webfonts/fa-solid-900.ttf), SHA-256 `f1ce0da12a01f7ec15ae69c4ed54999ea875bd236e62fef58ac4ddbcb39b367a`. License: [LICENSE.txt](https://raw.githubusercontent.com/FortAwesome/Font-Awesome/6.5.1/LICENSE.txt), SHA-256 `0aa8f86525273b2efa4f40f4272a188e187704252170e979dc06879adf68d43c`. Font files are licensed under SIL Open Font License 1.1, Copyright (c) 2023 Fonticons, Inc. (https://fontawesome.com), with Reserved Font Name "Font Awesome". They are saved as `FontAwesome-Free-Solid-6.5.1.ttf` and `FontAwesome-Free-6.5.1-LICENSE.txt` in the path above. The combined Symbols Nerd Font is not downloaded: its audit remains open.
+
+Colors come from `ls_*` and the `req` JSON palette. Local rules in `$XDG_CONFIG_HOME/nieves-terminal/fm/icons.ini` override package rules by key. Preferences (`fm_quit_cd`, `fm_show_hidden`, `fm_metadata`, `fm_preview`, `fm_date`, `fm_sort`, and `editor_command`) belong in `nieves.conf`. To use an IDE, for example, set `editor_command=code -g {file}:{line}`.
 
 ## iav
 
-`iav ARCHIVO` reproduce audio o video en una terminal interactiva. `iav -i ARCHIVO` inspecciona el archivo sin reproducirlo; añade `--json` para obtener los metadatos estructurados. `-w ANCHO` y `-H ALTO` limitan las dimensiones del video. `--start TIEMPO` acepta segundos, `M:SS` o `H:MM:SS`; `--volume N`, `--mute`, `--loop` y `--no-video` ajustan la reproducción inicial.
+`iav FILE` plays audio or video in an interactive terminal. `iav -i FILE` inspects the file without playing it; add `--json` for structured metadata. `-w WIDTH` and `-H HEIGHT` limit video dimensions. `--start TIME` accepts seconds, `M:SS`, or `H:MM:SS`; `--volume N`, `--mute`, `--loop`, and `--no-video` set initial playback options.
 
-Espacio o `k` alterna pausa; las flechas izquierda y derecha buscan cinco segundos, `j` y `l` buscan diez, arriba y abajo cambian el volumen y `m` silencia. Los números buscan por décimas; `n` y `N` avanzan o retroceden entre medios del mismo tipo. `q` o Esc detiene la reproducción. La barra admite clic y arrastre para buscar y rueda para el volumen.
+Space or `k` toggles pause; left and right arrows seek five seconds, `j` and `l` seek ten, up and down adjust volume, and `m` mutes. Number keys seek by tenths; `n` and `N` move forward or backward through media of the same type. `q` or Esc stops playback. The bar supports click and drag to seek and the wheel to adjust volume.
 
-En `$XDG_CONFIG_HOME/nieves-terminal/nieves.conf` (o `~/.config/nieves-terminal/nieves.conf`) `iav_show_previous=true` muestra el botón anterior e `iav_autoplay_next=true` reproduce el siguiente al terminar. Ambos están desactivados por defecto. En Nex, los vecinos siguen el orden y filtro visibles; en `iav` independiente siguen el orden natural del directorio.
+In `$XDG_CONFIG_HOME/nieves-terminal/nieves.conf` (or `~/.config/nieves-terminal/nieves.conf`), `iav_show_previous=true` shows the previous button and `iav_autoplay_next=true` plays the next item when playback ends. Both default to disabled. In Nex, neighbors follow the visible order and filter; standalone `iav` uses natural directory order.
 
 ## preview
 
-`preview ARCHIVO` muestra una imagen o la primera página de un PDF. Para PDF requiere `pdftoppm` de Poppler; la página se convierte en un directorio temporal privado y se muestra mediante `icat`. Usa `preview -- ARCHIVO` para rutas que comienzan con `-`. Fuera de una terminal interactiva no se muestra la imagen.
+`preview FILE` displays an image or the first page of a PDF. PDFs require Poppler's `pdftoppm`; the page is converted in a private temporary directory and displayed with `icat`. Use `preview -- FILE` for paths beginning with `-`. Images are not displayed outside an interactive terminal.
 
 ## alias
 
-Administra alias propios de Nieves. `COMANDO` es el texto que se ejecutará al invocar el alias; `DESCRIPCIÓN` es opcional al crearlo.
+Manage Nieves aliases. `COMMAND` is the text executed when the alias is invoked; `DESCRIPTION` is optional when creating it.
 
-| Comando                                 | Descripción                                    |
-| --------------------------------------- | ---------------------------------------------- |
-| `alias -c NOMBRE COMANDO [DESCRIPCIÓN]` | Crea un alias; `--force` permite reemplazarlo. |
-| `alias -e NOMBRE`                       | Edita el comando con `$EDITOR`.                |
-| `alias -ev NOMBRE COMANDO`              | Cambia el comando de un alias existente.       |
-| `alias -ed NOMBRE DESCRIPCIÓN`          | Cambia su descripción.                         |
-| `alias -rm NOMBRE`                      | Elimina el alias.                              |
-| `alias -l`                              | Lista los alias de Nieves.                     |
-| `alias -i NOMBRE`                       | Muestra los datos de un alias.                 |
+| Command                               | Description                                    |
+| ------------------------------------- | ---------------------------------------------- |
+| `alias -c NAME COMMAND [DESCRIPTION]` | Create an alias; `--force` allows replacement. |
+| `alias -e NAME`                       | Edit the command with `$EDITOR`.               |
+| `alias -ev NAME COMMAND`              | Change an existing alias command.              |
+| `alias -ed NAME DESCRIPTION`          | Change its description.                        |
+| `alias -rm NAME`                      | Remove the alias.                              |
+| `alias -l`                            | List Nieves aliases.                           |
+| `alias -i NAME`                       | Show alias details.                            |
 
-Los nombres admiten hasta 64 letras ASCII, números, guiones y guiones bajos; los nombres de comandos internos están reservados. Los alias aceptan argumentos adicionales y pueden encadenarse, pero no formar ciclos. Entrecomilla comandos y descripciones con espacios:
+Names accept up to 64 ASCII letters, numbers, hyphens, and underscores; built-in command names are reserved. Aliases accept extra arguments and can be chained, but cannot form cycles. Quote commands and descriptions containing spaces:
 
 ```sh
-alias -c ll "ls -la" "Listar archivos"
+alias -c ll "ls -la" "List files"
 ll /tmp
 alias -i ll
 ```
 
-Los alias de Nieves son independientes de los de Bash y se guardan en la configuración del usuario. Hay más detalles en [Características](features.md#alias-de-nieves).
+Nieves aliases are independent of Bash aliases and stored in user configuration. See [Features](features.md#alias-de-nieves) for details.
 
-`alias -e NOMBRE` abre el comando actual en `$EDITOR` (o `vi` si no está definido). Guarda una sola línea no vacía; la descripción se conserva. Si el editor falla o el comando cambia mientras se edita, la edición no se guarda.
+`alias -e NAME` opens the current command in `$EDITOR` (or `vi` if unset). Save a single nonempty line; the description is retained. If the editor fails or the command changes while being edited, the edit is not saved.
 
 ## pinfo
 
-Detecta JHipster, Maven, Gradle, Node.js, React, Angular, Spring Boot en Maven, Python, Make/CMake y Docker Compose mediante reglas INI. Agrupa los resultados por directorio de proyecto y muestra las versiones encontradas sin ejecutar scripts del proyecto.
+Detects JHipster, Maven, Gradle, Node.js, React, Angular, Spring Boot in Maven, Python, Make/CMake, and Docker Compose using INI rules. It groups results by project directory and shows discovered versions without running project scripts.
 
-El informe de texto identifica cada proyecto por nombre y raíz relativa. Muestra solo las categorías con hallazgos; Node.js y Python aparecen en runtime, y las declaraciones dentro de `.devcontainer` pertenecen al entorno de desarrollo del proyecto padre. Agrupa las filas con el mismo componente, versión y tipo; `-v` conserva todas sus evidencias. Las columnas indican componente, versión y tipo: `DECLARED` corresponde a una declaración, `DEFAULT` a un valor predeterminado, `WRAPPER` a un wrapper y `EFFECTIVE` a un valor marcado así por la regla. Ninguno verifica la herramienta instalada; `—` indica que no se extrajo una versión. El requisito de JDK es un rango derivado, no una prueba del entorno.
+The text report identifies each project by name and relative root. Only categories with findings are shown; Node.js and Python appear under runtime, and declarations inside `.devcontainer` belong to the parent project's development environment. Rows with the same component, version, and type are grouped; `-v` retains all evidence. Columns indicate component, version, and type: `DECLARED` denotes a declaration, `DEFAULT` a default, `WRAPPER` a wrapper, and `EFFECTIVE` a value marked as such by the rule. None verifies the installed tool; `—` indicates no version was extracted. The JDK requirement is a derived range, not a check of the environment.
 
-La validación de dependencias permanece en `PENDING`. Los estados `DETECTED` (encontrado en el entorno), `VALID` (compatibilidad comprobada) y `MISSING` (ausencia comprobada) se reservan para verificaciones reales; no se infieren de archivos. El resumen cuenta detecciones, no archivos únicos: un mismo manifiesto puede declarar varias tecnologías. La paleta Obsidian Mono solo se usa en una terminal con color y se desactiva con `NO_COLOR`. Para automatización, usar `--json`; para ubicar la declaración, `-v`.
+Dependency validation remains `PENDING`. The states `DETECTED` (found in the environment), `VALID` (compatibility verified), and `MISSING` (absence verified) are reserved for actual checks and are not inferred from files. The summary counts detections, not unique files: one manifest can declare multiple technologies. The Obsidian Mono palette is used only in a color terminal and disabled by `NO_COLOR`. Use `--json` for automation and `-v` to locate declarations.
 
 ```text
-pinfo [DIR]                    Detecta archivos en el directorio actual o en DIR.
-pinfo -v|--verbose [DIR]       Muestra archivo y línea de las evidencias y copias idénticas.
-pinfo -l|--list [--json]       Lista las reglas cargadas y su origen.
-pinfo --json [DIR]             Devuelve un objeto JSON con las detecciones.
-pinfo --depth N [DIR]          Busca hasta N niveles de subdirectorios (0 a 64; por defecto 1).
-pinfo -i|--info REGLA          Muestra una regla disponible.
-pinfo -h|--help                Muestra la ayuda.
+pinfo [DIR]                    Detect files in the current directory or DIR.
+pinfo -v|--verbose [DIR]       Show evidence file and line and identical copies.
+pinfo -l|--list [--json]       List loaded rules and their origin.
+pinfo --json [DIR]             Return a JSON object with detections.
+pinfo --depth N [DIR]          Search up to N subdirectory levels (0 to 64; default 1).
+pinfo -i|--info RULE           Show an available rule.
+pinfo -h|--help                Show help.
 ```
 
-Las reglas incluidas se instalan en `share/nieves-terminal/pinfo/`; las de `$XDG_CONFIG_HOME/nieves-terminal/pinfo/` o `~/.config/nieves-terminal/pinfo/` pueden reemplazarlas por `id`. En `[rule]`, `detect` acepta nombres o patrones de archivo separados por `;`, sin rutas. `json_has` exige al menos una propiedad JSON de texto, `json_object` requiere un objeto y `json_version` extrae una versión declarada sin exigir su presencia. `xml_maven` comprueba coordenadas Maven y `xml_version_property` permite avisar si una propiedad local difiere de la versión encontrada.
+Included rules are installed in `share/nieves-terminal/pinfo/`; rules in `$XDG_CONFIG_HOME/nieves-terminal/pinfo/` or `~/.config/nieves-terminal/pinfo/` can replace them by `id`. In `[rule]`, `detect` accepts filenames or patterns separated by `;`, without paths. `json_has` requires at least one JSON text property, `json_object` requires an object, and `json_version` extracts a declared version without requiring its presence. `xml_maven` checks Maven coordinates and `xml_version_property` can warn when a local property differs from the discovered version.
 
-En `[extract]`, cada clave tiene la forma `nombre.tipo`, donde `tipo` es `declared`, `default`, `wrapper` o `effective`. El valor es una cadena de extractores separados por `|`; se usa el primer resultado encontrado. Una cadena JSON vacía cuenta como valor explícito y no recurre al siguiente extractor:
+In `[extract]`, each key has the form `name.type`, where `type` is `declared`, `default`, `wrapper`, or `effective`. The value is a chain of extractors separated by `|`; the first result found is used. An empty JSON string counts as an explicit value and does not fall back to the next extractor:
 
-| Extractor                   | Selección                                                                                            |
-| --------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `xml:ARCHIVO:RUTA`          | Ruta absoluta de elementos, con `//` y predicados como `plugin[artifactId='maven-compiler-plugin']`. |
-| `json:ARCHIVO:ruta.a.campo` | Campo JSON escalar.                                                                                  |
-| `properties:ARCHIVO:clave`  | Propiedad Java, incluidos escapes y continuaciones.                                                  |
-| `regex:ARCHIVO:PATRÓN`      | Primer grupo capturado en un archivo de texto UTF-8.                                                 |
+| Extractor                 | Selection                                                                                             |
+| ------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `xml:FILE:PATH`           | Absolute element path, with `//` and predicates such as `plugin[artifactId='maven-compiler-plugin']`. |
+| `json:FILE:path.to.field` | Scalar JSON field.                                                                                    |
+| `properties:FILE:key`     | Java property, including escapes and continuations.                                                   |
+| `regex:FILE:PATTERN`      | First captured group in a UTF-8 text file.                                                            |
 
-El extractor JSON admite comentarios y comas finales en archivos `devcontainer.json`, conservando las líneas originales de evidencia.
+The JSON extractor accepts comments and trailing commas in `devcontainer.json` files, preserving original evidence lines.
 
-Los archivos de los extractores son relativos al directorio del manifiesto detectado; las rutas absolutas, `..` y enlaces simbólicos se rechazan. Los manifiestos se limitan a 2 MiB. Las propiedades `${...}` del mismo POM se resuelven cuando es posible; las heredadas o cíclicas se indican como no resueltas. No se cargan reglas desde el proyecto analizado ni se ejecutan scripts. Se omiten `target`, `build`, `out`, directorios habituales de dependencias y las salidas `kind="output"` de `.classpath`. Los manifiestos idénticos se muestran una vez; `-v` indica las copias identificadas.
+Extractor files are relative to the detected manifest directory; absolute paths, `..`, and symlinks are rejected. Manifests are limited to 2 MiB. `${...}` properties in the same POM are resolved when possible; inherited or cyclic properties are marked unresolved. No rules are loaded from the analyzed project and no scripts are executed. `target`, `build`, `out`, common dependency directories, and `.classpath` outputs with `kind="output"` are skipped. Identical manifests are shown once; `-v` lists identified copies.
 
-La regla Maven prioriza la configuración del plugin compilador, incluso en `pluginManagement`, sobre las propiedades del POM. Advierte si `source` y `target` difieren. `[compat.java]` relaciona el nivel declarado con el rango de JDK derivado, por ejemplo `1.6 = 8..11`; no verifica lo instalado. El wrapper, el valor predeterminado del devcontainer y `maven.version` se muestran por separado. `build.args.MAVEN_VERSION` prevalece sobre `ARG MAVEN_VERSION` del Dockerfile; una propiedad `maven.version` no implica que sea la versión instalada o la del wrapper. No se resuelven POM heredados.
+The Maven rule prioritizes compiler plugin configuration, including in `pluginManagement`, over POM properties. It warns if `source` and `target` differ. `[compat.java]` maps the declared level to a derived JDK range, for example `1.6 = 8..11`; it does not check what is installed. The wrapper, devcontainer default, and `maven.version` are shown separately. `build.args.MAVEN_VERSION` takes precedence over Dockerfile `ARG MAVEN_VERSION`; a `maven.version` property does not imply the installed or wrapper version. Inherited POMs are not resolved.
 
-Por ejemplo, una regla de usuario puede cambiar la prioridad Java sin recompilar. Al reemplazar la regla completa, incluye también los demás extractores y rangos que quieras conservar:
+For example, a user rule can change Java priority without recompiling. When replacing the entire rule, also include any other extractors and ranges you want to keep:
 
 ```ini
 [rule]
@@ -206,17 +215,21 @@ java.declared=xml:pom.xml:/project/properties/java.version | xml:pom.xml:/projec
 17=17..
 ```
 
-En JSON, `version` vale `1`, `detections` contiene las detecciones y sus `values` tipados con `value`, `evidence`, `line` y `selector`; `jdk_range` aparece cuando hay una entrada de compatibilidad. `projects` agrupa índices de `detections` por `root`, y `warnings` recoge errores y discrepancias. Con `-v` se incluyen las copias idénticas. `pinfo -l --json` devuelve `rules` con su archivo y origen. Una versión declarada o predeterminada no representa necesariamente la versión efectiva o instalada: `verification: "not_implemented"` indica que no se han comprobado herramientas. Se devuelve `0` tras el análisis, `1` si no puede abrirse el directorio o no existe la regla solicitada y `2` ante argumentos inválidos.
+In JSON, `version` is `1`, `detections` contains detections and their typed `values` with `value`, `evidence`, `line`, and `selector`; `jdk_range` appears when a compatibility entry exists. `projects` groups `detections` indices by `root`, and `warnings` collects errors and discrepancies. `-v` includes identical copies. `pinfo -l --json` returns `rules` with their file and origin. A declared or default version does not necessarily represent the effective or installed version: `verification: "not_implemented"` indicates tools have not been checked. The exit status is `0` after analysis, `1` if the directory cannot be opened or the requested rule does not exist, and `2` for invalid arguments.
 
 ## todo
 
-`todo` escanea el directorio actual y muestra progresivamente las palabras clave `TODO:`, `FIX:`, `ERROR:` y `BUG:`, con tipo, archivo, línea y texto. Los dos puntos y al menos un espacio literal después son obligatorios; por ahora se buscan las palabras clave sin interpretar comentarios de cada lenguaje. `todo -l` consulta la última instantánea sin escanear; `todo -rm N` elimina una entrada guardada, sin modificar el archivo original. Un nuevo escaneo puede volver a encontrarla.
+`todo` scans the current directory and subdirectories when run, showing tasks found in comments of files with recognized languages. Default keywords are `TODO`, `FIX`, `FIXME`, `BUG`, and `ERROR`; replace them with, for example, `todo_keywords=TODO,BUG` in `nieves.conf`. Supported forms include `//TODO:text`, `# TODO(name): text`, `TODO - text`, and `@todo text`. Keywords are matched whole and in uppercase, except `@todo`. Output includes language, file, line, and text.
 
-En una terminal interactiva, cuando hay más de 20 resultados, el menú permite navegar con `<`, `>`, un número de página o `q`. Se omiten enlaces simbólicos, archivos binarios o mayores de 1 MiB y directorios habituales de dependencias y compilación. El escaneo se limita a 10.000 resultados y 64 niveles de profundidad; los errores de lectura se muestran como advertencias.
+Included rules are installed in `share/nieves-terminal/todo/languages.ini`; `$XDG_CONFIG_HOME/nieves-terminal/todo/languages.ini` can replace sections by id or add languages. On extension or name conflicts, the user rule wins and, within the same file, the first wins. Rules are not loaded from the project. `.m` has no default rule because it is ambiguous; Ruby `=begin`/`=end` blocks and assemblers are not included. `todo_python_docstrings=true` also searches Python triple-quoted strings and `todo_markdown_text=true` searches Markdown text. Analysis is lexical, not a full compiler; complex constructs or embedded syntax can produce incorrect matches.
 
-Las instantáneas son independientes por directorio y se guardan en `$XDG_STATE_HOME/nieves-terminal/todo`, o en `~/.local/state/nieves-terminal/todo`.
+In a Git repository, `git ls-files --cached --others --exclude-standard` is used; `--no-gitignore` forces the internal walker. Outside Git, these names are excluded: `.git`, `node_modules`, `vendor`, `target`, `build`, `dist`, `out`, `bin`, `obj`, `.gradle`, `.mvn`, `.venv`, `venv`, `__pycache__`, `.pytest_cache`, `.idea`, `.vscode`, `.next`, `.nuxt`, `coverage`, `.cache`, `.terraform`, and `Pods`. `todo_exclude` in `nieves.conf` replaces that list for the internal walker; separate names with commas or spaces. For example, `todo_exclude=.git,build,build-vulkan`.
 
-`todo --json` escanea y guarda la instantánea, y escribe en stdout un objeto con `items` (`type`, `path`, `task`), `errors`, `truncated`, `skipped_files`, `skipped_directories` y `shortened_tasks`. `truncated` indica que se alcanzó el límite de resultados. Los archivos grandes, la profundidad y las tareas recortadas se cuentan por separado; los binarios, enlaces y directorios excluidos deliberadamente no se cuentan. Tanto el escaneo normal como el JSON devuelven `3` si se alcanzó un límite, hubo recortes o hubo errores de lectura; `0` indica un escaneo completo dentro de las exclusiones descritas. Los errores de persistencia devuelven `1` y los argumentos inválidos `2`.
+`--include PATH` includes a path even if excluded; `--exclude PATH` adds an exclusion. Both may be repeated, and inclusion wins for the specified path and its contents, except `.git`, which is never traversed. Paths must exist, be relative to the scan root, and not traverse symlinks. Symlinks, binary files, and files over 1 MiB are skipped; scans are limited to 10,000 results and 64 levels of depth. Errors and reached limits are reported in output or JSON.
+
+Cache and snapshot are independent per directory and stored in `$XDG_STATE_HOME/nieves-terminal/todo`, or `~/.local/state/nieves-terminal/todo`, using atomic writes and `0600` permissions. The cache reuses metadata or SHA-256 and is invalidated when rules or configuration change; `--force` rescans. `todo -l` reads the last snapshot without walking files. `todo -rm N` dismisses a task without modifying its file: it remains dismissed until its text changes. In an interactive terminal, when there are more than 20 results, the menu supports navigation with `<`, `>`, a page number, or `q`.
+
+`todo --json` also accepts scan options and writes an object to stdout with `items` (`type`, `lang`, `path`, `task`), `files`, `opened`, `analyzed`, `cached`, `errors`, `truncated`, `skipped_files`, `skipped_directories`, and `shortened_tasks`. `truncated` indicates the result limit was reached. Both normal and JSON scans return `3` if a limit was reached, truncation occurred, or reading failed; `0` indicates a complete scan within the described exclusions. Persistence failures return `1` and invalid arguments return `2`.
 
 ```json
 {
@@ -232,53 +245,53 @@ Las instantáneas son independientes por directorio y se guardan en `$XDG_STATE_
 
 ## ts
 
-`ts [MILISEGUNDOS]` muestra un timestamp Unix en milisegundos, su fecha local y una distancia aproximada respecto al presente. Sin argumento usa la hora actual. Acepta valores negativos, por ejemplo `ts -1`.
+`ts [MILLISECONDS]` shows a Unix timestamp in milliseconds, its local date, and an approximate distance from the present. Without an argument it uses the current time. Negative values are accepted, for example `ts -1`.
 
 ## wallpaper
 
-`wallpaper RUTA` aplica una imagen compartida por toda la ventana y copia el archivo a `$XDG_CONFIG_HOME/nieves-terminal/wallpapers/` (o `~/.config/nieves-terminal/wallpapers/`). Con un perfil seleccionado se guarda en él; sin perfil permanece durante la sesión y se muestra un aviso. Las pestañas, notas y respuestas pueden mostrar la imagen según sus opacidades.
+`wallpaper PATH` applies an image shared across the window and copies the file to `$XDG_CONFIG_HOME/nieves-terminal/wallpapers/` (or `~/.config/nieves-terminal/wallpapers/`). With a selected profile it is saved there; without one it lasts for the session and a warning is shown. Tabs, notes, and responses can show the image depending on their opacity.
 
-`wallpaper` muestra la configuración; `wallpaper -m fill|fit|center|tile` cambia el ajuste, `wallpaper -d N` establece el oscurecimiento y `wallpaper --opacity N` la opacidad de la imagen, ambos entre 0 y 100. `wallpaper -a focus|always|never` cambia la política de animación y `wallpaper -b true|false` activa o desactiva su pausa con batería. `wallpaper -rm` o `--remove` quita el fondo sin borrar la copia. Estas opciones también se guardan en el perfil activo. Preferencias permite seleccionar la imagen y ajustar y previsualizar estos valores.
+`wallpaper` shows settings; `wallpaper -m fill|fit|center|tile` changes the fit, `wallpaper -d N` sets dimming, and `wallpaper --opacity N` sets image opacity, both from 0 to 100. `wallpaper -a focus|always|never` changes animation policy and `wallpaper -b true|false` enables or disables pausing on battery. `wallpaper -rm` or `--remove` removes the background without deleting the copy. These options are also saved in the active profile. Preferences can select the image and adjust and preview these values.
 
-Requiere una ventana de Nieves y una imagen legible de hasta 32 MiB y 64 millones de píxeles. Los GIF animados se reproducen hasta a 30 fps con una instancia por ventana; el perfil permite elegir `wallpaper_animate=focus|always|never` y `wallpaper_pause_on_battery=true|false`. El soporte de otros formatos animados depende del decodificador GdkPixbuf instalado. Los vídeos aún no están implementados. La opacidad de las pestañas y el oscurecimiento afectan a sus fondos, no al texto.
+Requires a Nieves window and a readable image up to 32 MiB and 64 million pixels. Animated GIFs play at up to 30 fps with one instance per window; the profile supports `wallpaper_animate=focus|always|never` and `wallpaper_pause_on_battery=true|false`. Support for other animated formats depends on the installed GdkPixbuf decoder. Videos are not implemented yet. Tab opacity and dimming affect backgrounds, not text.
 
 ## killport
 
-`killport PUERTO` busca sockets TCP en escucha y sockets UDP locales para el número de puerto indicado. Si identifica un único proceso dueño, muestra su PID y nombre y pide confirmación; `s` o `y` envía `SIGTERM`, y cualquier otra respuesta cancela. Requiere una terminal interactiva y no usa `SIGKILL`.
+`killport PORT` finds listening TCP sockets and local UDP sockets for the specified port number. If it identifies a single owning process, it shows its PID and name and asks for confirmation; `s` or `y` sends `SIGTERM`, and any other response cancels. It requires an interactive terminal and does not use `SIGKILL`.
 
-No envía señales si hay varios dueños visibles, si algún socket no se puede asociar a un proceso, o si el dueño cambia durante la confirmación. La visibilidad depende de `/proc`, los permisos y el espacio de nombres de red; un descriptor compartido con un proceso inaccesible puede no ser detectable. Protege PID 1 y la propia shell, y requiere soporte de `pidfd` y permisos para enviar la señal. `SIGTERM` puede ser ignorada y no garantiza que el puerto quede libre.
+It sends no signal if multiple owners are visible, any socket cannot be associated with a process, or the owner changes during confirmation. Visibility depends on `/proc`, permissions, and the network namespace; a descriptor shared with an inaccessible process may not be detectable. PID 1 and the shell itself are protected, and `pidfd` support and signal permissions are required. `SIGTERM` can be ignored and does not guarantee that the port becomes free.
 
 ## profile
 
-Gestiona la selección de perfiles visuales desde la shell:
+Manage visual profile selection from the shell:
 
-| Comando              | Descripción                                                                          |
-| -------------------- | ------------------------------------------------------------------------------------ |
-| `profile -l`         | Lista `default`, los perfiles guardados y `config` cuando está disponible.           |
-| `profile -c NOMBRE`  | Crea y selecciona un perfil con la configuración actual, sin sobrescribir otro.      |
-| `profile -e NOMBRE`  | Edita un perfil guardado con `$VISUAL`, `$EDITOR` o `vi`.                            |
-| `profile -rm NOMBRE` | Elimina un perfil guardado que no esté seleccionado.                                 |
-| `profile default`    | Desactiva el perfil actual y selecciona `default`.                                   |
-| `profile NOMBRE`     | Aplica el perfil a la ventana y shell actuales y lo recuerda para próximas ventanas. |
-| `profile -p NOMBRE`  | Forma compatible de `profile NOMBRE`.                                                |
+| Command            | Description                                                                           |
+| ------------------ | ------------------------------------------------------------------------------------- |
+| `profile -l`       | List `default`, saved profiles, and `config` when available.                          |
+| `profile -c NAME`  | Create and select a profile from current settings without overwriting another.        |
+| `profile -e NAME`  | Edit a saved profile with `$VISUAL`, `$EDITOR`, or `vi`.                              |
+| `profile -rm NAME` | Remove a saved profile that is not selected.                                          |
+| `profile default`  | Deactivate the current profile and select `default`.                                  |
+| `profile NAME`     | Apply the profile to the current window and shell and remember it for future windows. |
+| `profile -p NAME`  | Compatible form of `profile NAME`.                                                    |
 
-`NOMBRE` puede ser un perfil guardado, `default` o `config` si existe la configuración de usuario. `-c` conserva también el fondo temporal y sus ajustes; `-e` requiere un perfil guardado y recarga los cambios si está seleccionado. `default` y `config` no se pueden editar con `-e` ni eliminar. Para eliminar el perfil seleccionado, primero usa `profile default`; la selección se guarda en `$XDG_CONFIG_HOME/nieves-terminal/selected-profile` o `~/.config/nieves-terminal/selected-profile`, y los perfiles en el subdirectorio `profiles/`.
+`NAME` can be a saved profile, `default`, or `config` if user configuration exists. `-c` also preserves the temporary background and its settings; `-e` requires a saved profile and reloads changes if it is selected. `default` and `config` cannot be edited with `-e` or deleted. To remove the selected profile, first use `profile default`; selection is stored in `$XDG_CONFIG_HOME/nieves-terminal/selected-profile` or `~/.config/nieves-terminal/selected-profile`, and profiles in the `profiles/` subdirectory.
 
-Al mover una terminal a otra ventana, su apariencia adopta el perfil de destino; los colores que la shell ya cargó para el prompt y los comandos permanecen hasta iniciar una shell nueva.
+When moving a terminal to another window, its appearance adopts the destination profile; colors already loaded by the shell for the prompt and commands remain until a new shell starts.
 
-Para perfiles cuyo nombre comienza con `-`, usa `profile -p NOMBRE`, ya que esos argumentos pueden tener significado especial.
+For profiles whose names begin with `-`, use `profile -p NAME`, since those arguments may have special meaning.
 
 ## icat
 
 ```text
-icat [-w ANCHO | --width ANCHO] [-H ALTO | --height ALTO] [--] RUTA
+icat [-w WIDTH | --width WIDTH] [-H HEIGHT | --height HEIGHT] [--] PATH
 ```
 
-`ANCHO` y `ALTO` son enteros positivos en píxeles. Con solo uno de ellos se conserva la proporción; con ambos se usa el tamaño indicado, ajustándolo al espacio de la terminal si es necesario. Sin opciones, se mantiene el ajuste predeterminado. Las opciones pueden ir antes o después de la ruta; usa `--` antes de una ruta que empiece por `-`.
+`WIDTH` and `HEIGHT` are positive integers in pixels. With only one, the aspect ratio is preserved; with both, the specified size is used, adjusted to fit the terminal if necessary. Without options, the default fit is retained. Options may appear before or after the path; use `--` before a path beginning with `-`.
 
-`icat -h` o `icat --help` muestra la ayuda.
+`icat -h` or `icat --help` shows help.
 
-Muestra la imagen de `RUTA` en una terminal interactiva. Acepta rutas relativas o absolutas y `~`; usa comillas si contienen espacios. Fuera de la ventana de Nieves utiliza una representación compatible con terminales de texto: las dimensiones se refieren a los píxeles de esa representación, no necesariamente a los píxeles físicos de pantalla. No admite redirigir la salida a un archivo o tubería.
+Displays the image at `PATH` in an interactive terminal. Relative and absolute paths and `~` are supported; quote paths containing spaces. Outside a Nieves window it uses a text-terminal-compatible representation: dimensions refer to pixels in that representation, not necessarily physical screen pixels. Redirecting output to a file or pipe is not supported.
 
 ## mon
 
@@ -286,29 +299,29 @@ Muestra la imagen de `RUTA` en una terminal interactiva. Acepta rutas relativas 
 mon [cpu | gpu | mm | proc | port | net | disk | temp | -t [N] | --top [N] | -1 | --once | --json | --keys | -h | --help]
 ```
 
-| Comando                 | Descripción                                                                                       |
-| ----------------------- | ------------------------------------------------------------------------------------------------- |
-| `mon`                   | Abre el resumen de CPU, memoria, GPU y sistema.                                                   |
-| `mon cpu`               | Muestra información de CPU y sus hilos lógicos.                                                   |
-| `mon gpu`               | Muestra las GPU detectadas.                                                                       |
-| `mon mm`                | Muestra memoria RAM, swap y VRAM AMD.                                                             |
-| `mon proc`              | Abre la vista de procesos completa, sin límite de diez filas.                                     |
-| `mon port`              | Muestra tráfico TCP aproximado por puerto y puertos en escucha con sus procesos accesibles.       |
-| `mon net`               | Muestra interfaces, tasas de tráfico, velocidad de enlace, errores y conexiones TCP establecidas. |
-| `mon disk`              | Muestra E/S, latencia media y uso de sistemas de archivos e inodos.                               |
-| `mon temp`              | Muestra sensores térmicos, ventiladores y baterías disponibles.                                   |
-| `mon -t [N]`            | Muestra los procesos con más uso de CPU.                                                          |
-| `mon --top [N]`         | Equivalente a `mon -t [N]`.                                                                       |
-| `mon -1`                | Muestra una sola muestra sin secuencias de terminal.                                              |
-| `mon --json`            | Muestra una muestra de CPU, memoria y GPU en JSON.                                                |
-| `mon -h` o `mon --help` | Muestra la ayuda breve y las teclas principales.                                                  |
-| `mon --keys`            | Muestra los controles de navegación y acciones sobre procesos.                                    |
+| Command                  | Description                                                                          |
+| ------------------------ | ------------------------------------------------------------------------------------ |
+| `mon`                    | Open the CPU, memory, GPU, and system overview.                                      |
+| `mon cpu`                | Show CPU and logical thread information.                                             |
+| `mon gpu`                | Show detected GPUs.                                                                  |
+| `mon mm`                 | Show RAM, swap, and AMD VRAM.                                                        |
+| `mon proc`               | Open the full process view, without a ten-row limit.                                 |
+| `mon port`               | Show approximate TCP traffic by port and listening ports with accessible processes.  |
+| `mon net`                | Show interfaces, traffic rates, link speed, errors, and established TCP connections. |
+| `mon disk`               | Show I/O, average latency, and filesystem and inode usage.                           |
+| `mon temp`               | Show available thermal sensors, fans, and batteries.                                 |
+| `mon -t [N]`             | Show processes with the highest CPU usage.                                           |
+| `mon --top [N]`          | Equivalent to `mon -t [N]`.                                                          |
+| `mon -1`                 | Show a single sample without terminal sequences.                                     |
+| `mon --json`             | Show a CPU, memory, and GPU sample in JSON.                                          |
+| `mon -h` or `mon --help` | Show brief help and main keys.                                                       |
+| `mon --keys`             | Show navigation controls and process actions.                                        |
 
-`N` es el número máximo de procesos y debe ser un entero positivo; si se omite, se usan 10. En una terminal interactiva, `mon` se actualiza continuamente y se cierra con `q` o `Ctrl+C`; con salida redirigida muestra una sola muestra. Los parámetros anteriores no se combinan. Consulta [Características](features.md#monitor-del-sistema) para los controles y las métricas.
+`N` is the maximum number of processes and must be a positive integer; the default is 10. In an interactive terminal, `mon` updates continuously and exits with `q` or `Ctrl+C`; with redirected output it shows one sample. The parameters above cannot be combined. See [Features](features.md#monitor-del-sistema) for controls and metrics.
 
-`mon --json` toma dos lecturas de CPU separadas por unos 200 ms. Incluye `cpu_percent`, memoria en bytes y una lista `gpus` con las métricas disponibles; `null` representa datos desconocidos y una lista vacía indica que no se detectaron GPU. Todavía no incluye procesos, red, discos ni sensores generales. Si no puede acceder al directorio de GPU, `gpus` es `null`.
+`mon --json` takes two CPU readings approximately 200 ms apart. It includes `cpu_percent`, memory in bytes, and a `gpus` list with available metrics; `null` represents unknown data and an empty list means no GPUs were detected. It does not yet include processes, networking, disks, or general sensors. If the GPU directory cannot be accessed, `gpus` is `null`.
 
-Cada GPU incluye `name`, `driver`, `busy_percent`, `vram_used_bytes`, `vram_total_bytes`, `frequency_mhz`, `max_frequency_mhz`, `temperature_celsius` y `power_watts`; los valores desconocidos son `null`.
+Each GPU includes `name`, `driver`, `busy_percent`, `vram_used_bytes`, `vram_total_bytes`, `frequency_mhz`, `max_frequency_mhz`, `temperature_celsius`, and `power_watts`; unknown values are `null`.
 
 ```json
 {
@@ -326,11 +339,11 @@ Cada GPU incluye `name`, `driver`, `busy_percent`, `vram_used_bytes`, `vram_tota
 }
 ```
 
-En las cuatro vistas nuevas, `↑`/`↓` desplazan, espacio pausa, `+`/`-` cambia el intervalo y `q` o `Esc` sale. Con salida redirigida se toma una muestra sin secuencias de terminal; las tasas se calculan entre dos lecturas.
+In the four new views, `↑`/`↓` scroll, space pauses, `+`/`-` changes the interval, and `q` or `Esc` exits. With redirected output, one sample is taken without terminal sequences; rates are calculated between two readings.
 
-`mon port` muestra `?` cuando no puede asociar un socket a un proceso. La tabla de tráfico suma, por número de puerto local, las tasas de los sockets TCP establecidos presentes en ambas muestras, IPv4 e IPv6 incluidos. RX son bytes recibidos y TX CONF son bytes de aplicación confirmados por el receptor; no son bytes de interfaz ni incluyen cabeceras o retransmisiones. Son cifras aproximadas: excluyen conexiones nuevas o cerradas entre muestras y tráfico en otros estados TCP. `-` indica que no hay una pareja de muestras comparable; UDP no dispone de estos contadores. La lectura usa `sock_diag` sin requerir root, pero puede no estar disponible según el kernel, los permisos o el espacio de nombres de red. Las tasas de `mon net` son por interfaz. `mon disk` calcula la latencia media a partir de los contadores de operaciones y solo consulta uso de montajes locales reconocidos; no consulta montajes de red ni FUSE. Los sensores y la velocidad de enlace dependen del hardware y de los permisos.
+`mon port` shows `?` when it cannot associate a socket with a process. The traffic table sums rates by local port number for established TCP sockets present in both samples, including IPv4 and IPv6. RX is received bytes and TX CONF is application bytes acknowledged by the receiver; these are not interface bytes and exclude headers and retransmissions. Figures are approximate: they exclude connections opened or closed between samples and traffic in other TCP states. `-` indicates no comparable pair of samples; UDP does not have these counters. Reading uses `sock_diag` without requiring root, but it may be unavailable depending on the kernel, permissions, or network namespace. `mon net` rates are per interface. `mon disk` calculates average latency from operation counters and queries usage only for recognized local mounts, not network or FUSE mounts. Sensors and link speed depend on hardware and permissions.
 
-Los textos de las vistas nuevas y las ayudas admiten archivos INI con una sección `[mon]`; las claves ausentes usan inglés. Para usar el ejemplo [es.ini](../modules/mon/lang/es.ini), inicia Nieves desde otra shell con `NIEVES_MON_LANGUAGE_FILE` apuntando a ese archivo. Esto no traduce todavía todos los textos anteriores de `mon`.
+Text in the new views and help supports INI files with a `[mon]` section; missing keys use English. To use the example [es.ini](../modules/mon/lang/es.ini), start Nieves from another shell with `NIEVES_MON_LANGUAGE_FILE` pointing to that file. This does not yet translate all earlier `mon` text.
 
 ```sh
 NIEVES_MON_LANGUAGE_FILE="$PWD/modules/mon/lang/es.ini" ./build/nieves-terminal
@@ -338,31 +351,31 @@ NIEVES_MON_LANGUAGE_FILE="$PWD/modules/mon/lang/es.ini" ./build/nieves-terminal
 
 ## fnote
 
-Notas asociadas al repositorio Git actual o, fuera de uno, al directorio de trabajo.
+Notes associated with the current Git repository or, outside one, the working directory.
 
 ```text
-fnote | fnote -c NOMBRE | fnote -e NOMBRE|N | fnote -i NOMBRE|N
-fnote -l | fnote -f TEXTO | fnote -rm NOMBRE|N [-y]
-fnote --run COMANDO [-c NOMBRE] [--open] [--append | --force] [-q]
-COMANDO 2>&1 | fnote [-c NOMBRE] [--open] [--append | --force]
+fnote | fnote -c NAME | fnote -e NAME|N | fnote -i NAME|N
+fnote -l | fnote -f TEXT | fnote -rm NAME|N [-y]
+fnote --run COMMAND [-c NAME] [--open] [--append | --force] [-q]
+COMMAND 2>&1 | fnote [-c NAME] [--open] [--append | --force]
 ```
 
-| Comando                     | Descripción                                                     |
-| --------------------------- | --------------------------------------------------------------- |
-| `fnote`                     | Abre una nota nueva; con stdin redirigido captura su contenido. |
-| `fnote -c NOMBRE`           | Crea y abre una nota con nombre.                                |
-| `fnote -e NOMBRE\|N`        | Abre una nota existente.                                        |
-| `fnote -i NOMBRE\|N`        | Muestra el contenido de una nota.                               |
-| `fnote -l`                  | Lista las notas del proyecto.                                   |
-| `fnote -f TEXTO`            | Busca texto literal; también se admite `--find`.                |
-| `fnote -rm NOMBRE\|N [-y]`  | Elimina una nota tras confirmar; `-y` omite la confirmación.    |
-| `fnote -h` o `fnote --help` | Muestra la ayuda.                                               |
+| Command                      | Description                                                   |
+| ---------------------------- | ------------------------------------------------------------- |
+| `fnote`                      | Open a new note; with redirected stdin, capture its contents. |
+| `fnote -c NAME`              | Create and open a named note.                                 |
+| `fnote -e NAME\|N`           | Open an existing note.                                        |
+| `fnote -i NAME\|N`           | Show a note's contents.                                       |
+| `fnote -l`                   | List project notes.                                           |
+| `fnote -f TEXT`              | Search literal text; `--find` is also supported.              |
+| `fnote -rm NAME\|N [-y]`     | Delete a note after confirmation; `-y` skips confirmation.    |
+| `fnote -h` or `fnote --help` | Show help.                                                    |
 
-Los archivos se guardan en `<Escritorio>/fnote/<proyecto>/<nombre>-<milisegundos Unix>.md`, o bajo `fnote_dir/<proyecto>/` si se configura esa ruta absoluta. El proyecto es el nombre de la raíz del repositorio Git que contiene el directorio actual; fuera de Git es el nombre del propio directorio. Un encabezado conserva la ruta completa y separa los proyectos que comparten nombre. Las notas guardadas en las carpetas antiguas `<proyecto>-fnote` aparecen en el listado y permanecen en su ubicación original, sin migración automática.
+Files are stored in `<Desktop>/fnote/<project>/<name>-<Unix milliseconds>.md`, or under `fnote_dir/<project>/` if that absolute path is configured. The project is the name of the Git repository root containing the current directory; outside Git it is the name of the directory itself. A header retains the full path and distinguishes projects with the same name. Notes in older `<project>-fnote` folders appear in listings and remain in their original location, without automatic migration.
 
-Los espacios del nombre se convierten en guiones y se eliminan barras y caracteres de control. Una nota gráfica sin nombre se guarda como `nota-<milisegundos>.md`. Crear otra nota con el mismo nombre genera una versión nueva e informa cuántas hay. `fnote -l` muestra nombre, fecha legible y número, agrupando las versiones de cada nombre con la más reciente primero. Los números corresponden al listado actual; los nombres numéricos se interpretan como números de lista. Al seleccionar por nombre se usa la versión más reciente. Si hay varias, `-rm NOMBRE` confirma el borrado de la más reciente; `-y` omite esa confirmación. La búsqueda distingue mayúsculas y muestra `N:LÍNEA: fragmento`.
+Spaces in names become hyphens, and slashes and control characters are removed. An unnamed graphical note is saved as `nota-<milliseconds>.md`. Creating another note with the same name creates a new version and reports the count. `fnote -l` shows name, readable date, and number, grouping versions of each name with the newest first. Numbers refer to the current listing; numeric names are interpreted as list numbers. Selecting by name uses the newest version. If there are multiple versions, `-rm NAME` confirms deletion of the newest; `-y` skips that confirmation. Search is case-sensitive and displays `N:LINE: excerpt`.
 
-Para capturar un comando nuevo o la salida de una tubería:
+To capture a new command or pipe output:
 
 ```sh
 fnote -c "notas rapidas"
@@ -371,27 +384,27 @@ make test 2>&1 | fnote -c temporal --append
 fnote --run "make test" -c temporal --force -q
 ```
 
-Sin `-c`, las capturas usan `run-<comando>-<milisegundos>.md` o `stdin-<milisegundos>.md`. Una captura con nombre repetido crea otra versión; `--append` añade una sección a la versión más reciente y `--force` la reemplaza. Si no existe ninguna, ambas crean una nota. Estas opciones requieren un nombre y son incompatibles entre sí.
+Without `-c`, captures use `run-<command>-<milliseconds>.md` or `stdin-<milliseconds>.md`. A repeated capture name creates another version; `--append` adds a section to the newest version and `--force` replaces it. If none exists, both create a note. These options require a name and are mutually exclusive.
 
-`--run` utiliza el despachador de Nieves, incluidos sus alias y `~/.bashrc_nt` cuando está disponible. Conserva stdin, muestra stdout y stderr en sus respectivos canales y guarda el texto sin ANSI ni OSC, resolviendo retornos de carro y reemplazando UTF-8 inválido. `-q` o `--quiet` suprime la salida mostrada, solo con `--run`. El resultado es el código del comando; SIGINT se registra como interrupción y devuelve 130. Si falla el guardado o la apertura solicitada después de un comando exitoso, devuelve error. Una captura desde stdin indica su origen y no conoce el código ni la duración del productor.
+`--run` uses the Nieves dispatcher, including its aliases and `~/.bashrc_nt` when available. It preserves stdin, displays stdout and stderr on their respective channels, and stores text without ANSI or OSC, resolving carriage returns and replacing invalid UTF-8. `-q` or `--quiet` suppresses displayed output, only with `--run`. The result is the command's exit status; SIGINT is recorded as an interruption and returns 130. If saving or a requested open fails after a successful command, it returns an error. A stdin capture identifies its source and does not know the producer's exit status or duration.
 
-Las notas se guardan con permisos privados (`0600`) y se actualizan atómicamente aproximadamente cada segundo. Cada captura se limita a 10 MB; al superar ese tamaño se conservan hasta las primeras y últimas 2000 líneas, con un aviso de las omitidas. Líneas individuales muy largas también pueden recortarse. Las notas acumuladas tienen un límite técnico cercano a 2 GB. La salida puede contener datos sensibles y los programas pueden cambiar su formato al no escribir en una TTY.
+Notes are stored with private permissions (`0600`) and updated atomically approximately every second. Each capture is limited to 10 MB; above that size, up to the first and last 2000 lines are retained, with a notice of omitted lines. Very long individual lines may also be truncated. Accumulated notes have a technical limit near 2 GB. Output may contain sensitive data, and programs may change their format when not writing to a TTY.
 
-`--open` abre la captura en Nieves durante su ejecución: la pestaña es de solo lectura y pasa a editable al terminar. Si la captura supera los límites seguros del editor, la actualización de la vista se detiene y el contenido permanece en el archivo. Fuera de Nieves muestra la ruta al terminar y usa `$EDITOR` si está definido. `fnote_run_open=true` en `nieves.conf` activa esta apertura por defecto. `fnote --run` no recupera la salida de comandos anteriores.
+`--open` opens the capture in Nieves while it runs: the tab is read-only and becomes editable when it finishes. If the capture exceeds the editor's safe limits, view updates stop and the contents remain in the file. Outside Nieves it shows the path when finished and uses `$EDITOR` if set. `fnote_run_open=true` in `nieves.conf` enables this opening by default. `fnote --run` does not retrieve output from previous commands.
 
 ## req
 
-Envía peticiones HTTP y trabaja con archivos REST.
+Send HTTP requests and work with REST files.
 
 ```text
-req [--json] MÉTODO URL [-H CABECERA] [-d CUERPO]
-req -r ARCHIVO [--list | --all | --request NOMBRE]
-req -e [ARCHIVO]
+req [--json] METHOD URL [-H HEADER] [-d BODY]
+req -r FILE [--list | --all | --request NAME]
+req -e [FILE]
 req -l [-n N | ID [-s] | --clear]
 req -h | --help
 ```
 
-`-H` o `--header` añade cabeceras y `-d` o `--data` un cuerpo. `-r` o `--file` lista las peticiones de un archivo; `--all` las ejecuta en orden y `--request` ejecuta solo la nombrada, sin sus dependencias. `-e` o `--edit` abre el editor REST. `-l`, `--list` o `--history` consulta el historial; `ID -s` o `ID --send` reenvía una entrada y `--clear` lo borra, ambos con confirmación.
+`-H` or `--header` adds headers and `-d` or `--data` a body. `-r` or `--file` lists requests in a file; `--all` runs them in order and `--request` runs only the named request, without its dependencies. `-e` or `--edit` opens the REST editor. `-l`, `--list`, or `--history` reads history; `ID -s` or `ID --send` resends an entry and `--clear` deletes history, both with confirmation.
 
 ```sh
 req GET https://api.example.com/users
@@ -400,9 +413,9 @@ req -r api.rest --all
 req -e api.rest
 ```
 
-La respuesta se limita a 2 MB. La CLI y los archivos de respuesta guardados pueden revelar secretos; el filtrado del panel y del historial no es completo. Evita credenciales literales y revisa las salidas antes de compartirlas. Consulta la [referencia de req](req-reference.md) para el formato REST, historial, editor y detalles de seguridad.
+Responses are limited to 2 MB. The CLI and saved response files can reveal secrets; panel and history filtering is not complete. Avoid literal credentials and review output before sharing.
 
-Para peticiones directas, `--json` devuelve `status`, `truncated`, `bytes` (bytes retenidos), `body` y `body_encoding`. El cuerpo es texto UTF-8 cuando es válido y no contiene NUL; en otro caso está codificado en Base64. Los caracteres de control se representan mediante escapes JSON. Un fallo al guardar el historial aparece en `history_error` sin cambiar el código de la petición. Las respuestas HTTP erróneas o truncadas conservan el cuerpo y los metadatos junto a `error` y `code`; los fallos de transporte no tienen respuesta. `--json` no se combina con los modos de archivos, editor o historial.
+For direct requests, `--json` returns `status`, `truncated`, `bytes` (retained bytes), `body`, and `body_encoding`. The body is UTF-8 text when valid and NUL-free; otherwise it is Base64-encoded. Control characters use JSON escapes. A history-save failure appears in `history_error` without changing the request's exit status. Failed or truncated HTTP responses retain body and metadata alongside `error` and `code`; transport failures have no response. `--json` cannot be combined with file, editor, or history modes.
 
 ```json
 {
@@ -415,30 +428,32 @@ Para peticiones directas, `--json` devuelve `status`, `truncated`, `bytes` (byte
 }
 ```
 
-El código de salida es `0` para respuestas HTTP inferiores a 400 completas, `1` para errores HTTP o de transporte, `2` para argumentos inválidos y `3` para cualquier respuesta truncada, incluso si su estado HTTP es de error. Por compatibilidad, `--metadata-json` sigue escribiendo metadatos versionados en stderr y el cuerpo de texto en stdout; sus errores pueden ser texto y las respuestas binarias no se escriben como cuerpo. No se combina con `--json`.
+The exit status is `0` for complete HTTP responses below 400, `1` for HTTP or transport errors, `2` for invalid arguments, and `3` for any truncated response, even with an HTTP error status. For compatibility, `--metadata-json` still writes versioned metadata to stderr and the text body to stdout; its errors may be text and binary responses are not written as a body. It cannot be combined with `--json`.
 
-## Opciones de inicio
+<a id="opciones-de-inicio"></a>
 
-Estas opciones se pasan al iniciar `./build/nieves-terminal` o `./build/nieves-shell`; no son subcomandos de `profile`:
+## Startup options
 
-| Opción                                         | Descripción                                                                     |
-| ---------------------------------------------- | ------------------------------------------------------------------------------- |
-| `--profile NOMBRE`, `--p NOMBRE` o `-p NOMBRE` | Inicia la instancia con el perfil indicado, sin cambiar la selección recordada. |
-| `--save-profile NOMBRE` o `--sp NOMBRE`        | Guarda el tema actual como perfil nuevo y termina.                              |
-| `--list-profiles` o `--lp`                     | Lista los perfiles guardados y termina.                                         |
-| `--delete-profile NOMBRE` o `--dp NOMBRE`      | Elimina un perfil guardado no seleccionado y termina, sin pedir confirmación.   |
+Pass these options when starting `./build/nieves-terminal` or `./build/nieves-shell`; they are not `profile` subcommands:
 
-Los nombres de perfiles admiten letras ASCII, números, guiones y guiones bajos; `default` y `config` son nombres reservados. Guardar no sobrescribe un perfil existente.
+| Option                                    | Description                                                                 |
+| ----------------------------------------- | --------------------------------------------------------------------------- |
+| `--profile NAME`, `--p NAME` or `-p NAME` | Start with the specified profile without changing the remembered selection. |
+| `--save-profile NAME` or `--sp NAME`      | Save the current theme as a new profile and exit.                           |
+| `--list-profiles` or `--lp`               | List saved profiles and exit.                                               |
+| `--delete-profile NAME` or `--dp NAME`    | Delete a non-selected saved profile and exit without confirmation.          |
 
-La aplicación gráfica usa una instancia por sesión D-Bus: iniciar `nt` de nuevo abre otra ventana en el proceso existente. `nt --tab DIR` abre una pestaña en la última ventana activa, o crea una ventana si aún no existe. `nt --new-instance` inicia un proceso independiente; un perfil indicado explícitamente con `--profile` también usa un proceso independiente. Estas opciones no están disponibles en `nieves-shell`.
+Profile names accept ASCII letters, numbers, hyphens, and underscores; `default` and `config` are reserved names. Saving does not overwrite an existing profile.
 
-Las pestañas pueden trasladarse entre ventanas del mismo proceso, pero no entre instancias independientes. El traslado no inicia otra shell ni detiene la existente; una ventana de origen que queda vacía se cierra automáticamente.
+The graphical application uses one instance per D-Bus session: starting `nt` again opens another window in the existing process. `nt --tab DIR` opens a tab in the last active window, or creates a window if none exists. `nt --new-instance` starts an independent process; a profile explicitly specified with `--profile` also uses an independent process. These options are not available in `nieves-shell`.
 
-La shell de consola también admite `--help` o `-h` para mostrar su ayuda y `--version` para mostrar la versión:
+Tabs can move between windows in the same process, but not between independent instances. Moving a tab does not start another shell or stop the existing one; an empty source window closes automatically.
+
+The console shell also supports `--help` or `-h` to show help and `--version` to show the version:
 
 ```sh
 ./build/nieves-terminal --profile trabajo
 ./build/nieves-shell --help
 ```
 
-Para invocar `req` directamente desde otra shell, sin iniciar una sesión interactiva de Nieves, utiliza `./build/nieves-shell --req` seguido de los argumentos de `req`, por ejemplo `./build/nieves-shell --req GET https://api.example.com/users`.
+To invoke `req` directly from another shell without starting an interactive Nieves session, use `./build/nieves-shell --req` followed by the `req` arguments, for example `./build/nieves-shell --req GET https://api.example.com/users`.

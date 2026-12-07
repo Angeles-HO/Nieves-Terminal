@@ -28,6 +28,232 @@ from model import LIMIT, entry, extension, load_rules, natural, read_preview, sa
 
 
 class NexTests(unittest.TestCase):
+    def test_icon_font_download_verification(self):
+        import hashlib
+        import io
+        from unittest.mock import patch
+        from icon_font import download_verified
+        data = b'verified font'
+        with patch('icon_font.urlopen', return_value=io.BytesIO(data)):
+            self.assertEqual(download_verified('https://example.test/font', hashlib.sha256(data).hexdigest()), data)
+        with patch('icon_font.urlopen', return_value=io.BytesIO(data)):
+            with self.assertRaises(ValueError):
+                download_verified('https://example.test/font', '0' * 64)
+        with patch('icon_font.urlopen', side_effect=OSError('network error')):
+            with self.assertRaises(OSError):
+                download_verified('https://example.test/font', '0' * 64)
+
+    def test_icon_font_install_and_remove(self):
+        import hashlib
+        from unittest.mock import patch
+        import icon_font
+        font_data, license_data = b'font data', b'license data'
+        with patch.dict(os.environ, {'XDG_DATA_HOME':str(self.home / 'data')}), \
+             patch.object(icon_font, 'FONT_SHA256', hashlib.sha256(font_data).hexdigest()), \
+             patch.object(icon_font, 'LICENSE_SHA256', hashlib.sha256(license_data).hexdigest()), \
+             patch.object(icon_font, 'download_verified', side_effect=[license_data, font_data]):
+            icon_font.install()
+            self.assertTrue(icon_font.installed())
+            icon_font.remove()
+            self.assertFalse(icon_font.installed())
+
+    def test_icon_font_install_failure_does_not_write(self):
+        from unittest.mock import patch
+        import icon_font
+        with patch.dict(os.environ, {'XDG_DATA_HOME':str(self.home / 'data')}), \
+             patch.object(icon_font, 'download_verified', side_effect=[b'license', ValueError('hash')]):
+            with self.assertRaises(ValueError):
+                icon_font.install()
+            self.assertFalse(icon_font.data_dir().exists())
+
+    def test_icon_font_modified_files_are_not_replaced_or_partially_removed(self):
+        import hashlib
+        from unittest.mock import patch
+        import icon_font
+        font_data = b'font data'
+        with patch.dict(os.environ, {'XDG_DATA_HOME':str(self.home / 'data')}), \
+             patch.object(icon_font, 'FONT_SHA256', hashlib.sha256(font_data).hexdigest()), \
+             patch.object(icon_font, 'download_verified') as download:
+            directory = icon_font.data_dir()
+            directory.mkdir(parents=True)
+            font, license_file = directory / icon_font.FONT_NAME, directory / icon_font.LICENSE_NAME
+            font.write_bytes(b'modified')
+            with self.assertRaises(FileExistsError): icon_font.install()
+            download.assert_not_called()
+            self.assertFalse(license_file.exists())
+            font.write_bytes(font_data)
+            license_file.write_bytes(b'modified')
+            with self.assertRaises(ValueError): icon_font.remove()
+            self.assertEqual(font.read_bytes(), font_data)
+            self.assertEqual(license_file.read_bytes(), b'modified')
+
+    def test_icon_font_existing_nerd_takes_priority(self):
+        from unittest.mock import patch
+        import icon_font
+        prepare = runpy.run_path(str(FM))['prepare_optional_font']
+        with patch.dict(os.environ, {'NIEVES_NERD_ICONS':'1', 'NIEVES_AWESOME_ICONS':'1'}), \
+             patch.object(icon_font, 'installed') as installed, \
+             patch.dict(prepare.__globals__, {'request':lambda command: self.fail('unexpected load')}):
+            prepare(True)
+            installed.assert_not_called()
+            self.assertNotIn('NIEVES_AWESOME_ICONS', os.environ)
+
+    def test_icon_font_prompt_decline_once(self):
+        from unittest.mock import patch
+        import icon_font
+        prepare = runpy.run_path(str(FM))['prepare_optional_font']
+        with patch.dict(os.environ, {'XDG_STATE_HOME':str(self.home / 'state'),
+                                     'NIEVES_NERD_ICONS':'', 'NIEVES_AWESOME_ICONS':''}), \
+             patch.object(icon_font, 'installed', return_value=False), \
+             patch.object(icon_font, 'install') as install, \
+             patch('builtins.input', return_value='n') as answer:
+            prepare(True)
+            prepare(True)
+            self.assertEqual(answer.call_count, 1)
+            install.assert_not_called()
+            self.assertTrue(icon_font.state_file().is_file())
+            self.assertEqual(icon_font.state_file().read_text(), 'declined\n')
+            self.assertNotIn('NIEVES_AWESOME_ICONS', os.environ)
+
+    def test_icon_font_prompt_accept_and_failure(self):
+        import io
+        from unittest.mock import patch
+        import icon_font
+        prepare = runpy.run_path(str(FM))['prepare_optional_font']
+        with patch.dict(os.environ, {'XDG_STATE_HOME':str(self.home / 'state'),
+                                     'NIEVES_NERD_ICONS':'', 'NIEVES_AWESOME_ICONS':''}), \
+             patch.object(icon_font, 'installed', return_value=False), \
+             patch.object(icon_font, 'install', side_effect=OSError('network')) as install, \
+             patch('builtins.input', return_value='s'), patch('sys.stderr', new_callable=io.StringIO):
+            prepare(True)
+            prepare(True)
+            install.assert_called_once()
+            self.assertEqual(icon_font.state_file().read_text(), 'accepted\n')
+            self.assertNotIn('NIEVES_AWESOME_ICONS', os.environ)
+
+    def test_icon_font_prompt_accept_and_activate(self):
+        from unittest.mock import patch
+        import icon_font
+        prepare = runpy.run_path(str(FM))['prepare_optional_font']
+        with patch.dict(os.environ, {'XDG_STATE_HOME':str(self.home / 'state'),
+                                     'NIEVES_NERD_ICONS':'', 'NIEVES_AWESOME_ICONS':''}), \
+             patch.object(icon_font, 'installed', side_effect=[False, True]), \
+             patch.object(icon_font, 'install') as install, \
+             patch.dict(prepare.__globals__, {'request':lambda command: None}), \
+             patch('builtins.input', return_value='s'):
+            prepare(True)
+            install.assert_called_once()
+            self.assertEqual(icon_font.state_file().read_text(), 'accepted\n')
+            self.assertEqual(os.environ.get('NIEVES_AWESOME_ICONS'), '1')
+
+    def test_icon_font_noninteractive_no_prompt(self):
+        from unittest.mock import patch
+        import icon_font
+        prepare = runpy.run_path(str(FM))['prepare_optional_font']
+        with patch.dict(os.environ, {'XDG_STATE_HOME':str(self.home / 'state'),
+                                     'NIEVES_NERD_ICONS':'', 'NIEVES_AWESOME_ICONS':''}), \
+             patch.object(icon_font, 'installed', return_value=False), \
+             patch('builtins.input') as answer:
+            prepare(False)
+            answer.assert_not_called()
+            self.assertFalse(icon_font.state_file().exists())
+
+    def test_icon_font_load_failure_keeps_fallback(self):
+        from unittest.mock import patch
+        import icon_font
+        prepare = runpy.run_path(str(FM))['prepare_optional_font']
+        with patch.dict(os.environ, {'NIEVES_NERD_ICONS':'', 'NIEVES_AWESOME_ICONS':'1'}), \
+             patch.object(icon_font, 'installed', return_value=True), \
+             patch.dict(prepare.__globals__, {'request':lambda command: (_ for _ in ()).throw(OSError('socket'))}):
+            prepare(True)
+            self.assertNotIn('NIEVES_AWESOME_ICONS', os.environ)
+
+    def test_quick_console_panel_navigation_and_reopen(self):
+        from types import SimpleNamespace
+        browser_type = runpy.run_path(str(FM))['Browser']
+        browser = browser_type(self.folder, SimpleNamespace(hidden=False, no_preview=False, pick=False), {}, False)
+        browser.loading = False
+        browser.wanted = None
+        browser.palette = {}
+        browser.large = False
+        browser.height = 20
+        browser.preview_width = 40
+
+        class Screen:
+            def __init__(self): self.writes = []; self.cursor = None
+            def getmaxyx(self): return (24, 128)
+            def erase(self): self.writes.clear()
+            def addstr(self, row, col, text, attr): self.writes.append((row, col, text, attr))
+            def move(self, row, col): self.cursor = (row, col)
+            def refresh(self): pass
+
+        browser.screen = Screen()
+        browser.handle('\x18')
+        self.addCleanup(lambda: browser.console.close() if browser.console else None)
+        self.assertEqual(browser.console.path, self.folder)
+        self.assertEqual(browser.focus, 'console')
+        browser.draw()
+        self.assertTrue(any('Consola' in text for _, _, text, _ in browser.screen.writes))
+        self.assertTrue(any(hit[3] == 'console' for hit in browser.hits))
+        self.assertLess(browser.list_height, browser.height)
+        self.assertIsNotNone(browser.screen.cursor)
+        browser.console.append('line-one\nline-two\nline-three\nline-four\nline-five\nline-six\n')
+        browser.draw()
+        self.assertTrue(any('line-six' in text for _, _, text, _ in browser.screen.writes))
+        browser.handle(curses.KEY_PPAGE)
+        browser.draw()
+        self.assertTrue(any('line-one' in text for _, _, text, _ in browser.screen.writes))
+        browser.handle(curses.KEY_NPAGE)
+        browser.handle('\t')
+        self.assertEqual(browser.focus, 'list')
+        new_path = self.folder / 'nested'
+        new_path.mkdir()
+        browser.load(new_path)
+        deadline = time.monotonic() + 5
+        while (browser.path != new_path or browser.loading) and time.monotonic() < deadline:
+            browser.tick()
+            threading.Event().wait(.01)
+        self.assertEqual(browser.path, new_path)
+        self.assertEqual(browser.console.path, self.folder)
+        browser.handle('\t')
+        for key in 'pwd': browser.handle(key)
+        browser.handle('\n')
+        deadline = time.monotonic() + 5
+        while browser.console.process is not None and time.monotonic() < deadline:
+            threading.Event().wait(.01)
+        self.assertIn(str(self.folder), browser.console.snapshot())
+        browser.handle('\x18')
+        self.assertIsNone(browser.console)
+        browser.handle('\x18')
+        self.assertEqual(browser.console.path, new_path)
+        browser.handle('\x18')
+        if browser.monitor: browser.monitor.cancel()
+        browser.reading.set(); browser.scanning.set()
+
+    def test_quick_console_command_and_fixed_directory(self):
+        console_type = runpy.run_path(str(FM))['QuickConsole']
+        console = console_type(self.folder)
+        self.addCleanup(console.close)
+        console.command = 'pwd; printf "hello\\n"; printf "problem\\n" >&2; exit 7'
+        self.assertTrue(console.execute())
+        deadline = time.monotonic() + 5
+        while console.process is not None and time.monotonic() < deadline:
+            threading.Event().wait(.01)
+        self.assertIsNone(console.process)
+        self.assertIn(str(self.folder), console.snapshot())
+        self.assertIn('hello\nproblem\n', console.snapshot())
+        self.assertIn('[exit 7]', console.snapshot())
+
+    def test_quick_console_closes_running_command(self):
+        console_type = runpy.run_path(str(FM))['QuickConsole']
+        console = console_type(self.folder)
+        self.addCleanup(console.close)
+        console.command = 'sleep 30'
+        self.assertTrue(console.execute())
+        process = console.process
+        console.close()
+        self.assertIsNotNone(process.poll())
+
     def test_packaged_icon_font_coverage(self):
         if not shutil.which('fc-query') or not shutil.which('fc-match'):
             self.skipTest('fontconfig no está instalado')
@@ -38,6 +264,10 @@ class NexTests(unittest.TestCase):
         fonts = {'nerd': ROOT / 'share/nieves-terminal/fonts/SymbolsNerdFontMono-Regular.ttf',
                  'unicode': Path(dejavu[1])}
         for section, font in fonts.items():
+            if not font.is_file():
+                with self.subTest(section=section):
+                    self.skipTest('la fuente opcional no está incluida en el árbol')
+                continue
             ranges = subprocess.check_output(['fc-query', '--format=%{charset}', str(font)], text=True).split()
             spans = [tuple(int(point, 16) for point in (item.split('-') if '-' in item else (item, item)))
                      for item in ranges]
@@ -287,8 +517,8 @@ class NexTests(unittest.TestCase):
         browser.media_event({'type':'status', 'position':10, 'paused':False, 'volume':80, 'muted':False, 'loop':False})
         row = 1 + browser.height
         self.assertEqual(len(browser.lines), browser.height)
-        self.assertTrue(browser.lines[-2].startswith('00:10 '))
-        self.assertTrue(browser.lines[-2].endswith(' 02:00'))
+        self.assertTrue(browser.lines[-2].startswith('     ⁰⁰:¹⁰ '))
+        self.assertTrue(browser.lines[-2].endswith(' ⁰²:⁰⁰     '))
         self.assertIn('❚❚', browser.lines[-1])
         with patch.object(browser, 'media_command', return_value=True) as command, \
              patch.object(browser, 'navigate_media') as navigate:
@@ -364,10 +594,10 @@ class NexTests(unittest.TestCase):
             browser.handle(curses.KEY_DOWN)
             browser.handle('m')
             deadline = time.monotonic() + 5
-            while 'mudo 95 %' not in browser.media_status and time.monotonic() < deadline:
+            while 'mudo ⁹⁵ %' not in browser.media_status and time.monotonic() < deadline:
                 browser.tick()
                 threading.Event().wait(.02)
-            self.assertIn('mudo 95 %', browser.media_status)
+            self.assertIn('mudo ⁹⁵ %', browser.media_status)
             browser.handle('\x1b')
             self.assertIsNotNone(process.poll())
             browser.pending_preview = None
@@ -769,6 +999,18 @@ class NexTests(unittest.TestCase):
         os.write(self.master, b'Q')
         self.proc.wait(timeout=4)
 
+    def test_quick_console_pty(self):
+        self.start([FM, self.folder])
+        self.wait_text(b'file2.txt')
+        os.write(self.master, b'\x18')
+        self.wait_text(b'Consola')
+        os.write(self.master, b"printf 'nex_%s' result\r")
+        self.wait_text(b'nex_result')
+        os.write(self.master, b'\x18Q')
+        self.proc.wait(timeout=4)
+        self.assertEqual(self.proc.returncode, 0)
+        self.assertEqual(termios.tcgetattr(self.slave), self.initial)
+
     def test_sort_and_filter_pty(self):
         self.start([FM,self.folder])
         self.wait_text(b'file2.txt')
@@ -780,24 +1022,37 @@ class NexTests(unittest.TestCase):
         self.proc.wait(timeout=4)
         self.assertEqual(self.proc.returncode, 0)
 
-    def start(self, args, size=(24, 128), shell=False):
+    def start(self, args, size=(24, 128), shell=False, controlling_tty=False, suppress_font_prompt=True):
         self.master, self.slave = pty.openpty()
         self.addCleanup(os.close,self.master); self.addCleanup(os.close,self.slave)
         fcntl.ioctl(self.slave,termios.TIOCSWINSZ,struct.pack('HHHH',*size,0,0))
         self.initial = termios.tcgetattr(self.slave)
         env = dict(os.environ, HOME=str(self.home), TERM='xterm-256color', LC_ALL='C.UTF-8',
-                   XDG_CONFIG_HOME=str(self.home/'.config'), XDG_STATE_HOME=str(self.home/'.state'))
+                   XDG_CONFIG_HOME=str(self.home/'.config'), XDG_STATE_HOME=str(self.home/'.state'),
+                   XDG_DATA_HOME=str(self.home/'.data'))
+        env.pop('NIEVES_NERD_ICONS', None)
+        env.pop('NIEVES_AWESOME_ICONS', None)
+        env.pop('NIEVES_APP_SOCKET', None)
+        env.pop('NIEVES_TAB_ID', None)
+        if suppress_font_prompt:
+            prompt = self.home/'.state/nieves-terminal/nex-font-prompt'
+            prompt.parent.mkdir(parents=True, exist_ok=True)
+            prompt.touch()
+        def claim_tty():
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
         self.proc = subprocess.Popen(args,stdin=self.slave,stderr=self.slave,
-                                     stdout=self.slave if shell else subprocess.PIPE, env=env,cwd=self.home)
+                                     stdout=self.slave if shell else subprocess.PIPE, env=env,cwd=self.home,
+                                     start_new_session=controlling_tty,
+                                     preexec_fn=claim_tty if controlling_tty else None)
         def finish():
             if self.proc.poll() is None: self.proc.kill()
             self.proc.wait(timeout=3)
             if self.proc.stdout: self.proc.stdout.close()
         self.addCleanup(finish)
 
-    def wait_text(self, needle):
+    def wait_text(self, needle, timeout=5):
         data = bytearray()
-        end = time.monotonic()+5
+        end = time.monotonic()+timeout
         while needle not in data and time.monotonic()<end:
             if select.select([self.master],[],[],.1)[0]:
                 try: data.extend(os.read(self.master,65536))
@@ -815,6 +1070,72 @@ class NexTests(unittest.TestCase):
         self.assertEqual(out,os.fsencode(self.folder/'file2.txt')+b'\n')
         self.assertEqual(termios.tcgetattr(self.slave),self.initial)
 
+    def test_font_prompt_decline_with_pick(self):
+        self.start([FM, '--pick', self.folder], suppress_font_prompt=False)
+        self.wait_text(b'Font Awesome Free')
+        os.write(self.master, b'n\r')
+        self.wait_text(b'file2.txt')
+        os.write(self.master, b'j\r')
+        out, _ = self.proc.communicate(timeout=4)
+        self.assertEqual((self.proc.returncode, out), (0, os.fsencode(self.folder/'file2.txt') + b'\n'))
+        self.assertEqual((self.home/'.state/nieves-terminal/nex-font-prompt').read_text(), 'declined\n')
+        self.start([FM, '--pick', self.folder], suppress_font_prompt=False)
+        self.wait_text(b'file2.txt')
+        os.write(self.master, b'Q')
+        out, _ = self.proc.communicate(timeout=4)
+        self.assertEqual((self.proc.returncode, out), (130, b''))
+
+    @unittest.skipUnless(os.environ.get('NEX_TEST_REAL_FONT') == '1', 'requiere descarga de la fuente oficial')
+    def test_font_clean_install_interactive(self):
+        import hashlib
+        import icon_font
+        prefix = self.home/'prefix'
+        subprocess.run(['make', 'install-fm', f'PREFIX={prefix}'], cwd=ROOT, check=True,
+                       stdout=subprocess.DEVNULL)
+        self.assertEqual((prefix/'share/doc/nieves-terminal/FONT-LICENSES.md').read_bytes(),
+                 (ROOT/'FONT-LICENSES.md').read_bytes())
+        self.assertFalse((prefix/'share/nieves-terminal/fonts/SymbolsNerdFontMono-Regular.ttf').exists())
+        nex = prefix/'bin/nex'
+        self.start([nex, '--pick', self.folder], suppress_font_prompt=False)
+        self.wait_text(b'Font Awesome Free')
+        os.write(self.master, b'n\r')
+        self.wait_text('≡'.encode())
+        os.write(self.master, b'Q')
+        self.proc.communicate(timeout=4)
+        self.assertEqual(self.proc.returncode, 130)
+        self.assertFalse((self.home/'.data/nieves-terminal/fonts').exists())
+        self.start([nex, '--pick', self.folder], suppress_font_prompt=False)
+        self.wait_text(b'file2.txt')
+        os.write(self.master, b'Q')
+        self.proc.communicate(timeout=4)
+        env = dict(os.environ, HOME=str(self.home), XDG_DATA_HOME=str(self.home/'.data'),
+                   XDG_STATE_HOME=str(self.home/'.state'))
+        env.pop('NIEVES_NERD_ICONS', None)
+        env.pop('NIEVES_APP_SOCKET', None)
+        result = subprocess.run([nex, '--install-font'], env=env, capture_output=True, check=True)
+        self.assertIn(b'Fuente instalada', result.stdout)
+        directory = self.home/'.data/nieves-terminal/fonts'
+        self.assertEqual(hashlib.sha256((directory/icon_font.FONT_NAME).read_bytes()).hexdigest(), icon_font.FONT_SHA256)
+        self.assertEqual(hashlib.sha256((directory/icon_font.LICENSE_NAME).read_bytes()).hexdigest(), icon_font.LICENSE_SHA256)
+
+    @unittest.skipUnless(os.environ.get('NEX_TEST_REAL_FONT') == '1', 'requiere descarga de la fuente oficial')
+    def test_font_clean_accept_real_download(self):
+        import hashlib
+        import icon_font
+        prefix = self.home/'prefix'
+        subprocess.run(['make', 'install-fm', f'PREFIX={prefix}'], cwd=ROOT, check=True,
+                       stdout=subprocess.DEVNULL)
+        self.start([prefix/'bin/nex', '--pick', self.folder], suppress_font_prompt=False)
+        self.wait_text(b'Font Awesome Free')
+        os.write(self.master, b's\r')
+        self.wait_text('≡'.encode(), timeout=40)
+        os.write(self.master, b'Q')
+        self.proc.communicate(timeout=4)
+        directory = self.home/'.data/nieves-terminal/fonts'
+        self.assertEqual(hashlib.sha256((directory/icon_font.FONT_NAME).read_bytes()).hexdigest(), icon_font.FONT_SHA256)
+        self.assertEqual(hashlib.sha256((directory/icon_font.LICENSE_NAME).read_bytes()).hexdigest(), icon_font.LICENSE_SHA256)
+        self.assertEqual((self.home/'.state/nieves-terminal/nex-font-prompt').read_text(), 'accepted\n')
+
     def test_cancel_small(self):
         self.start([FM,'--pick',self.folder],(12,48))
         self.wait_text(b'file2.txt'); os.write(self.master,b'Q')
@@ -830,6 +1151,45 @@ class NexTests(unittest.TestCase):
         os.write(self.master,b'nex ..\r'); self.wait_text(b'Accesos'); os.write(self.master,b'Q')
         self.wait_text(b'\x1b]133;D;0')
         self.assertEqual(Path(f'/proc/{self.proc.pid}/cwd').resolve(),self.folder)
+
+    def test_shell_font_status(self):
+        self.start([ROOT/'build/nieves-shell'], (22, 90), shell=True)
+        self.wait_text(b'\x1b]133;A')
+        os.write(self.master, b'nex --font-status\r')
+        self.wait_text(b'Font Awesome Free 6.5.1: no instalada o no verificada')
+
+    def test_ctrl_c_exits_nex_without_exiting_shell(self):
+        self.start([ROOT/'build/nieves-shell'], (22, 90), shell=True, controlling_tty=True)
+        self.wait_text(b'\x1b]133;A')
+        os.write(self.master, b'nex project\r')
+        self.wait_text(b'file2.txt')
+        os.write(self.master, b'\x03')
+        self.wait_text(b'\x1b]133;D;130')
+        self.assertIsNone(self.proc.poll())
+        os.write(self.master, b"printf 'still-%s\\n' running\r")
+        self.wait_text(b'still-running')
+        self.assertIsNone(self.proc.poll())
+
+    def test_ctrl_c_stops_nex_console_process_and_keeps_shell(self):
+        self.start([ROOT/'build/nieves-shell'], (22, 90), shell=True, controlling_tty=True)
+        self.wait_text(b'\x1b]133;A')
+        os.write(self.master, b'nex project\r')
+        self.wait_text(b'file2.txt')
+        os.write(self.master, b'\x18')
+        self.wait_text(b'Consola')
+        pid_file = self.home/'console.pid'
+        command = f'printf "%s" $$ > {shlex.quote(str(pid_file))}; exec sleep 30\r'
+        os.write(self.master, command.encode())
+        deadline = time.monotonic() + 5
+        while (not pid_file.exists() or not pid_file.read_text()) and time.monotonic() < deadline:
+            threading.Event().wait(.01)
+        self.assertTrue(pid_file.exists())
+        pid = int(pid_file.read_text())
+        os.write(self.master, b'\x03')
+        self.wait_text(b'\x1b]133;D;130')
+        self.assertIsNone(self.proc.poll())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
 
     def test_signal_restores_tty(self):
         self.start([FM,self.folder])
@@ -1122,6 +1482,8 @@ class NexTests(unittest.TestCase):
         with patch.dict(os.environ, {'NIEVES_NERD_ICONS':''}):
             self.assertEqual(icon_set({'nex_icons':'auto'}),'unicode')
             self.assertEqual(icon_set({'fm_icons':'nerd'}),'nerd')
+        with patch.dict(os.environ, {'NIEVES_NERD_ICONS':'', 'NIEVES_AWESOME_ICONS':'1'}):
+            self.assertEqual(icon_set({'nex_icons':'auto'}),'awesome')
         for mode, prefix in [('none',''),('nerd',rules['nerd']['shell']+' '),('unicode',rules['unicode']['executable']+' ')]:
             self.assertEqual(icon_prefix(item,rules,mode),prefix)
             rows = preview(entry(self.folder,rules),rules,threading.Event(),30,10,mode)
