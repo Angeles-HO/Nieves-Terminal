@@ -67,4 +67,42 @@ fi
 mkdir -p "$temporary/source"
 tar -xzf "$package" -C "$temporary/source" --strip-components=1
 cd "$temporary/source"
+
+if ! ./scripts/check-dependencies.sh >/tmp/nieves-dependencies.$$ 2>&1; then
+    cat /tmp/nieves-dependencies.$$
+    rm -f /tmp/nieves-dependencies.$$
+
+    if [[ -r /etc/os-release ]]; then
+        . /etc/os-release
+    fi
+
+    if [[ ${ID:-} != ubuntu && ${ID_LIKE:-} != *debian* && ${ID_LIKE:-} != *ubuntu* && ${ID:-} != linuxmint && ${ID:-} != debian && ${ID:-} != mint ]]; then
+        printf '\nThis system is not Debian/Ubuntu/Mint. Install the packages shown above for your distribution.\n' >&2
+        exit 1
+    fi
+
+    answer=n
+    if [[ -t 0 || -r /dev/tty ]]; then
+        printf '\nDescargar dependencias? [y/N] ' >&2
+        if IFS= read -r answer </dev/tty; then
+            :
+        fi
+    fi
+
+    if [[ ${answer,,} != y && ${answer,,} != yes ]]; then
+        printf 'Dependencias no instaladas. La instalación se canceló.\n' >&2
+        exit 1
+    fi
+
+    package_line=$(sed -n 's/^  Instalación manual: sudo apt install //p' <(./scripts/check-dependencies.sh 2>/dev/null) | tail -n 1)
+    if [[ -z $package_line ]]; then
+        printf 'No se pudieron determinar los paquetes necesarios.\n' >&2
+        exit 1
+    fi
+
+    printf 'Instalando dependencias...\n'
+    sudo apt-get update
+    sudo apt-get install -y build-essential pkg-config $package_line
+fi
+
 ./scripts/build-install.sh
