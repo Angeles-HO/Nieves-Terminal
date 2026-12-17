@@ -55,6 +55,10 @@ install -m 644 include/imgs/nt.png "$destination/include/imgs/nt.png"
 install -m 644 include/imgs/nt.png "$prefix/share/pixmaps/nieves-terminal.png"
 install -m 644 include/imgs/nt.png "$prefix/share/icons/hicolor/512x512/apps/nieves-terminal.png"
 install -m 644 dev.nieves.terminal.desktop "$prefix/share/applications/dev.nieves.terminal.desktop"
+sed -i "s|^Exec=.*|Exec=$launcher|" "$prefix/share/applications/dev.nieves.terminal.desktop"
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$prefix/share/applications" >/dev/null 2>&1 || true
+fi
 if [[ ! -L $launcher ]]; then ln -s "$launcher_target" "$launcher"; fi
 make install-fm PREFIX="$prefix"
 
