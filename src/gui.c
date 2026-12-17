@@ -6199,6 +6199,7 @@ static void rest_finished(GObject *source, GAsyncResult *result, gpointer data)
                     rest_history_selected(G_OBJECT(note->history_selector), NULL, note);
                 }
             }
+            req_response_remember(note->responses, pending->name, response);
             if (pending->name != NULL && length > 0 && !response->truncated) {
                 JsonParser *parser = json_parser_new();
                 if (json_parser_load_from_data(parser, body, length, NULL))
@@ -6343,6 +6344,7 @@ static void rest_run_all(Note *note, gboolean confirmed)
         }
     }
     directory = note->path != NULL ? g_path_get_dirname(note->path) : g_strdup(note->cwd);
+    document->directory = g_canonicalize_filename(directory, NULL);
     dotenv = req_dotenv_load(directory, &error);
     g_free(directory);
     if (dotenv == NULL) {
@@ -6385,6 +6387,7 @@ static void rest_send_current(Note *note)
         goto failed;
     }
     directory = note->path != NULL ? g_path_get_dirname(note->path) : g_strdup(note->cwd);
+    document->directory = g_canonicalize_filename(directory, NULL);
     dotenv = req_dotenv_load(directory, &error);
     g_free(directory);
     if (dotenv == NULL) goto failed;

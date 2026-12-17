@@ -17,6 +17,7 @@ void req_document_free(ReqDocument *document)
     if (document == NULL) return;
     g_ptr_array_unref(document->requests);
     g_hash_table_unref(document->variables);
+    g_free(document->directory);
     g_free(document);
 }
 
@@ -133,6 +134,20 @@ static char *resolve_inner(const ReqDocument *document, const char *input, GHash
         g_strstrip(key);
         if (g_str_has_prefix(key, "$processEnv ")) value = g_getenv(g_strstrip(key + 12));
         else if (g_str_has_prefix(key, "$dotenv ")) value = dotenv != NULL ? g_hash_table_lookup(dotenv, g_strstrip(key + 8)) : NULL;
+        else if (strstr(key, ".response.cookies.") != NULL) {
+            char *separator = strstr(key, ".response.cookies.");
+            char *lookup = g_strndup(key, separator - key);
+            char *cookie_key = g_strconcat(lookup, ".cookies", NULL);
+            JsonNode *node = responses != NULL ? g_hash_table_lookup(responses, cookie_key) : NULL;
+            JsonObject *object = node != NULL && JSON_NODE_HOLDS_OBJECT(node) ? json_node_get_object(node) : NULL;
+            const char *cookie = separator + strlen(".response.cookies.");
+            JsonNode *member = object != NULL ? json_object_get_member(object, cookie) : NULL;
+            response_reference = TRUE;
+            if (member != NULL && JSON_NODE_HOLDS_VALUE(member) && json_node_get_value_type(member) == G_TYPE_STRING)
+                value = json_node_get_string(member);
+            g_free(cookie_key);
+            g_free(lookup);
+        }
         else if (strstr(key, ".response.body.") != NULL) {
             char *separator = strstr(key, ".response.body.");
             JsonNode *node;
@@ -210,6 +225,65 @@ GHashTable *req_dotenv_load(const char *directory, GError **error)
     return values;
 }
 
+GBytes *req_multipart_body(const char *text, const char *directory, GError **error)
+{
+    GByteArray *body = g_byte_array_new();
+    char **lines = g_strsplit(text, "\n", -1);
+    for (guint index = 0; lines[index] != NULL; index++) {
+        gsize length = strlen(lines[index]);
+        if (length > 0 && lines[index][length - 1] == '\r') lines[index][--length] = '\0';
+        if (g_str_has_prefix(lines[index], "< ")) {
+            char *path = g_canonicalize_filename(g_strstrip(lines[index] + 2), directory);
+            char *contents = NULL;
+            gsize size = 0;
+            if (!g_file_get_contents(path, &contents, &size, error)) {
+                g_free(path);
+                g_strfreev(lines);
+                g_byte_array_unref(body);
+                return NULL;
+            }
+            g_byte_array_append(body, (const guint8 *)contents, size);
+            g_free(contents);
+            g_free(path);
+        } else {
+            g_byte_array_append(body, (const guint8 *)lines[index], length);
+        }
+        if (lines[index + 1] != NULL) g_byte_array_append(body, (const guint8 *)"\r\n", 2);
+    }
+    g_strfreev(lines);
+    return g_byte_array_free_to_bytes(body);
+}
+
+void req_response_remember(GHashTable *responses, const char *name, const ReqResponse *response)
+{
+    SoupMessageHeadersIter iterator;
+    const char *header, *value;
+    JsonObject *cookies;
+    JsonNode *node;
+    char *key;
+    if (responses == NULL || name == NULL || response == NULL || response->headers == NULL) return;
+    cookies = json_object_new();
+    soup_message_headers_iter_init(&iterator, response->headers);
+    while (soup_message_headers_iter_next(&iterator, &header, &value)) {
+        if (g_ascii_strcasecmp(header, "Set-Cookie") == 0) {
+            char *pair = g_strdup(value);
+            char *end = strchr(pair, ';');
+            char *separator;
+            if (end != NULL) *end = '\0';
+            separator = strchr(pair, '=');
+            if (separator != NULL) {
+                *separator++ = '\0';
+                if (*g_strstrip(pair) != '\0') json_object_set_string_member(cookies, pair, g_strstrip(separator));
+            }
+            g_free(pair);
+        }
+    }
+    node = json_node_new(JSON_NODE_OBJECT);
+    json_node_take_object(node, cookies);
+    key = g_strconcat(name, ".cookies", NULL);
+    g_hash_table_replace(responses, key, node);
+}
+
 static void req_request_finished(GObject *source, GAsyncResult *result, gpointer data)
 {
     GTask *task = G_TASK(data);
@@ -254,7 +328,17 @@ void req_request_send_async(const ReqDocument *document, const ReqRequest *reque
     if (request->body != NULL) {
         text = req_resolve(document, request->body, responses, dotenv, &error);
         if (text == NULL) goto done;
-        body = g_bytes_new(text, strlen(text));
+        const char *content_type = soup_message_headers_get_one(headers, "Content-Type");
+        if (content_type != NULL && g_ascii_strncasecmp(content_type, "multipart/form-data", 19) == 0) {
+            body = req_multipart_body(text, document->directory, &error);
+            if (body == NULL) goto done;
+        } else {
+            gsize length = strlen(text);
+            if (content_type != NULL && g_ascii_strncasecmp(content_type, "application/x-www-form-urlencoded", 33) == 0) {
+                while (length > 0 && (text[length - 1] == '\n' || text[length - 1] == '\r')) length--;
+            }
+            body = g_bytes_new(text, length);
+        }
     }
     req_http_send_async(request->method, url, headers, body, cancellable, req_request_finished, task);
 done:

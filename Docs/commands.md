@@ -415,6 +415,28 @@ req -e api.rest
 
 Responses are limited to 2 MB. The CLI and saved response files can reveal secrets; panel and history filtering is not complete. Avoid literal credentials and review output before sharing.
 
+In a terminal, JSON responses are indented and separated by a newline. Redirected or piped output retains the original response body.
+
+In a `multipart/form-data` body, a line containing `< ./file.pdf` inserts the file's raw bytes. Paths are relative to the REST file (or the editor's working directory for an unsaved file). Use a boundary in the `Content-Type` header and in the body. Named responses expose cookies as `{{requestName.response.cookies.cookieName}}`; send a cookie explicitly when required, for example:
+
+```http
+# @name csrf
+GET http://localhost:8080/management/health
+
+###
+POST http://localhost:8080/api/documentos/recepcion
+Cookie: XSRF-TOKEN={{csrf.response.cookies.XSRF-TOKEN}}
+X-XSRF-TOKEN: {{csrf.response.cookies.XSRF-TOKEN}}
+Content-Type: multipart/form-data; boundary=example-boundary
+
+--example-boundary
+Content-Disposition: form-data; name="files"; filename="file.pdf"
+Content-Type: application/pdf
+
+< ./file.pdf
+--example-boundary--
+```
+
 For direct requests, `--json` returns `status`, `truncated`, `bytes` (retained bytes), `body`, and `body_encoding`. The body is UTF-8 text when valid and NUL-free; otherwise it is Base64-encoded. Control characters use JSON escapes. A history-save failure appears in `history_error` without changing the request's exit status. Failed or truncated HTTP responses retain body and metadata alongside `error` and `code`; transport failures have no response. `--json` cannot be combined with file, editor, or history modes.
 
 ```json

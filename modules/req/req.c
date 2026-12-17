@@ -204,7 +204,8 @@ static int send_request(const ReqDocument *document, ReqRequest *request,
             g_free(history_warning);
             goto done;
         }
-        gboolean color = isatty(STDOUT_FILENO) && g_getenv("NO_COLOR") == NULL;
+        gboolean terminal = isatty(STDOUT_FILENO);
+        gboolean color = terminal && g_getenv("NO_COLOR") == NULL;
         gboolean metadata_color = color && isatty(STDERR_FILENO);
         FILE *metadata = stderr;
         GUri *uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
@@ -243,17 +244,32 @@ static int send_request(const ReqDocument *document, ReqRequest *request,
         g_free(status_text);
         if (uri != NULL) g_uri_unref(uri);
         g_free(safe_url);
+        fflush(metadata);
         if (length > 0) {
             if (g_utf8_validate(data, length, NULL) && memchr(data, '\0', length) == NULL) {
-                JsonParser *parser = color && !state.response->truncated ? json_parser_new() : NULL;
-                if (parser != NULL && json_parser_load_from_data(parser, data, length, NULL))
-                    print_json(data, length, theme);
-                else if (!color) print_uncolored_body(data, length);
+                JsonParser *parser = terminal && !state.response->truncated ? json_parser_new() : NULL;
+                gboolean formatted_json = FALSE;
+                if (parser != NULL && json_parser_load_from_data(parser, data, length, NULL)) {
+                    JsonGenerator *generator = json_generator_new();
+                    char *formatted;
+                    json_generator_set_root(generator, json_parser_get_root(parser));
+                    json_generator_set_pretty(generator, TRUE);
+                    json_generator_set_indent(generator, 2);
+                    formatted = json_generator_to_data(generator, NULL);
+                    if (color) print_json(formatted, strlen(formatted), theme);
+                    else print_uncolored_body(formatted, strlen(formatted));
+                    formatted_json = TRUE;
+                    g_free(formatted);
+                    g_object_unref(generator);
+                } else if (!color) print_uncolored_body(data, length);
                 else fwrite(data, 1, length, stdout);
                 if (parser != NULL) g_object_unref(parser);
+                if (terminal && (formatted_json || data[length - 1] != '\n')) putchar('\n');
+                fflush(stdout);
             } else if (!metadata_json) fprintf(metadata, "(binario, %zu bytes)\n", length);
         }
         if (state.response->truncated && !metadata_json) fputs("(respuesta truncada a 2 MB)\n", metadata);
+        req_response_remember(responses, request->name, state.response);
         if (request->name != NULL && length > 0 && !state.response->truncated) {
             JsonParser *parser = json_parser_new();
             if (json_parser_load_from_data(parser, data, length, NULL))
@@ -298,6 +314,7 @@ static int run_document(const char *path, const char *mode, const char *name, co
         goto done;
     }
     directory = g_path_get_dirname(path);
+    document->directory = g_canonicalize_filename(directory, NULL);
     origin = g_canonicalize_filename(path, NULL);
     dotenv = req_dotenv_load(directory, &error);
     if (dotenv == NULL) goto done;
@@ -413,6 +430,7 @@ static int run_history(int argc, char **argv, const Theme *theme)
                         }
                         g_free(contents);
                     }
+                    if (document != NULL) document->directory = g_canonicalize_filename(directory, NULL);
                     if (error == NULL) dotenv = req_dotenv_load(directory, &error);
                     g_free(directory);
                 }

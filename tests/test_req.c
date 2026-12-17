@@ -31,15 +31,31 @@ static void respond(SoupServer *server, SoupServerMessage *message, const char *
         soup_server_message_set_response(message, "application/octet-stream", SOUP_MEMORY_STATIC, bytes, sizeof(bytes));
     } else if (g_strcmp0(path, "/empty") == 0) {
         soup_server_message_set_response(message, "text/plain", SOUP_MEMORY_STATIC, "", 0);
+    } else if (g_strcmp0(path, "/json-newline") == 0) {
+        soup_server_message_set_response(message, "application/json", SOUP_MEMORY_STATIC, "{\"ok\":true}\n", 12);
     } else if (g_strcmp0(path, "/large") == 0) {
         char *data = g_malloc0(REQ_RESPONSE_LIMIT + 10);
         memset(data, 'x', REQ_RESPONSE_LIMIT + 9);
         soup_server_message_set_response(message, "text/plain", SOUP_MEMORY_TAKE, data, REQ_RESPONSE_LIMIT + 9);
     } else if (g_strcmp0(path, "/login") == 0) {
         SoupMessageBody *request_body = soup_server_message_get_request_body(message);
-        g_assert_cmpmem(request_body->data, request_body->length, "{}", 2);
+        const char *expected = "grant_type=password&password=example";
+        g_assert_cmpmem(request_body->data, request_body->length, expected, strlen(expected));
         soup_server_message_set_response(message, "application/json", SOUP_MEMORY_STATIC,
                                          "{\"access_token\":\"secret\"}", 25);
+    } else if (g_strcmp0(path, "/csrf") == 0) {
+        SoupMessageHeaders *headers = soup_server_message_get_response_headers(message);
+        soup_message_headers_append(headers, "Set-Cookie", "OTHER=other; Path=/");
+        soup_message_headers_append(headers, "Set-Cookie", "XSRF-TOKEN=csrf-value; Path=/; SameSite=Lax");
+    } else if (g_strcmp0(path, "/upload") == 0) {
+        SoupMessageHeaders *headers = soup_server_message_get_request_headers(message);
+        SoupMessageBody *request_body = soup_server_message_get_request_body(message);
+        const char expected[] = "--boundary\r\nContent-Disposition: form-data; name=\"files\"; filename=\"archivo.pdf\"\r\n"
+                                "Content-Type: application/pdf\r\n\r\nP\0\xff" "F\r\n--boundary--\r\n";
+        g_assert_cmpstr(soup_message_headers_get_one(headers, "X-XSRF-TOKEN"), ==, "csrf-value");
+        g_assert_cmpstr(soup_message_headers_get_one(headers, "Cookie"), ==, "XSRF-TOKEN=csrf-value");
+        g_assert_cmpstr(soup_message_headers_get_one(headers, "Authorization"), ==, "Bearer secret");
+        g_assert_cmpmem(request_body->data, request_body->length, expected, sizeof(expected) - 1);
     } else if (g_strcmp0(path, "/escape") == 0) {
         const char *content = "plain \033[31mred\033[0m";
         soup_server_message_set_response(message, "text/plain", SOUP_MEMORY_STATIC, content, strlen(content));
@@ -163,6 +179,35 @@ static void test_rest_blank_body_lines(void)
     request = g_ptr_array_index(document->requests, 0);
     g_assert_cmpstr(request->body, ==, "\n\nhello\n");
     req_document_free(document);
+}
+
+static void test_multipart_binary(void)
+{
+    GError *error = NULL;
+    char *directory = g_dir_make_tmp("nieves-multipart-XXXXXX", &error);
+    char *path = g_build_filename(directory, "archivo.pdf", NULL);
+    const char contents[] = {'P', '\0', (char)0xff, 'F'};
+    const char expected[] = "--limite\r\nContent-Type: application/pdf\r\n\r\nP\0\xff" "F\r\n--limite--";
+    GBytes *body;
+    gsize length;
+    const void *data;
+    g_assert_no_error(error);
+    g_assert_true(g_file_set_contents(path, contents, sizeof(contents), &error));
+    g_assert_no_error(error);
+    body = req_multipart_body("--limite\nContent-Type: application/pdf\n\n< archivo.pdf\n--limite--", directory, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(body);
+    data = g_bytes_get_data(body, &length);
+    g_assert_cmpmem(data, length, expected, sizeof(expected) - 1);
+    g_bytes_unref(body);
+    body = req_multipart_body("< inexistente.pdf", directory, &error);
+    g_assert_null(body);
+    g_assert_error(error, G_FILE_ERROR, G_FILE_ERROR_NOENT);
+    g_clear_error(&error);
+    g_remove(path);
+    g_rmdir(directory);
+    g_free(path);
+    g_free(directory);
 }
 
 static void test_unresolved_request(void)
@@ -585,7 +630,11 @@ static void test_cli_tty(void)
         if (variant != 1) g_subprocess_launcher_unsetenv(launcher, "NO_COLOR");
         else g_subprocess_launcher_setenv(launcher, "NO_COLOR", "", TRUE);
         g_subprocess_launcher_set_cwd(launcher, directory);
-        if (variant < 2) process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), "--req", "GET", url, NULL);
+        if (variant < 2) {
+            char *target = variant == 1 ? g_strconcat(url, "json-newline", NULL) : g_strdup(url);
+            process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), "--req", "GET", target, NULL);
+            g_free(target);
+        }
         else if (variant == 2) process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), "--req", "--json", "GET", url, NULL);
         else process = g_subprocess_launcher_spawn(launcher, &error, g_getenv("NIEVES_TEST_SHELL"), "--internal", variant == 3 ? "mon" : "todo", "--json", NULL);
         g_assert_no_error(error);
@@ -606,7 +655,15 @@ static void test_cli_tty(void)
                 while (index < output->len && output->str[index] != 'm') index++;
             } else g_string_append_c(stripped, output->str[index]);
         }
-        if (variant < 2) g_assert_cmpstr(stripped->str, ==, "{\"ok\":true}");
+        if (variant < 2) {
+            JsonParser *parser = json_parser_new();
+            g_assert_nonnull(strchr(stripped->str, '\n'));
+            g_assert_true(g_str_has_suffix(stripped->str, "\n"));
+            g_assert_true(json_parser_load_from_data(parser, stripped->str, -1, &error));
+            g_assert_no_error(error);
+            g_assert_true(json_object_get_boolean_member(json_node_get_object(json_parser_get_root(parser)), "ok"));
+            g_object_unref(parser);
+        }
         else {
             JsonParser *parser = json_parser_new();
             g_assert_true(json_parser_load_from_data(parser, output->str, -1, &error));
@@ -657,7 +714,8 @@ static void test_cli(void)
     SoupServer *server = soup_server_new(NULL, NULL);
     GError *error = NULL;
     GSList *uris;
-    char *url, *directory, *path, *document;
+    char *url, *directory, *path, *pdf, *document;
+    const char contents[] = {'P', '\0', (char)0xff, 'F'};
     char *arguments[] = {"req", "-r", NULL, "--all", NULL};
     soup_server_add_handler(server, NULL, respond, NULL, NULL);
     g_assert_true(soup_server_listen_local(server, 0, SOUP_SERVER_LISTEN_IPV4_ONLY, &error));
@@ -667,16 +725,29 @@ static void test_cli(void)
     directory = g_dir_make_tmp("nieves-req-XXXXXX", &error);
     g_assert_no_error(error);
     path = g_build_filename(directory, "test.rest", NULL);
-    document = g_strdup_printf("@base = %s\n###\n# @name login\nPOST {{base}}login\n\n{}\n"
-                               "###\n# @name secure\nGET {{base}}secure\nAuthorization: Bearer {{login.response.body.access_token}}\n", url);
+    pdf = g_build_filename(directory, "archivo.pdf", NULL);
+    g_assert_true(g_file_set_contents(pdf, contents, sizeof(contents), &error));
+    g_assert_no_error(error);
+    document = g_strdup_printf("@base = %s\n###\n# @name login\nPOST {{base}}login\n"
+                               "Content-Type: application/x-www-form-urlencoded\n\ngrant_type=password&password=example\n\n"
+                               "###\n# @name secure\nGET {{base}}secure\nAuthorization: Bearer {{login.response.body.access_token}}\n"
+                               "###\n# @name csrf\nGET {{base}}csrf\n"
+                               "###\nPOST {{base}}upload\nContent-Type: multipart/form-data; boundary=boundary\n"
+                               "Authorization: Bearer {{login.response.body.access_token}}\n"
+                               "Cookie: XSRF-TOKEN={{csrf.response.cookies.XSRF-TOKEN}}\n"
+                               "X-XSRF-TOKEN: {{csrf.response.cookies.XSRF-TOKEN}}\n\n"
+                               "--boundary\nContent-Disposition: form-data; name=\"files\"; filename=\"archivo.pdf\"\n"
+                               "Content-Type: application/pdf\n\n< ./archivo.pdf\n--boundary--\n", url);
     g_assert_true(g_file_set_contents(path, document, -1, &error));
     g_assert_no_error(error);
     arguments[2] = path;
     g_assert_cmpint(req_run(4, arguments, NULL), ==, 0);
     g_remove(path);
+    g_remove(pdf);
     g_rmdir(directory);
     g_free(document);
     g_free(path);
+    g_free(pdf);
     g_free(directory);
     g_free(url);
     g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
@@ -695,6 +766,7 @@ int main(int argc, char **argv)
     g_test_add_func("/req/http", test_http);
     g_test_add_func("/req/rest", test_rest);
     g_test_add_func("/req/rest-blank-body-lines", test_rest_blank_body_lines);
+    g_test_add_func("/req/multipart-binary", test_multipart_binary);
     g_test_add_func("/req/unresolved-request", test_unresolved_request);
     g_test_add_func("/req/http-tokens", test_http_tokens);
     g_test_add_func("/req/history", test_history);
