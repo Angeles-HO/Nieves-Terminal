@@ -1,4 +1,15 @@
-# Nieves Terminal
+<p align="center">
+  <img src="include/imgs/nt.webp" alt="Nieves Terminal logo" width="160">
+</p>
+
+<h1 align="center">Nieves Terminal</h1>
+
+<p align="center">
+  <a href="https://github.com/Angeles-HO/Nieves-Terminal/releases"><img src="https://img.shields.io/github/v/release/Angeles-HO/Nieves-Terminal?include_prereleases&sort=semver" alt="Latest release"></a>
+  <a href="https://github.com/Angeles-HO/Nieves-Terminal/actions/workflows/linux-tests.yml"><img src="https://github.com/Angeles-HO/Nieves-Terminal/actions/workflows/linux-tests.yml/badge.svg" alt="Linux tests"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Angeles-HO/Nieves-Terminal" alt="MIT License"></a>
+  <a href="https://github.com/Angeles-HO/Nieves-Terminal/commits/main"><img src="https://img.shields.io/github/commits-since/Angeles-HO/Nieves-Terminal/v0.1.0-rc.1/main" alt="Commits since last release"></a>
+</p>
 
 Nieves Terminal is a Linux terminal with a GTK 4 and VTE interface, its own shell, and built-in modules. The project is under active development.
 
@@ -38,6 +49,18 @@ The build places executables and objects under `build/`.
 
 ## Installation
 
+### Install the latest release
+
+Download the newest GitHub release, unpack it, install dependencies when needed, compile it, and install it in `~/.local`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Angeles-HO/Nieves-Terminal/main/scripts/install-release.sh | bash
+```
+
+The installer does not replace an existing theme or profile. It also registers Nieves Terminal in the desktop application menu.
+
+### Build from source
+
 Building requires a C compiler (such as GCC or Clang), Make, pkg-config, GTK 4, VTE, GtkSourceView 5, PCRE2, libsoup 3, JSON-GLib, Fontconfig, and PangoFT2 development files. Nex and iav require Python 3 and the listed GObject introspection bindings. On Linux Mint or Ubuntu, install the dependencies with:
 
 ```sh
@@ -69,6 +92,18 @@ The script installs the project theme only when no installed theme exists. Choos
 To install `nt`, its desktop file, and icon under `/usr/local`, run `sudo make install`. Change the destination with `PREFIX`, or prepare a package tree without privileges using `make install DESTDIR=/temporary/path`. PDF previews require Poppler's `pdftoppm`.
 
 Nex can optionally download Font Awesome Free Solid 6.5.1 for the current user after asking once. Use `nex --install-font`, `nex --font-status`, or `nex --remove-font` to manage it. The download and license are verified, and Unicode icons remain available as a fallback. See [FONT-LICENSES.md](FONT-LICENSES.md) for provenance, hashes, attribution, and license details.
+
+## License
+
+Nieves Terminal is available under the [MIT License](LICENSE).
+
+## Project Links
+
+- [GitHub repository](https://github.com/Angeles-HO/Nieves-Terminal)
+- [Releases](https://github.com/Angeles-HO/Nieves-Terminal/releases)
+- [Issues](https://github.com/Angeles-HO/Nieves-Terminal/issues)
+- [Actions](https://github.com/Angeles-HO/Nieves-Terminal/actions)
+- [License](LICENSE)
 
 ## Usage and Configuration
 

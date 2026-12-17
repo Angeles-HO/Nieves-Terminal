@@ -68,6 +68,7 @@
 !src/shell/visits.c
 !scripts/
 !scripts/build-install.sh
+!scripts/install-release.sh
 !share/
 !share/nieves-terminal/
 !share/nieves-terminal/fm/
